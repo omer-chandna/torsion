@@ -63,7 +63,11 @@ pub fn remaining_bytes(file: &HfFile, dest_dir: &Path) -> u64 {
         return 0;
     }
     let part_len = fs::metadata(with_suffix(&dest, ".part")).map_or(0, |m| m.len());
-    file.size.saturating_sub(part_len)
+    // A part longer than the file is discarded by `download`: no progress.
+    if part_len > file.size {
+        return file.size;
+    }
+    file.size - part_len
 }
 
 /// Free bytes on the volume holding `dir`; `TORSION_DISK_FREE` (bytes) overrides it.
@@ -205,14 +209,19 @@ impl Downloader {
     }
 
     /// Fail with `InsufficientSpace` unless the volume under `dest_dir` has room
-    /// for everything still to download in `files`, plus 1 GiB spare. Makes no
+    /// for everything still to download in `files`, plus 1 GiB spare (no spare
+    /// is asked for when nothing remains). Makes no
     /// request and creates nothing.
     pub fn check_space(&self, files: &[HfFile], dest_dir: &Path) -> Result<(), FetchError> {
-        let mut needed = SPARE;
+        let mut missing = 0u64;
         for f in files {
             check_hf_file(f)?;
-            needed = needed.saturating_add(remaining_bytes(f, dest_dir));
+            missing = missing.saturating_add(remaining_bytes(f, dest_dir));
         }
+        if missing == 0 {
+            return Ok(());
+        }
+        let needed = missing.saturating_add(SPARE);
         let existing = dest_dir
             .ancestors()
             .find(|a| a.is_dir())
@@ -304,10 +313,12 @@ impl Downloader {
             part_len = 0;
         }
 
-        let needed = (file.size - part_len).saturating_add(SPARE);
-        let available = (self.space_fn)(parent)?;
-        if available < needed {
-            return Err(FetchError::InsufficientSpace { needed, available });
+        if part_len < file.size {
+            let needed = (file.size - part_len).saturating_add(SPARE);
+            let available = (self.space_fn)(parent)?;
+            if available < needed {
+                return Err(FetchError::InsufficientSpace { needed, available });
+            }
         }
 
         let mut hasher = Sha256::new();

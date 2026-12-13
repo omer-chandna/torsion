@@ -721,3 +721,25 @@ fn concurrent_download_of_the_same_file_is_refused() {
         .unwrap();
     assert!(!Path::new(&lock_path).exists());
 }
+
+#[test]
+fn check_space_needs_no_spare_when_nothing_remains() {
+    let data = pattern(MIB);
+    let tmp = tempfile::tempdir().unwrap();
+    let f = hf_file(&data);
+    fs::create_dir_all(dest_of(tmp.path()).parent().unwrap()).unwrap();
+    fs::write(dest_of(tmp.path()), &data).unwrap();
+    let d = dl("http://127.0.0.1:1").with_space_fn(|_| Ok(0));
+    d.check_space(std::slice::from_ref(&f), tmp.path()).unwrap();
+}
+
+#[test]
+fn remaining_bytes_ignores_an_oversized_part() {
+    let data = pattern(MIB);
+    let tmp = tempfile::tempdir().unwrap();
+    seed_part(tmp.path(), &pattern(MIB + 10));
+    assert_eq!(
+        torsion_fetch::remaining_bytes(&hf_file(&data), tmp.path()),
+        data.len() as u64
+    );
+}

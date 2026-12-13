@@ -1,0 +1,264 @@
+//! NVIDIA GPU detection through the driver libraries, loaded at runtime.
+//!
+//! The CUDA driver API (`nvcuda.dll` / `libcuda.so.1`) provides the device list
+//! and static properties; NVML (`nvml.dll` / `libnvidia-ml.so.1`) optionally adds
+//! free VRAM, PCIe link and driver version. No CUDA toolkit is needed.
+
+use crate::profile::{GpuBackend, GpuInfo, HwError, NvidiaApi};
+use libloading::{Library, Symbol};
+use std::ffi::{CStr, c_char, c_int, c_uint};
+
+/// Detects GPUs through the installed NVIDIA driver.
+pub struct DriverNvidia;
+
+type CuResult = i32; // CUresult
+type CuDevice = c_int; // CUdevice
+
+const CUDA_SUCCESS: CuResult = 0;
+const ATTR_MULTIPROCESSOR_COUNT: c_int = 16;
+const ATTR_MEMORY_CLOCK_RATE: c_int = 36;
+const ATTR_GLOBAL_MEMORY_BUS_WIDTH: c_int = 37;
+const ATTR_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
+const ATTR_COMPUTE_CAPABILITY_MINOR: c_int = 76;
+
+const NVML_SUCCESS: c_int = 0;
+const NVML_CLOCK_MEM: c_int = 2;
+
+type NvmlDevice = *mut std::ffi::c_void;
+
+#[repr(C)]
+#[derive(Default)]
+struct NvmlMemory {
+    total: u64,
+    free: u64,
+    used: u64,
+}
+
+fn cuda_candidates() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &["nvcuda.dll"]
+    } else if cfg!(target_os = "linux") {
+        &["libcuda.so.1", "libcuda.so"]
+    } else {
+        &[]
+    }
+}
+
+fn nvml_candidates() -> Vec<String> {
+    if cfg!(windows) {
+        let mut v = Vec::new();
+        if let Ok(root) = std::env::var("SystemRoot") {
+            v.push(format!("{root}\\System32\\nvml.dll"));
+        }
+        v.push("C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll".to_string());
+        v
+    } else if cfg!(target_os = "linux") {
+        vec!["libnvidia-ml.so.1".to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+fn load_first<S: AsRef<std::ffi::OsStr>>(names: &[S]) -> Option<Library> {
+    names.iter().find_map(|n| {
+        // SAFETY: loading the NVIDIA driver libraries runs their initialisers;
+        // these are the system's own driver libraries.
+        unsafe { Library::new(n.as_ref()).ok() }
+    })
+}
+
+fn sym<'a, T>(lib: &'a Library, name: &str) -> Result<Symbol<'a, T>, HwError> {
+    // SAFETY: callers pick `T` to match the documented C signature of `name`.
+    unsafe { lib.get::<T>(name.as_bytes()) }
+        .map_err(|e| HwError::Driver(format!("missing driver symbol {name}: {e}")))
+}
+
+fn cu_check(code: CuResult, what: &str) -> Result<(), HwError> {
+    if code == CUDA_SUCCESS {
+        Ok(())
+    } else {
+        Err(HwError::Driver(format!(
+            "{what} failed with CUresult {code}"
+        )))
+    }
+}
+
+fn buf_to_string(buf: &[c_char]) -> String {
+    // SAFETY: the buffer was zero-initialised and passed to a call that writes a
+    // NUL-terminated string no longer than the buffer; we also force a NUL at the end.
+    unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Loaded NVML with its shutdown tied to drop. Function lookups borrow `lib`,
+/// so the library outlives every pointer used from it.
+struct Nvml {
+    lib: Library,
+}
+
+impl Nvml {
+    fn load() -> Option<Nvml> {
+        let lib = load_first(&nvml_candidates())?;
+        let nvml = Nvml { lib };
+        let init: Symbol<unsafe extern "C" fn() -> c_int> = sym(&nvml.lib, "nvmlInit_v2").ok()?;
+        // SAFETY: nvmlInit_v2 takes no arguments.
+        if unsafe { init() } != NVML_SUCCESS {
+            return None;
+        }
+        Some(nvml)
+    }
+
+    fn driver_version(&self) -> Option<String> {
+        let f: Symbol<unsafe extern "C" fn(*mut c_char, c_uint) -> c_int> =
+            sym(&self.lib, "nvmlSystemGetDriverVersion").ok()?;
+        let mut buf = [0 as c_char; 96];
+        // SAFETY: buffer is valid for the given length.
+        let rc = unsafe { f(buf.as_mut_ptr(), buf.len() as c_uint) };
+        (rc == NVML_SUCCESS).then(|| buf_to_string(&buf))
+    }
+
+    fn handle(&self, bus_id: &CStr) -> Option<NvmlDevice> {
+        let f: Symbol<unsafe extern "C" fn(*const c_char, *mut NvmlDevice) -> c_int> =
+            sym(&self.lib, "nvmlDeviceGetHandleByPciBusId_v2").ok()?;
+        let mut dev: NvmlDevice = std::ptr::null_mut();
+        // SAFETY: bus_id is NUL-terminated; dev is a valid out-pointer.
+        let rc = unsafe { f(bus_id.as_ptr(), &mut dev) };
+        (rc == NVML_SUCCESS && !dev.is_null()).then_some(dev)
+    }
+
+    fn free_memory(&self, dev: NvmlDevice) -> Option<u64> {
+        let f: Symbol<unsafe extern "C" fn(NvmlDevice, *mut NvmlMemory) -> c_int> =
+            sym(&self.lib, "nvmlDeviceGetMemoryInfo").ok()?;
+        let mut m = NvmlMemory::default();
+        // SAFETY: dev came from NVML; m matches nvmlMemory_t.
+        let rc = unsafe { f(dev, &mut m) };
+        (rc == NVML_SUCCESS).then_some(m.free)
+    }
+
+    fn uint_query(&self, name: &str, dev: NvmlDevice) -> Option<u32> {
+        let f: Symbol<unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> c_int> =
+            sym(&self.lib, name).ok()?;
+        let mut v: c_uint = 0;
+        // SAFETY: dev came from NVML; v is a valid out-pointer.
+        let rc = unsafe { f(dev, &mut v) };
+        (rc == NVML_SUCCESS).then_some(v)
+    }
+
+    fn max_mem_clock_mhz(&self, dev: NvmlDevice) -> Option<u32> {
+        let f: Symbol<unsafe extern "C" fn(NvmlDevice, c_int, *mut c_uint) -> c_int> =
+            sym(&self.lib, "nvmlDeviceGetMaxClockInfo").ok()?;
+        let mut v: c_uint = 0;
+        // SAFETY: dev came from NVML; v is a valid out-pointer.
+        let rc = unsafe { f(dev, NVML_CLOCK_MEM, &mut v) };
+        (rc == NVML_SUCCESS).then_some(v)
+    }
+}
+
+impl Drop for Nvml {
+    fn drop(&mut self) {
+        if let Ok(f) = sym::<unsafe extern "C" fn() -> c_int>(&self.lib, "nvmlShutdown") {
+            // SAFETY: matches the successful nvmlInit_v2 in `load`.
+            unsafe { f() };
+        }
+    }
+}
+
+impl NvidiaApi for DriverNvidia {
+    fn devices(&self) -> Result<Vec<GpuInfo>, HwError> {
+        let lib = load_first(cuda_candidates()).ok_or(HwError::DriverNotFound)?;
+
+        let cu_init: Symbol<unsafe extern "C" fn(c_uint) -> CuResult> = sym(&lib, "cuInit")?;
+        let cu_version: Symbol<unsafe extern "C" fn(*mut c_int) -> CuResult> =
+            sym(&lib, "cuDriverGetVersion")?;
+        let cu_count: Symbol<unsafe extern "C" fn(*mut c_int) -> CuResult> =
+            sym(&lib, "cuDeviceGetCount")?;
+        let cu_get: Symbol<unsafe extern "C" fn(*mut CuDevice, c_int) -> CuResult> =
+            sym(&lib, "cuDeviceGet")?;
+        let cu_name: Symbol<unsafe extern "C" fn(*mut c_char, c_int, CuDevice) -> CuResult> =
+            sym(&lib, "cuDeviceGetName")?;
+        let cu_mem: Symbol<unsafe extern "C" fn(*mut usize, CuDevice) -> CuResult> =
+            sym(&lib, "cuDeviceTotalMem_v2")?;
+        let cu_attr: Symbol<unsafe extern "C" fn(*mut c_int, c_int, CuDevice) -> CuResult> =
+            sym(&lib, "cuDeviceGetAttribute")?;
+        let cu_bus: Symbol<unsafe extern "C" fn(*mut c_char, c_int, CuDevice) -> CuResult> =
+            sym(&lib, "cuDeviceGetPCIBusId")?;
+
+        // SAFETY: all calls below follow the CUDA driver API signatures declared
+        // above, with valid out-pointers and buffers; `lib` outlives every symbol.
+        unsafe {
+            cu_check(cu_init(0), "cuInit")?;
+            let mut ver: c_int = 0;
+            cu_check(cu_version(&mut ver), "cuDriverGetVersion")?;
+            let mut count: c_int = 0;
+            cu_check(cu_count(&mut count), "cuDeviceGetCount")?;
+
+            let nvml = Nvml::load();
+            let driver_version = nvml
+                .as_ref()
+                .and_then(Nvml::driver_version)
+                .unwrap_or_else(|| format!("CUDA driver API {}.{}", ver / 1000, ver % 1000 / 10));
+
+            let mut out = Vec::new();
+            for index in 0..count.max(0) {
+                let mut dev: CuDevice = 0;
+                cu_check(cu_get(&mut dev, index), "cuDeviceGet")?;
+
+                let mut name_buf = [0 as c_char; 256];
+                cu_check(
+                    cu_name(name_buf.as_mut_ptr(), name_buf.len() as c_int - 1, dev),
+                    "cuDeviceGetName",
+                )?;
+                let mut total: usize = 0;
+                cu_check(cu_mem(&mut total, dev), "cuDeviceTotalMem_v2")?;
+
+                let attr = |id: c_int, what: &str| -> Result<u32, HwError> {
+                    let mut v: c_int = 0;
+                    cu_check(cu_attr(&mut v, id, dev), what)?;
+                    Ok(v.max(0) as u32)
+                };
+                let sm_count = attr(ATTR_MULTIPROCESSOR_COUNT, "multiprocessor count")?;
+                let mut mem_clock_khz = attr(ATTR_MEMORY_CLOCK_RATE, "memory clock")?;
+                let bus_width = attr(ATTR_GLOBAL_MEMORY_BUS_WIDTH, "memory bus width")?;
+                let cc_major = attr(ATTR_COMPUTE_CAPABILITY_MAJOR, "compute capability")?;
+                let cc_minor = attr(ATTR_COMPUTE_CAPABILITY_MINOR, "compute capability")?;
+
+                let mut bus_buf = [0 as c_char; 64];
+                let bus_ok =
+                    cu_bus(bus_buf.as_mut_ptr(), bus_buf.len() as c_int - 1, dev) == CUDA_SUCCESS;
+
+                let mut vram_free_bytes = None;
+                let mut pcie_gen = None;
+                let mut pcie_width = None;
+                if let (Some(nvml), true) = (nvml.as_ref(), bus_ok)
+                    && let Some(h) = nvml.handle(CStr::from_ptr(bus_buf.as_ptr()))
+                {
+                    vram_free_bytes = nvml.free_memory(h);
+                    pcie_gen = nvml.uint_query("nvmlDeviceGetMaxPcieLinkGeneration", h);
+                    pcie_width = nvml.uint_query("nvmlDeviceGetMaxPcieLinkWidth", h);
+                    if mem_clock_khz == 0
+                        && let Some(mhz) = nvml.max_mem_clock_mhz(h)
+                    {
+                        mem_clock_khz = mhz.saturating_mul(1000);
+                    }
+                }
+
+                out.push(GpuInfo {
+                    index: index as u32,
+                    backend: GpuBackend::Cuda,
+                    name: buf_to_string(&name_buf),
+                    compute_capability: (cc_major, cc_minor),
+                    vram_total_bytes: total as u64,
+                    vram_free_bytes,
+                    sm_count,
+                    mem_bus_width_bits: bus_width,
+                    mem_clock_khz,
+                    pcie_gen,
+                    pcie_width,
+                    driver_version: driver_version.clone(),
+                });
+            }
+            Ok(out)
+        }
+    }
+}

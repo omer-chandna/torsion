@@ -168,6 +168,13 @@ pub(crate) fn redact_str(url: &str) -> String {
     }
 }
 
+/// Same scheme, host and port (the scheme's default port when none is given).
+pub(crate) fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
 impl Downloader {
     /// Endpoint from `HF_ENDPOINT` (default `https://huggingface.co`), token from
     /// `HF_TOKEN` or `<HF_HOME or ~/.cache/huggingface>/token`.
@@ -237,13 +244,16 @@ impl Downloader {
         &self.endpoint
     }
 
-    /// A GET request; the bearer token is attached only when `url`'s host is the endpoint's host.
+    /// A GET request; the bearer token is attached only when `url` has the
+    /// endpoint's exact origin (scheme, host and port).
     pub(crate) fn get(&self, url: &str) -> RequestBuilder {
         let req = self.client.get(url);
         let Some(token) = &self.token else { return req };
-        let host = |u: &str| reqwest::Url::parse(u).ok()?.host_str().map(str::to_string);
-        match (host(url), host(&self.endpoint)) {
-            (Some(a), Some(b)) if a == b => req.bearer_auth(token),
+        match (
+            reqwest::Url::parse(url),
+            reqwest::Url::parse(&self.endpoint),
+        ) {
+            (Ok(a), Ok(b)) if same_origin(&a, &b) => req.bearer_auth(token),
             _ => req,
         }
     }
@@ -480,6 +490,24 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn has_auth(endpoint: &str, url: &str) -> bool {
+        let d = Downloader::new()
+            .unwrap()
+            .with_endpoint(endpoint)
+            .with_token(Some("tok".into()));
+        let req = d.get(url).build().unwrap();
+        req.headers().contains_key("authorization")
+    }
+
+    #[test]
+    fn token_is_sent_only_to_the_exact_origin() {
+        assert!(has_auth("https://h", "https://h/x"));
+        assert!(has_auth("https://h", "https://h:443/x"));
+        assert!(!has_auth("https://h", "http://h/x"));
+        assert!(!has_auth("https://h", "https://h:8443/x"));
+        assert!(!has_auth("https://h", "https://other/x"));
+    }
 
     #[test]
     fn disk_free_reports_free_space() {

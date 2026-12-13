@@ -801,3 +801,21 @@ fn range_not_satisfiable_is_reported() {
     );
     assert_eq!(fs::metadata(part_of(tmp.path())).unwrap().len(), 1000);
 }
+
+fn auth_probe(token_endpoint: &str, url: &str) {
+    let d = Downloader::new()
+        .unwrap()
+        .with_endpoint(token_endpoint)
+        .with_token(Some("tok".into()));
+    let _ = read_remote_header(&d, url);
+}
+
+#[test]
+fn token_needs_the_same_scheme_and_port() {
+    let a = Server::start(|req, _| respond_json(req, "[]"));
+    let b = Server::start(|req, _| respond_json(req, "[]"));
+    auth_probe(&a.url(), &format!("{}/x", b.url()));
+    auth_probe(&a.url(), &format!("{}/x", a.url()));
+    assert_eq!(b.requests()[0].auth, None, "other port");
+    assert_eq!(a.requests()[0].auth.as_deref(), Some("Bearer tok"));
+}

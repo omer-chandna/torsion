@@ -661,6 +661,28 @@ fn unknown_config_keys_warn_once_and_commands_still_succeed() {
 }
 
 #[test]
+fn config_set_warns_that_unknown_keys_are_removed() {
+    let e = Env::new();
+    fs::create_dir_all(&e.home).unwrap();
+    let file = e.home.join("config.toml");
+    fs::write(&file, "[recommend]\nquantt = \"q4_k_m\"\n").unwrap();
+    let out = e
+        .cmd()
+        .args(["config", "set", "recommend.quant", "q4_k_m"])
+        .assert()
+        .success()
+        .get_output()
+        .stderr
+        .clone();
+    let stderr = String::from_utf8(out).unwrap();
+    assert!(
+        stderr.contains("unknown key 'recommend.quantt' will be removed when the file is saved"),
+        "{stderr}"
+    );
+    assert!(!fs::read_to_string(&file).unwrap().contains("quantt"));
+}
+
+#[test]
 fn config_save_is_atomic() {
     let e = Env::new();
     e.cmd()

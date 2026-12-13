@@ -16,11 +16,21 @@ use torsion_hw::HardwareProfile;
 /// Loads the config, warning on stderr about each key the file has that Torsion does not know.
 /// Every command calls this once, so each warning prints once.
 pub fn load_config() -> Result<Config> {
+    load_config_warning("ignored")
+}
+
+/// Like [`load_config`] for a command that rewrites the file: unknown keys are
+/// not just ignored, they are dropped on save.
+pub fn load_config_for_save() -> Result<Config> {
+    load_config_warning("will be removed when the file is saved")
+}
+
+fn load_config_warning(fate: &str) -> Result<Config> {
     let path = paths::config_path();
     let cfg = Config::load(&path)?;
     if let Ok(text) = std::fs::read_to_string(&path) {
         for key in crate::config::unknown_keys(&text) {
-            eprintln!("warning: {}: unknown key '{key}' ignored", path.display());
+            eprintln!("warning: {}: unknown key '{key}' {fate}", path.display());
         }
     }
     Ok(cfg)

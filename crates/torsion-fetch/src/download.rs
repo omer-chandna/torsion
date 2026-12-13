@@ -30,7 +30,8 @@ pub struct Downloader {
     space_fn: SpaceFn,
 }
 
-fn default_space(dir: &Path) -> io::Result<u64> {
+/// Free bytes on the volume holding `dir`; `TORSION_DISK_FREE` (bytes) overrides it.
+pub fn disk_free(dir: &Path) -> io::Result<u64> {
     if let Some(v) = std::env::var("TORSION_DISK_FREE")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -82,7 +83,7 @@ impl Downloader {
             client,
             endpoint: endpoint.trim_end_matches('/').to_string(),
             token: token_from_env(),
-            space_fn: default_space,
+            space_fn: disk_free,
         })
     }
 
@@ -283,11 +284,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_space_reports_free_space() {
+    fn disk_free_reports_free_space() {
         let dir = tempfile::tempdir().unwrap();
         // Skip when a developer has the hidden hook set.
         if std::env::var_os("TORSION_DISK_FREE").is_none() {
-            assert!(default_space(dir.path()).unwrap() > 0);
+            assert!(disk_free(dir.path()).unwrap() > 0);
         }
     }
 }

@@ -30,9 +30,12 @@ These environment variables exist so tests and developers can control the enviro
 | Variable | Purpose |
 | --- | --- |
 | `TORSION_HOME` | Overrides the Torsion config and data directory. |
-| `TORSION_HW_PROFILE` | Substitutes a hardware profile for the detected machine. |
-| `TORSION_CATALOG` | Substitutes a model catalog for the embedded one. |
+| `TORSION_HW_PROFILE` | Path to a JSON hardware profile that replaces detection; the measurement cache is ignored. |
+| `TORSION_CATALOG` | Path to a TOML catalog that replaces the embedded one. |
+| `TORSION_DISK_FREE` | Free disk space in bytes, replacing the real value (download space checks and `recommend`). |
 | `HF_ENDPOINT` | Overrides the Hugging Face download endpoint (tests point it at a local server). |
+
+Tests that run the CLI also set `HF_TOKEN=""` and `HF_HOME` to a temp directory, so a real Hugging Face token never reaches a test server.
 
 ## License
 

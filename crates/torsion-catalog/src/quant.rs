@@ -15,3 +15,8 @@ pub fn quant_rank(s: &str) -> Option<u32> {
     let n = normalize_quant(s);
     ORDER.iter().position(|q| *q == n).map(|i| i as u32)
 }
+
+/// The quant names Torsion can order, from fewest to most bits.
+pub fn known_quants() -> &'static [&'static str] {
+    ORDER
+}

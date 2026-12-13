@@ -1,9 +1,31 @@
-use clap::{CommandFactory, FromArgMatches, Parser};
+mod commands;
+mod config;
+mod paths;
+mod table;
+
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 /// Torsion: an open source inference engine for your PC.
 #[derive(Parser)]
 #[command(name = "torsion")]
-struct Cli {}
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Show this machine's hardware.
+    Hw(commands::hw::Args),
+    /// Recommend catalog models for this machine.
+    Recommend(commands::recommend::Args),
+    /// List the GGUF models found on this machine.
+    Models(commands::models::Args),
+    /// Download a catalog model, e.g. `qwen4-35b-a3b:q6_k`.
+    Pull(commands::pull::Args),
+    /// Read and change the configuration.
+    Config(commands::config::Args),
+}
 
 fn version_string() -> String {
     format!(
@@ -17,5 +39,16 @@ fn main() {
     let matches = Cli::command()
         .version(&*version_string().leak())
         .get_matches();
-    let _cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let result = match cli.command {
+        Command::Hw(a) => commands::hw::run(a),
+        Command::Recommend(a) => commands::recommend::run(a),
+        Command::Models(a) => commands::models::run(a),
+        Command::Pull(a) => commands::pull::run(a),
+        Command::Config(a) => commands::config::run(a),
+    };
+    if let Err(e) = result {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
 }

@@ -1,0 +1,317 @@
+//! The user configuration file (`config.toml`).
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use torsion_catalog::{FitFilter, known_quants, quant_rank};
+
+const DEFAULT_RAM_SAFETY_GB: f64 = 2.0;
+
+/// Every key accepted by `config set` / `config get`.
+pub const KEYS: &[&str] = &[
+    "recommend.quant",
+    "recommend.min_quant",
+    "recommend.max_quant",
+    "recommend.fit",
+    "recommend.min_speed",
+    "recommend.family",
+    "recommend.license",
+    "recommend.min_ctx",
+    "paths.models_dir",
+    "paths.ollama_dir",
+    "paths.lmstudio_dirs",
+    "paths.hf_hub_dir",
+    "paths.llama_cpp_dir",
+    "memory.ram_safety_gb",
+];
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct RecommendConfig {
+    /// A quant name, or `any` for no quant filter.
+    pub quant: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_quant: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_quant: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_speed: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    /// As typed: `32768`, `128K`, `1M`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_ctx: Option<String>,
+}
+
+impl Default for RecommendConfig {
+    fn default() -> Self {
+        RecommendConfig {
+            quant: "q6_k".into(),
+            min_quant: None,
+            max_quant: None,
+            fit: None,
+            min_speed: None,
+            family: None,
+            license: None,
+            min_ctx: None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct PathsConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models_dir: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ollama_dir: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lmstudio_dirs: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hf_hub_dir: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub llama_cpp_dir: Option<PathBuf>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct MemoryConfig {
+    /// RAM kept free of model data, in decimal gigabytes.
+    pub ram_safety_gb: f64,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        MemoryConfig {
+            ram_safety_gb: DEFAULT_RAM_SAFETY_GB,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Config {
+    pub recommend: RecommendConfig,
+    pub paths: PathsConfig,
+    pub memory: MemoryConfig,
+}
+
+/// Fails unless `s` is `any` or a quant Torsion knows; the error lists the known names.
+pub fn check_quant(s: &str) -> Result<()> {
+    if s.trim().eq_ignore_ascii_case("any") || quant_rank(s).is_some() {
+        return Ok(());
+    }
+    bail!(
+        "unknown quant '{s}'; known quants: {} (or 'any')",
+        known_quants().join(", ")
+    )
+}
+
+/// Parses a context length: a plain integer, or a `K`/`M` suffix (`128K` is 131072).
+pub fn parse_ctx(s: &str) -> Result<u64> {
+    let t = s.trim().to_ascii_lowercase();
+    let (digits, mult) = if let Some(d) = t.strip_suffix('k') {
+        (d, 1u64 << 10)
+    } else if let Some(d) = t.strip_suffix('m') {
+        (d, 1u64 << 20)
+    } else {
+        (t.as_str(), 1)
+    };
+    digits
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(mult))
+        .ok_or_else(|| anyhow!("invalid context length '{s}' (use a number, 128K or 1M)"))
+}
+
+pub fn parse_fit(s: &str) -> Result<FitFilter> {
+    FitFilter::from_str(s).map_err(|e| anyhow!(e))
+}
+
+fn parse_speed(s: &str) -> Result<f64> {
+    s.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .ok_or_else(|| anyhow!("invalid speed '{s}' (expected a non-negative number)"))
+}
+
+impl Config {
+    /// A missing file gives the defaults.
+    pub fn load(path: &Path) -> Result<Config> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                toml::from_str(&text).with_context(|| format!("reading {}", path.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let text = toml::to_string_pretty(self)?;
+        std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// Sets `key`; the value `none` clears it (`recommend.quant` is cleared to `any`).
+    pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
+        let value = value.trim();
+        let none = value.eq_ignore_ascii_case("none");
+        let opt = |v: &str| (!none).then(|| v.to_string());
+        let opt_path = |v: &str| (!none).then(|| PathBuf::from(v));
+        match key {
+            "recommend.quant" => {
+                if none {
+                    self.recommend.quant = "any".into();
+                } else {
+                    check_quant(value)?;
+                    self.recommend.quant = value.into();
+                }
+            }
+            "recommend.min_quant" | "recommend.max_quant" => {
+                if !none {
+                    check_quant(value)?;
+                }
+                if key == "recommend.min_quant" {
+                    self.recommend.min_quant = opt(value);
+                } else {
+                    self.recommend.max_quant = opt(value);
+                }
+            }
+            "recommend.fit" => {
+                if !none {
+                    parse_fit(value)?;
+                }
+                self.recommend.fit = opt(value);
+            }
+            "recommend.min_speed" => {
+                self.recommend.min_speed = if none {
+                    None
+                } else {
+                    Some(parse_speed(value)?)
+                };
+            }
+            "recommend.family" => self.recommend.family = opt(value),
+            "recommend.license" => self.recommend.license = opt(value),
+            "recommend.min_ctx" => {
+                if !none {
+                    parse_ctx(value)?;
+                }
+                self.recommend.min_ctx = opt(value);
+            }
+            "paths.models_dir" => self.paths.models_dir = opt_path(value),
+            "paths.ollama_dir" => self.paths.ollama_dir = opt_path(value),
+            "paths.hf_hub_dir" => self.paths.hf_hub_dir = opt_path(value),
+            "paths.llama_cpp_dir" => self.paths.llama_cpp_dir = opt_path(value),
+            "paths.lmstudio_dirs" => {
+                self.paths.lmstudio_dirs = if none {
+                    Vec::new()
+                } else {
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                        .collect()
+                };
+            }
+            "memory.ram_safety_gb" => {
+                self.memory.ram_safety_gb = if none {
+                    DEFAULT_RAM_SAFETY_GB
+                } else {
+                    parse_speed(value)
+                        .map_err(|_| anyhow!("invalid size '{value}' (expected GB, e.g. 2.0)"))?
+                };
+            }
+            _ => bail!("unknown key '{key}'"),
+        }
+        Ok(())
+    }
+
+    /// The current value of `key`, `None` when unset or unknown (see [`KEYS`]).
+    pub fn get(&self, key: &str) -> Option<String> {
+        let path = |p: &Option<PathBuf>| p.as_ref().map(|p| p.display().to_string());
+        match key {
+            "recommend.quant" => Some(self.recommend.quant.clone()),
+            "recommend.min_quant" => self.recommend.min_quant.clone(),
+            "recommend.max_quant" => self.recommend.max_quant.clone(),
+            "recommend.fit" => self.recommend.fit.clone(),
+            "recommend.min_speed" => self.recommend.min_speed.map(|v| v.to_string()),
+            "recommend.family" => self.recommend.family.clone(),
+            "recommend.license" => self.recommend.license.clone(),
+            "recommend.min_ctx" => self.recommend.min_ctx.clone(),
+            "paths.models_dir" => path(&self.paths.models_dir),
+            "paths.ollama_dir" => path(&self.paths.ollama_dir),
+            "paths.hf_hub_dir" => path(&self.paths.hf_hub_dir),
+            "paths.llama_cpp_dir" => path(&self.paths.llama_cpp_dir),
+            "paths.lmstudio_dirs" => (!self.paths.lmstudio_dirs.is_empty()).then(|| {
+                self.paths
+                    .lmstudio_dirs
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }),
+            "memory.ram_safety_gb" => Some(self.memory.ram_safety_gb.to_string()),
+            _ => None,
+        }
+    }
+
+    /// The RAM safety margin in bytes (decimal GB).
+    pub fn ram_safety_bytes(&self) -> u64 {
+        (self.memory.ram_safety_gb * 1e9) as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults() {
+        let c = Config::default();
+        assert_eq!(c.get("recommend.quant").as_deref(), Some("q6_k"));
+        assert_eq!(c.get("memory.ram_safety_gb").as_deref(), Some("2"));
+        assert_eq!(c.ram_safety_bytes(), 2_000_000_000);
+    }
+
+    #[test]
+    fn ctx_suffixes() {
+        assert_eq!(parse_ctx("128K").unwrap(), 131_072);
+        assert_eq!(parse_ctx("1m").unwrap(), 1_048_576);
+        assert_eq!(parse_ctx("4096").unwrap(), 4096);
+        assert!(parse_ctx("x").is_err());
+        assert!(parse_ctx("").is_err());
+    }
+
+    #[test]
+    fn none_clears_and_round_trips_through_toml() {
+        let mut c = Config::default();
+        c.set("recommend.family", "qwen4").unwrap();
+        c.set("paths.lmstudio_dirs", "a, b").unwrap();
+        let text = toml::to_string_pretty(&c).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back, c);
+        c.set("recommend.family", "none").unwrap();
+        assert_eq!(c.get("recommend.family"), None);
+    }
+
+    #[test]
+    fn unknown_key_and_quant_fail() {
+        let mut c = Config::default();
+        let e = c.set("nope", "1").unwrap_err().to_string();
+        assert_eq!(e, "unknown key 'nope'");
+        assert!(c.set("recommend.quant", "zzz").is_err());
+        assert!(c.set("recommend.quant", "any").is_ok());
+    }
+}

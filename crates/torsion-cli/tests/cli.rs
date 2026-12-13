@@ -1,6 +1,47 @@
+use assert_cmd::Command;
+use predicates::prelude::*;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+use torsion_gguf::testutil::GgufBuilder;
+use torsion_gguf::{GgmlType, Value};
+
+/// A temp dir plus a `TORSION_HOME` inside it whose path has a space and a non-ASCII letter.
+struct Env {
+    tmp: TempDir,
+    home: PathBuf,
+}
+
+impl Env {
+    fn new() -> Env {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("Torsion Hé");
+        Env { tmp, home }
+    }
+
+    fn cmd(&self) -> Command {
+        let mut c = Command::cargo_bin("torsion").unwrap();
+        c.env("TORSION_HOME", &self.home)
+            .env("HF_TOKEN", "")
+            .env("HF_HOME", self.tmp.path().join("hf"))
+            .env("TORSION_DISK_FREE", "2000000000000")
+            .env_remove("TORSION_HW_PROFILE")
+            .env_remove("TORSION_CATALOG")
+            .env_remove("HF_ENDPOINT");
+        c
+    }
+}
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
 #[test]
 fn version_flag_prints_package_and_native_abi_version() {
-    assert_cmd::Command::cargo_bin("torsion")
+    Command::cargo_bin("torsion")
         .unwrap()
         .arg("--version")
         .assert()
@@ -9,4 +50,296 @@ fn version_flag_prints_package_and_native_abi_version() {
             "torsion {} (native abi 1)",
             env!("CARGO_PKG_VERSION")
         )));
+}
+
+#[test]
+fn config_set_then_get_round_trips() {
+    let e = Env::new();
+    e.cmd()
+        .args(["config", "set", "recommend.quant", "q5_k_m"])
+        .assert()
+        .success();
+    e.cmd()
+        .args(["config", "get", "recommend.quant"])
+        .assert()
+        .success()
+        .stdout("q5_k_m\n");
+    assert!(e.home.join("config.toml").is_file());
+    e.cmd()
+        .args(["config", "path"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("config.toml"));
+}
+
+#[test]
+fn config_set_rejects_unknown_key() {
+    let e = Env::new();
+    e.cmd()
+        .args(["config", "set", "recommend.bogus", "1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unknown key"));
+}
+
+#[test]
+fn config_set_rejects_unknown_quant_listing_known_ones() {
+    let e = Env::new();
+    e.cmd()
+        .args(["config", "set", "recommend.quant", "q9_z"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Q6_K"));
+}
+
+fn recommend_json(e: &Env, extra: &[&str]) -> serde_json::Value {
+    let out = e
+        .cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+        .args(["recommend", "--json"])
+        .args(extra)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    serde_json::from_slice(&out).unwrap()
+}
+
+#[test]
+fn recommend_json_defaults_to_q6k() {
+    let e = Env::new();
+    let v = recommend_json(&e, &[]);
+    let rows = v.as_array().unwrap();
+    assert!(!rows.is_empty());
+    for r in rows {
+        assert_eq!(r["quant_name"], "Q6_K");
+        assert_ne!(r["fit"], "doesn't fit");
+    }
+    assert_eq!(rows[0]["model_id"], "qwen4-35b-a3b");
+}
+
+#[test]
+fn recommend_quant_any_lists_three_qwen4_quants() {
+    let e = Env::new();
+    let v = recommend_json(&e, &["--quant", "any"]);
+    let rows: Vec<_> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["model_id"] == "qwen4-35b-a3b")
+        .collect();
+    assert_eq!(rows.len(), 3);
+}
+
+#[test]
+fn recommend_table_has_header_and_footer() {
+    let e = Env::new();
+    e.cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+        .arg("recommend")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("MODEL          QUANT"))
+        .stdout(predicate::str::contains("EST. SPEED"))
+        .stdout(predicate::str::contains(
+            "* estimate; replaced by measured numbers after `torsion tune`",
+        ));
+}
+
+#[test]
+fn recommend_with_no_gpu_says_nothing_matches() {
+    let e = Env::new();
+    e.cmd()
+        .env("TORSION_HW_PROFILE", fixture("no_gpu.json"))
+        .arg("recommend")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No models match"));
+}
+
+#[test]
+fn recommend_rejects_unknown_quant_listing_known_ones() {
+    let e = Env::new();
+    e.cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+        .args(["recommend", "--quant", "q9_z"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Q4_K_M"));
+}
+
+#[test]
+fn recommend_min_ctx_accepts_suffixes() {
+    let e = Env::new();
+    e.cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+        .args(["recommend", "--min-ctx", "1M", "--json"])
+        .assert()
+        .success();
+    e.cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+        .args(["recommend", "--min-ctx", "128k", "--json"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn hw_prints_machine_and_pcie_link() {
+    let e = Env::new();
+    e.cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+        .arg("hw")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("RTX 4060"))
+        .stdout(predicate::str::contains("PCIe 4.0 x8"))
+        .stdout(predicate::str::contains("8.9"));
+}
+
+#[test]
+fn hw_without_gpu_reports_note_and_succeeds() {
+    let e = Env::new();
+    e.cmd()
+        .env("TORSION_HW_PROFILE", fixture("no_gpu.json"))
+        .arg("hw")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No NVIDIA GPU or driver"))
+        .stdout(predicate::str::contains("NVIDIA driver not found"));
+}
+
+fn write_model(path: &Path, arch: &str, name: &str) -> usize {
+    let data = GgufBuilder::new()
+        .kv("general.architecture", Value::String(arch.into()))
+        .kv("general.name", Value::String(name.into()))
+        .kv("general.file_type", Value::U32(15))
+        .tensor("t", &[32], GgmlType::F32)
+        .build();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, &data).unwrap();
+    data.len()
+}
+
+#[test]
+fn models_lists_ollama_model_from_configured_dir() {
+    let e = Env::new();
+    let ollama = e.tmp.path().join("ollama");
+    let hex = "ab".repeat(32);
+    let n = write_model(
+        &ollama.join(format!("blobs/sha256-{hex}")),
+        "qwen35",
+        "Qwen3.5 9B",
+    );
+    let manifest = format!(
+        r#"{{"layers":[{{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:{hex}","size":{n}}}]}}"#
+    );
+    let mp = ollama.join("manifests/registry.ollama.ai/library/qwen3.5/9b");
+    fs::create_dir_all(mp.parent().unwrap()).unwrap();
+    fs::write(mp, manifest).unwrap();
+    e.cmd()
+        .args(["config", "set", "paths.ollama_dir"])
+        .arg(&ollama)
+        .assert()
+        .success();
+    e.cmd()
+        .arg("models")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("NAME"))
+        .stdout(predicate::str::contains("qwen3.5:9b"))
+        .stdout(predicate::str::contains("untested"));
+}
+
+#[test]
+fn models_marks_unknown_architecture_unsupported_and_json_works() {
+    let e = Env::new();
+    let dir = e.tmp.path().join("llama");
+    write_model(&dir.join("x.gguf"), "llama", "Tiny");
+    e.cmd()
+        .args(["config", "set", "paths.llama_cpp_dir"])
+        .arg(&dir)
+        .assert()
+        .success();
+    e.cmd()
+        .args(["models", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("unsupported"));
+}
+
+#[test]
+fn pull_unknown_model_lists_catalog_ids() {
+    let e = Env::new();
+    e.cmd()
+        .args(["pull", "nope:q4"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("qwen4-35b-a3b"))
+        .stderr(predicate::str::starts_with("error:"));
+}
+
+#[test]
+fn pull_downloads_from_hf_endpoint() {
+    let e = Env::new();
+    let body: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+    let sha = format!("{:x}", Sha256::digest(&body));
+    let catalog = format!(
+        r#"[[models]]
+id = "tiny"
+family = "tiny"
+architecture = "llama"
+engine = "llama"
+license = "mit"
+max_context = 32768
+kv_bytes_per_token_fp16 = 1024
+experts = 0
+experts_per_token = 0
+
+[[models.quants]]
+name = "Q4_K_M"
+label = "Q4_K_M"
+repo = "acme/tiny-GGUF"
+revision = "abc123"
+
+[[models.quants.files]]
+path = "tiny-Q4_K_M.gguf"
+size = {size}
+sha256 = "{sha}"
+
+[models.quants.weights]
+dense_bytes = 5000
+expert_bytes = 0
+table_bytes = 0
+"#,
+        size = body.len()
+    );
+    let cat_path = e.tmp.path().join("catalog.toml");
+    fs::write(&cat_path, catalog).unwrap();
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let served = body.clone();
+    let t = std::thread::spawn(move || {
+        let req = server.recv().unwrap();
+        assert_eq!(req.url(), "/acme/tiny-GGUF/resolve/abc123/tiny-Q4_K_M.gguf");
+        req.respond(tiny_http::Response::from_data(served)).unwrap();
+    });
+
+    let assert = e
+        .cmd()
+        .env("TORSION_CATALOG", &cat_path)
+        .env("HF_ENDPOINT", format!("http://127.0.0.1:{port}"))
+        .args(["pull", "tiny:q4_k_m"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("tiny-Q4_K_M.gguf"));
+    t.join().unwrap();
+    drop(assert);
+    let file = e
+        .home
+        .join("models")
+        .join("acme__tiny-GGUF")
+        .join("tiny-Q4_K_M.gguf");
+    assert_eq!(fs::read(file).unwrap(), body);
 }

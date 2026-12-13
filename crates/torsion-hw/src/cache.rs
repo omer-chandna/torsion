@@ -48,6 +48,13 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// Reads the cached measurements without ever measuring; `None` when there is
+/// no cache file or its fingerprint belongs to a different machine configuration.
+pub fn load_cached(cache: &Path, profile: &HardwareProfile) -> Option<Measurements> {
+    let c = read_cache(cache)?;
+    (c.fingerprint == fingerprint(profile)).then_some(c.measurements)
+}
+
 /// Returns cached measurements when the fingerprint still matches (and `force`
 /// is false); otherwise measures, stores the result and returns it.
 ///

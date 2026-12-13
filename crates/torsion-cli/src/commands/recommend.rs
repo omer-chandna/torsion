@@ -27,7 +27,8 @@ pub struct Args {
     /// Only this license.
     #[arg(long)]
     license: Option<String>,
-    /// Minimum context: a number, `128K` or `1M`.
+    /// Minimum context: a number, `128K` or `1M`; rows that don't fit have no context and are
+    /// hidden by this filter.
     #[arg(long)]
     min_ctx: Option<String>,
     /// Print JSON instead of a table.

@@ -732,3 +732,15 @@ fn config_set_stores_absolute_paths() {
         .assert()
         .stdout("none\n");
 }
+
+#[test]
+fn min_ctx_help_explains_it_hides_rows_that_do_not_fit() {
+    let e = Env::new();
+    e.cmd()
+        .args(["recommend", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "rows that don't fit have no context and are hidden by this filter",
+        ));
+}

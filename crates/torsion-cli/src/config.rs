@@ -134,7 +134,7 @@ pub fn parse_fit(s: &str) -> Result<FitFilter> {
     FitFilter::from_str(s).map_err(|e| anyhow!(e))
 }
 
-fn parse_speed(s: &str) -> Result<f64> {
+pub fn parse_speed(s: &str) -> Result<f64> {
     s.trim()
         .parse::<f64>()
         .ok()

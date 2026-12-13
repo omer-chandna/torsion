@@ -580,3 +580,16 @@ fn hw_without_measurements_prints_no_link_comparison() {
         .stdout(predicate::str::contains("well below").not())
         .stdout(predicate::str::contains("measured host").not());
 }
+
+#[test]
+fn min_speed_rejects_bad_values() {
+    let e = Env::new();
+    for bad in ["-1", "NaN", "inf"] {
+        e.cmd()
+            .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+            .args(["recommend", "--min-speed", bad])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("invalid speed"));
+    }
+}

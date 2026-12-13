@@ -1,4 +1,4 @@
-use crate::config::{check_quant, parse_ctx, parse_fit};
+use crate::config::{check_quant, parse_ctx, parse_fit, parse_speed};
 use crate::{commands, table};
 use anyhow::Result;
 use clap::Parser;
@@ -19,7 +19,7 @@ pub struct Args {
     #[arg(long)]
     fit: Option<String>,
     /// Minimum estimated tokens per second.
-    #[arg(long)]
+    #[arg(long, value_parser = parse_speed, allow_negative_numbers = true)]
     min_speed: Option<f64>,
     /// Only this model family.
     #[arg(long)]

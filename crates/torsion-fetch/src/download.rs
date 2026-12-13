@@ -267,7 +267,36 @@ impl Downloader {
         }
         let parent = dest.parent().expect("dest has a parent");
         fs::create_dir_all(parent)?;
-        let part = with_suffix(&dest, ".part");
+
+        // A sidecar lock, never the `.part` itself: on Windows a lock on the
+        // part would block this call's own writes.
+        let lock_path = with_suffix(&dest, ".lock");
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Err(FetchError::Busy(dest)),
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let result = self.download_locked(file, &dest, on);
+        drop(lock);
+        if result.is_ok() {
+            let _ = fs::remove_file(&lock_path);
+        }
+        result
+    }
+
+    fn download_locked(
+        &self,
+        file: &HfFile,
+        dest: &Path,
+        on: &mut dyn FnMut(Progress),
+    ) -> Result<PathBuf, FetchError> {
+        let parent = dest.parent().expect("dest has a parent");
+        let part = with_suffix(dest, ".part");
 
         let mut part_len = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
         if part_len > file.size {
@@ -389,17 +418,17 @@ impl Downloader {
         if !actual.eq_ignore_ascii_case(&file.sha256) {
             let _ = fs::remove_file(&part);
             return Err(FetchError::HashMismatch {
-                path: dest,
+                path: dest.to_path_buf(),
                 expected: file.sha256.clone(),
                 actual,
             });
         }
         if dest.exists() {
-            fs::remove_file(&dest)?;
+            fs::remove_file(dest)?;
         }
-        fs::rename(&part, &dest)?;
+        fs::rename(&part, dest)?;
         on(Progress::Done);
-        Ok(dest)
+        Ok(dest.to_path_buf())
     }
 }
 

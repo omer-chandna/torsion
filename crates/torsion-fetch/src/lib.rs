@@ -33,6 +33,8 @@ pub enum FetchError {
     },
     #[error("not enough disk space: need {needed} bytes, {available} available")]
     InsufficientSpace { needed: u64, available: u64 },
+    #[error("another torsion pull is downloading {}", .0.display())]
+    Busy(PathBuf),
     #[error("GGUF error: {0}")]
     Gguf(#[from] GgufError),
 }

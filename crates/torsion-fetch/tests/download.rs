@@ -697,3 +697,27 @@ fn rehash_reports_progress() {
         Progress::Rehashing { done, total } if *done == 3 * MIB as u64 && *total == 3 * MIB as u64
     )));
 }
+
+#[test]
+fn concurrent_download_of_the_same_file_is_refused() {
+    let data = pattern(MIB);
+    let server = file_server(data.clone(), FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = dest_of(tmp.path());
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let lock_path = format!("{}.lock", dest.display());
+    let held = fs::File::create(&lock_path).unwrap();
+    held.try_lock().unwrap();
+    let err = dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap_err();
+    assert!(matches!(err, FetchError::Busy(_)), "{err:?}");
+    assert!(err.to_string().contains("another torsion pull"), "{err}");
+    assert_eq!(server.requests().len(), 0);
+    drop(held);
+    // Once the other holder is gone the download goes through and cleans up.
+    dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap();
+    assert!(!Path::new(&lock_path).exists());
+}

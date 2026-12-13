@@ -1,0 +1,73 @@
+[[models]]
+id = "qwen4-35b-a3b"
+family = "qwen4"
+architecture = "qwen4exp"
+engine = "qwen4exp"
+license = "apache-2.0"
+max_context = 1048576
+kv_bytes_per_token_fp16 = 22528
+experts = 256
+experts_per_token = 8
+
+[[models.quants]]
+name = "Q6_K"
+label = "UD-Q6_K"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+revision = "3260a77d6f04ad2a5b227b1915b6a1d148140fad"
+
+[[models.quants.files]]
+path = "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf"
+size = 29186981984
+sha256 = "7a514ffeccea084e8e3713aac9b63f0df1d14c39b2aa806b845ae2645d4d550a"
+
+[[models.quants.files]]
+path = "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf"
+size = 21760487616
+sha256 = "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+
+[models.quants.weights]
+dense_bytes = 2619895296
+expert_bytes = 26138902528
+table_bytes = 22177665024
+
+[[models.quants]]
+name = "Q5_K_M"
+label = "UD-Q5_K_M"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+revision = "3260a77d6f04ad2a5b227b1915b6a1d148140fad"
+
+[[models.quants.files]]
+path = "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf"
+size = 27017822816
+sha256 = "c771c1adb2327a9948a272853e727b2e416a2e8f05b1f2dd4dfc73a9cb05db5d"
+
+[[models.quants.files]]
+path = "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf"
+size = 15360344256
+sha256 = "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e"
+
+[models.quants.weights]
+dense_bytes = 2424590336
+expert_bytes = 24232591360
+table_bytes = 15709978624
+
+[[models.quants]]
+name = "Q4_K_M"
+label = "UD-Q4_K_M"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+revision = "3260a77d6f04ad2a5b227b1915b6a1d148140fad"
+
+[[models.quants.files]]
+path = "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+size = 23664328800
+sha256 = "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433"
+
+[[models.quants.files]]
+path = "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"
+size = 11520258240
+sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+
+[models.quants.weights]
+dense_bytes = 2600603136
+expert_bytes = 20703084544
+table_bytes = 11869892608

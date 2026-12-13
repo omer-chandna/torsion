@@ -364,7 +364,20 @@ struct CtxGuard {
     destroy: unsafe extern "C" fn(CuCtx) -> CuResult,
 }
 
+impl CtxGuard {
+    /// Destroys the context and reports the result, which `Drop` cannot.
+    fn release(self) -> Result<(), HwError> {
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `ctx` came from a successful cuCtxCreate_v2; `ManuallyDrop`
+        // keeps `Drop` from destroying it a second time.
+        let code = unsafe { (this.destroy)(this.ctx) };
+        cu_check(code, "cuCtxDestroy_v2")
+    }
+}
+
 impl Drop for CtxGuard {
+    /// Error-path cleanup only: a failing `Drop` has nowhere to report the
+    /// result, so the success path calls `release` instead.
     fn drop(&mut self) {
         // SAFETY: `ctx` came from a successful cuCtxCreate_v2 and is destroyed once.
         unsafe { (self.destroy)(self.ctx) };
@@ -376,7 +389,19 @@ struct DeviceBuf {
     free: unsafe extern "C" fn(CuDevPtr) -> CuResult,
 }
 
+impl DeviceBuf {
+    /// Frees the buffer and reports the result, which `Drop` cannot.
+    fn release(self) -> Result<(), HwError> {
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `ptr` came from a successful cuMemAlloc_v2; `ManuallyDrop`
+        // keeps `Drop` from freeing it a second time.
+        let code = unsafe { (this.free)(this.ptr) };
+        cu_check(code, "cuMemFree_v2")
+    }
+}
+
 impl Drop for DeviceBuf {
+    /// Error-path cleanup only; the success path calls `release`.
     fn drop(&mut self) {
         // SAFETY: `ptr` came from a successful cuMemAlloc_v2 and is freed once.
         unsafe { (self.free)(self.ptr) };
@@ -388,7 +413,19 @@ struct PinnedBuf {
     free: unsafe extern "C" fn(HostPtr) -> CuResult,
 }
 
+impl PinnedBuf {
+    /// Frees the buffer and reports the result, which `Drop` cannot.
+    fn release(self) -> Result<(), HwError> {
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `ptr` came from a successful cuMemAllocHost_v2; `ManuallyDrop`
+        // keeps `Drop` from freeing it a second time.
+        let code = unsafe { (this.free)(this.ptr) };
+        cu_check(code, "cuMemFreeHost")
+    }
+}
+
 impl Drop for PinnedBuf {
+    /// Error-path cleanup only; the success path calls `release`.
     fn drop(&mut self) {
         // SAFETY: `ptr` came from a successful cuMemAllocHost_v2 and is freed once.
         unsafe { (self.free)(self.ptr) };
@@ -442,7 +479,7 @@ pub(crate) fn measure_copies(index: u32) -> Result<(f64, f64), HwError> {
         cu_check(cu_dev_get(&mut dev, index as c_int), "cuDeviceGet")?;
         let mut ctx: CuCtx = std::ptr::null_mut();
         cu_check(cu_ctx_create(&mut ctx, 0, dev), "cuCtxCreate_v2")?;
-        let _ctx = CtxGuard {
+        let ctx_guard = CtxGuard {
             ctx,
             destroy: cu_ctx_destroy,
         };
@@ -479,7 +516,10 @@ pub(crate) fn measure_copies(index: u32) -> Result<(f64, f64), HwError> {
                 cu_check(cu_htod(dbuf.ptr, host.ptr, H2D_BYTES), "cuMemcpyHtoD_v2")?;
             }
             cu_check(cu_sync(), "cuCtxSynchronize")?;
-            (H2D_BYTES as f64 * H2D_REPS as f64) / t.elapsed().as_secs_f64().max(1e-9)
+            let rate = (H2D_BYTES as f64 * H2D_REPS as f64) / t.elapsed().as_secs_f64().max(1e-9);
+            dbuf.release()?;
+            host.release()?;
+            rate
         };
 
         // Device to device; the copies are asynchronous to the host, hence the syncs.
@@ -505,6 +545,9 @@ pub(crate) fn measure_copies(index: u32) -> Result<(f64, f64), HwError> {
         cu_check(cu_sync(), "cuCtxSynchronize")?;
         let d2d = 2.0 * n as f64 * D2D_REPS as f64 / t.elapsed().as_secs_f64().max(1e-9);
 
+        b.release()?;
+        a.release()?;
+        ctx_guard.release()?;
         Ok((h2d, d2d))
     }
 }

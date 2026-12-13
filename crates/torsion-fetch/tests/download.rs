@@ -1,0 +1,344 @@
+mod support;
+
+use std::fs;
+use std::io;
+use std::path::Path;
+use support::{FileOpts, Server, file_server, pattern, respond_json, respond_redirect};
+use torsion_fetch::{Downloader, FetchError, HfFile, Progress, read_remote_header};
+use torsion_gguf::Value;
+use torsion_gguf::testutil::GgufBuilder;
+
+const MIB: usize = 1024 * 1024;
+
+fn sha_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn plenty(_: &Path) -> io::Result<u64> {
+    Ok(u64::MAX / 2)
+}
+
+fn dl(url: &str) -> Downloader {
+    Downloader::new()
+        .unwrap()
+        .with_endpoint(url)
+        .with_token(None)
+        .with_space_fn(plenty)
+}
+
+fn hf_file(data: &[u8]) -> HfFile {
+    HfFile {
+        repo: "acme/model-GGUF".into(),
+        revision: "abc123".into(),
+        path: "model.gguf".into(),
+        size: data.len() as u64,
+        sha256: sha_hex(data),
+    }
+}
+
+fn dest_of(dir: &Path) -> std::path::PathBuf {
+    dir.join("acme__model-GGUF").join("model.gguf")
+}
+
+fn part_of(dir: &Path) -> std::path::PathBuf {
+    dir.join("acme__model-GGUF").join("model.gguf.part")
+}
+
+#[test]
+fn downloads_and_verifies_sha256() {
+    let data = pattern(3 * MIB);
+    let server = file_server(data.clone(), FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let mut events = Vec::new();
+    let out = dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |p| events.push(p))
+        .unwrap();
+    assert_eq!(out, dest_of(tmp.path()));
+    assert_eq!(fs::read(&out).unwrap(), data);
+    assert!(!part_of(tmp.path()).exists());
+    assert!(matches!(
+        events.first(),
+        Some(Progress::Started { total, resumed_from: 0 }) if *total == data.len() as u64
+    ));
+    assert!(matches!(events.last(), Some(Progress::Done)));
+    assert!(events.iter().any(|e| matches!(e, Progress::Verifying)));
+    let advanced: u64 = events
+        .iter()
+        .filter_map(|e| match e {
+            Progress::Advanced { bytes } => Some(*bytes),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(advanced, data.len() as u64);
+    assert_eq!(
+        server.requests()[0].path,
+        "/acme/model-GGUF/resolve/abc123/model.gguf"
+    );
+
+    // An existing destination of the right size is returned without a request.
+    let before = server.requests().len();
+    dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap();
+    assert_eq!(server.requests().len(), before);
+}
+
+#[test]
+fn resumes_from_partial_file_with_range_request() {
+    let data = pattern(3 * MIB);
+    let server = file_server(data.clone(), FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(part_of(tmp.path()).parent().unwrap()).unwrap();
+    fs::write(part_of(tmp.path()), &data[..MIB]).unwrap();
+    let mut started = None;
+    let out = dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |p| {
+            if let Progress::Started { resumed_from, .. } = p {
+                started = Some(resumed_from);
+            }
+        })
+        .unwrap();
+    assert_eq!(fs::read(out).unwrap(), data);
+    assert_eq!(started, Some(MIB as u64));
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].range.as_deref(), Some("bytes=1048576-"));
+}
+
+#[test]
+fn interrupted_download_keeps_part_and_resumes() {
+    let data = pattern(3 * MIB);
+    let server = file_server(
+        data.clone(),
+        FileOpts {
+            drop_first_after: Some(MIB + MIB / 2),
+            ..FileOpts::default()
+        },
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let file = hf_file(&data);
+    let err = dl(&server.url())
+        .download(&file, tmp.path(), &mut |_| {})
+        .unwrap_err();
+    assert!(matches!(err, FetchError::Network(_)), "{err:?}");
+    let part_len = fs::metadata(part_of(tmp.path())).unwrap().len();
+    assert!(part_len > 0 && part_len < data.len() as u64);
+
+    let out = dl(&server.url())
+        .download(&file, tmp.path(), &mut |_| {})
+        .unwrap();
+    assert_eq!(fs::read(out).unwrap(), data);
+    assert!(!part_of(tmp.path()).exists());
+    let reqs = server.requests();
+    assert_eq!(
+        reqs[1].range.as_deref(),
+        Some(format!("bytes={part_len}-").as_str())
+    );
+}
+
+#[test]
+fn hash_mismatch_deletes_part() {
+    let data = pattern(MIB);
+    let server = file_server(data.clone(), FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let mut file = hf_file(&data);
+    file.sha256 = "0".repeat(64);
+    let err = dl(&server.url())
+        .download(&file, tmp.path(), &mut |_| {})
+        .unwrap_err();
+    match err {
+        FetchError::HashMismatch {
+            expected, actual, ..
+        } => {
+            assert_eq!(expected, "0".repeat(64));
+            assert_eq!(actual, sha_hex(&data));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!part_of(tmp.path()).exists());
+    assert!(!dest_of(tmp.path()).exists());
+}
+
+#[test]
+fn insufficient_space_fails_before_any_request() {
+    let data = pattern(MIB);
+    let server = file_server(data.clone(), FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let err = dl(&server.url())
+        .with_space_fn(|_| Ok(10))
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap_err();
+    match err {
+        FetchError::InsufficientSpace { needed, available } => {
+            assert_eq!(needed, MIB as u64 + (1 << 30));
+            assert_eq!(available, 10);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(server.requests().len(), 0);
+}
+
+#[test]
+fn server_ignoring_range_restarts_cleanly() {
+    let data = pattern(3 * MIB);
+    let server = file_server(
+        data.clone(),
+        FileOpts {
+            ignore_range: true,
+            ..FileOpts::default()
+        },
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(part_of(tmp.path()).parent().unwrap()).unwrap();
+    fs::write(part_of(tmp.path()), &data[..MIB]).unwrap();
+    let mut started = None;
+    let out = dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |p| {
+            if let Progress::Started { resumed_from, .. } = p {
+                started = Some(resumed_from);
+            }
+        })
+        .unwrap();
+    assert_eq!(fs::read(out).unwrap(), data);
+    assert_eq!(started, Some(0));
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
+fn http_error_status_is_reported() {
+    let server = Server::start(|req, _| {
+        let _ = req.respond(tiny_http::Response::from_string("no").with_status_code(404));
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let data = pattern(1024);
+    let err = dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap_err();
+    assert!(
+        matches!(err, FetchError::Http { status: 404, .. }),
+        "{err:?}"
+    );
+}
+
+fn big_header_gguf() -> Vec<u8> {
+    let strings: Vec<Value> = (0..200_000)
+        .map(|i| Value::String(format!("token-{i:0>40}")))
+        .collect();
+    let bytes = GgufBuilder::new()
+        .kv("general.architecture", Value::String("llama".into()))
+        .kv("tokenizer.ggml.tokens", Value::Array(strings))
+        .build();
+    assert!(bytes.len() > 10 * MIB, "fixture is {} bytes", bytes.len());
+    bytes
+}
+
+#[test]
+fn read_remote_header_grows_range_until_parse() {
+    let server = file_server(big_header_gguf(), FileOpts::default());
+    let gguf = read_remote_header(&dl(&server.url()), &format!("{}/m.gguf", server.url())).unwrap();
+    assert_eq!(
+        gguf.metadata["general.architecture"].as_str(),
+        Some("llama")
+    );
+    let reqs = server.requests();
+    assert!(reqs.len() >= 2, "{reqs:?}");
+    assert_eq!(reqs[0].range.as_deref(), Some("bytes=0-8388607"));
+    assert_eq!(reqs[1].range.as_deref(), Some("bytes=0-16777215"));
+}
+
+#[test]
+fn read_remote_header_handles_server_ignoring_range() {
+    let server = file_server(
+        big_header_gguf(),
+        FileOpts {
+            ignore_range: true,
+            ..FileOpts::default()
+        },
+    );
+    let gguf = read_remote_header(&dl(&server.url()), &format!("{}/m.gguf", server.url())).unwrap();
+    assert!(gguf.metadata.contains_key("tokenizer.ggml.tokens"));
+}
+
+#[test]
+fn read_remote_header_reports_non_gguf() {
+    let server = file_server(pattern(1000), FileOpts::default());
+    let err =
+        read_remote_header(&dl(&server.url()), &format!("{}/m.gguf", server.url())).unwrap_err();
+    assert!(matches!(err, FetchError::Gguf(_)), "{err:?}");
+}
+
+const TREE_JSON: &str = r#"[
+  {"type":"file","oid":"x1","size":9,"path":"Q6/model-00001-of-00002.gguf",
+   "lfs":{"oid":"aaaa1111","size":12345,"pointerSize":134}},
+  {"type":"file","oid":"x2","size":300,"path":"Q6/README.md"},
+  {"type":"directory","oid":"x3","size":0,"path":"Q6/sub"},
+  {"type":"file","oid":"x4","size":9,"path":"Q6/model-00002-of-00002.gguf",
+   "lfs":{"oid":"bbbb2222","size":678,"pointerSize":134}}
+]"#;
+
+#[test]
+fn hf_tree_reads_size_and_sha256_from_lfs() {
+    let server = Server::start(|req, _| respond_json(req, TREE_JSON));
+    let files = dl(&server.url())
+        .hf_tree("acme/m-GGUF", "rev1", "Q6")
+        .unwrap();
+    assert_eq!(
+        server.requests()[0].path,
+        "/api/models/acme/m-GGUF/tree/rev1/Q6"
+    );
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].repo, "acme/m-GGUF");
+    assert_eq!(files[0].revision, "rev1");
+    assert_eq!(files[0].path, "Q6/model-00001-of-00002.gguf");
+    assert_eq!(files[0].size, 12345);
+    assert_eq!(files[0].sha256, "aaaa1111");
+    assert_eq!(files[1].size, 678);
+    assert_eq!(files[1].sha256, "bbbb2222");
+    assert_eq!(
+        files[0].url("https://hf.example"),
+        "https://hf.example/acme/m-GGUF/resolve/rev1/Q6/model-00001-of-00002.gguf"
+    );
+}
+
+#[test]
+fn token_is_not_forwarded_to_another_host_on_redirect() {
+    let data = pattern(4096);
+    let b = file_server(data.clone(), FileOpts::default());
+    let b_url = b.url();
+    let a_data = data.clone();
+    let a = Server::start(move |req, logged| {
+        if logged.path.contains("/resolve/") {
+            respond_redirect(req, &format!("{b_url}/blob"));
+        } else {
+            let _ = &a_data;
+            respond_json(req, "[]");
+        }
+    });
+    let endpoint = format!("http://localhost:{}", a.port);
+    let d = Downloader::new()
+        .unwrap()
+        .with_endpoint(&endpoint)
+        .with_token(Some("test-token".into()))
+        .with_space_fn(plenty);
+    d.hf_tree("acme/m", "r", "").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let file = HfFile {
+        repo: "acme/m".into(),
+        revision: "r".into(),
+        path: "model.gguf".into(),
+        size: data.len() as u64,
+        sha256: sha_hex(&data),
+    };
+    d.download(&file, tmp.path(), &mut |_| {}).unwrap();
+    for r in a.requests() {
+        assert_eq!(r.auth.as_deref(), Some("Bearer test-token"), "{r:?}");
+    }
+    assert_eq!(a.requests().len(), 2);
+    let b_reqs = b.requests();
+    assert_eq!(b_reqs.len(), 1);
+    assert_eq!(b_reqs[0].auth, None);
+}

@@ -1,8 +1,7 @@
 use crate::{commands, paths};
 use anyhow::{Result, bail};
 use clap::Parser;
-use std::time::Duration;
-use torsion_hw::{GpuInfo, HardwareProfile, Measurements};
+use torsion_hw::{GpuInfo, HardwareProfile, MeasureOptions, Measurements};
 
 #[derive(Parser)]
 pub struct Args {
@@ -80,12 +79,17 @@ fn print_measurements(m: &Measurements) {
     println!("Measured:");
     println!("  RAM copy: {}", gb_s(m.ram_copy_bytes_per_s));
     match &m.disk {
-        Some(d) => println!(
-            "  Disk: {} sequential, {} random ({})",
-            gb_s(d.seq_read_bytes_per_s),
-            gb_s(d.rand_read_bytes_per_s),
-            d.path.display()
-        ),
+        Some(d) => {
+            println!(
+                "  Disk: {} sequential, {} random ({})",
+                gb_s(d.seq_read_bytes_per_s),
+                gb_s(d.rand_read_bytes_per_s),
+                d.path.display()
+            );
+            if !d.direct {
+                println!("        (buffered read, page cache may inflate this)");
+            }
+        }
         None => match &m.disk_error {
             Some(why) => println!("  Disk: not measured ({why})"),
             None => println!("  Disk: not measured"),
@@ -147,9 +151,12 @@ pub fn run(args: Args) -> Result<()> {
             &profile,
             &commands::models_dir(&cfg),
             true,
-            Duration::from_secs(2),
+            &MeasureOptions::default(),
         )?;
-        profile.measured = Some(m);
+        if let Some(w) = &m.cache_warning {
+            eprintln!("warning: {w}");
+        }
+        profile.measured = Some(m.measurements);
     }
     if args.json {
         println!("{}", serde_json::to_string_pretty(&profile)?);

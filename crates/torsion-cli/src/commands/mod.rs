@@ -51,7 +51,8 @@ pub fn load_profile() -> Result<(HardwareProfile, bool)> {
         return Ok((profile, true));
     }
     let mut profile = torsion_hw::detect();
-    profile.measured = torsion_hw::load_cached(&paths::hw_cache_path(), &profile);
+    let models = models_dir(&load_config()?);
+    profile.measured = torsion_hw::load_cached(&paths::hw_cache_path(), &profile, &models);
     Ok((profile, false))
 }
 

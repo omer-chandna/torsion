@@ -7,9 +7,10 @@ mod memory;
 mod nvidia;
 mod profile;
 
-pub use cache::{fingerprint, load_cached, load_or_measure};
+pub use cache::{Measured, fingerprint, load_cached, load_or_measure};
 pub use measure::{
-    DiskMeasurement, GpuMeasurement, Measurements, measure_disk, measure_gpu, measure_ram,
+    DiskMeasurement, GpuMeasurement, MeasureOptions, Measurements, measure_disk, measure_gpu,
+    measure_ram,
 };
 pub use nvidia::DriverNvidia;
 pub use profile::{CpuInfo, GpuBackend, GpuInfo, HardwareProfile, HwError, NvidiaApi, RamInfo};

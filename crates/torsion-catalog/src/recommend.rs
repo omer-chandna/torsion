@@ -128,7 +128,9 @@ pub fn recommend(c: &Catalog, b: &Budget, f: &Filters) -> Vec<Recommendation> {
             if !f.fit.allows(fit) {
                 continue;
             }
-            let est = (fit != FitClass::DoesntFit).then(|| estimate_tok_s(m, q, &placement, b));
+            let est = (fit != FitClass::DoesntFit)
+                .then(|| estimate_tok_s(m, q, &placement, b))
+                .filter(|e| e.is_finite() && *e > 0.0);
             if f.min_speed.is_some_and(|s| est.is_none_or(|e| e < s))
                 || f.min_ctx.is_some_and(|c| context < c)
             {

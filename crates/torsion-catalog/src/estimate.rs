@@ -78,10 +78,15 @@ impl Budget {
         });
         let gpu_bw = gpu.map_or(0.0, |g| 0.8 * g.theoretical_bandwidth());
         let m = p.measured.as_ref();
-        let ram_bw = m.map_or(40e9, |m| 0.7 * m.ram_copy_bytes_per_s);
+        let ram_bw = m
+            .map(|m| m.ram_copy_bytes_per_s)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(40e9, |v| 0.7 * v);
         let ssd_bw = m
             .and_then(|m| m.disk.as_ref())
-            .map_or(3e9, |d| d.seq_read_bytes_per_s);
+            .map(|d| d.seq_read_bytes_per_s)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(3e9);
         Budget {
             vram_bytes,
             ram_bytes: p.ram.available_bytes.saturating_sub(ram_safety_bytes),

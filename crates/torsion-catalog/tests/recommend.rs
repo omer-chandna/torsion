@@ -379,3 +379,110 @@ fn free_disk_space_does_not_change_the_fit_class() {
     assert!(ctx >= 32_768);
     assert!(estimate_tok_s(&m, &m.quants[0], &p, &b) > 0.0);
 }
+
+fn measured(ram: f64, disk: f64) -> torsion_hw::Measurements {
+    torsion_hw::Measurements {
+        measured_at_unix: 0,
+        disk: Some(torsion_hw::DiskMeasurement {
+            path: "x".into(),
+            seq_read_bytes_per_s: disk,
+            rand_read_bytes_per_s: 1.0,
+            direct: true,
+        }),
+        disk_error: None,
+        ram_copy_bytes_per_s: ram,
+        gpus: vec![],
+    }
+}
+
+#[test]
+fn zero_measured_bandwidth_uses_defaults() {
+    for bad in [0.0, f64::NAN, -5.0, f64::INFINITY] {
+        let mut p = profile(16 * GIB, vec![gpu(None)]);
+        p.measured = Some(measured(bad, bad));
+        let b = Budget::from_profile(&p, 10 * GIB, 2 * GIB);
+        assert_eq!(b.ram_bw, 40e9, "{bad}");
+        assert_eq!(b.ssd_bw, 3e9, "{bad}");
+    }
+    let mut p = profile(16 * GIB, vec![gpu(None)]);
+    p.measured = Some(measured(10e9, 2e9));
+    let b = Budget::from_profile(&p, 10 * GIB, 2 * GIB);
+    assert_eq!((b.ram_bw, b.ssd_bw), (7e9, 2e9));
+}
+
+#[test]
+fn zero_estimate_is_none() {
+    let c = Catalog {
+        models: vec![moe()],
+    };
+    let b = Budget {
+        gpu_bw: 0.0,
+        ..budget(8.0, 16)
+    };
+    let rows = recommend(
+        &c,
+        &b,
+        &Filters {
+            quant: None,
+            fit: FitFilter::Any,
+            ..Filters::default()
+        },
+    );
+    assert!(!rows.is_empty());
+    for r in rows.iter().filter(|r| r.fit != FitClass::DoesntFit) {
+        assert_eq!(r.est_tok_s, None);
+    }
+}
+
+#[test]
+fn whole_moe_on_gpu_is_gpu_fit() {
+    let m = moe();
+    let (fit, p, _) = plan_preview(&m, &m.quants[0], &budget(40.0, 0));
+    assert_eq!(fit, FitClass::Gpu);
+    assert_eq!(
+        (p.expert_vram, p.expert_ram, p.expert_ssd),
+        (20 * GIB, 0, 0)
+    );
+}
+
+#[test]
+fn context_grows_with_spare_vram() {
+    let m = moe();
+    let kv = |c: u64| c * m.kv_bytes_per_token_fp16;
+    // dense + scratch + kv(32768) + 1 GiB headroom is the 32768 floor.
+    let base = 2 * GIB + 768 * MIB + kv(32_768) + GIB;
+    let at = |vram: u64| {
+        let b = Budget {
+            vram_bytes: vram,
+            ..budget(8.0, 16)
+        };
+        plan_preview(&m, &m.quants[0], &b).2
+    };
+    assert_eq!(at(base), 32_768);
+    assert_eq!(at(base + kv(65_536) - kv(32_768) - 1), 32_768);
+    assert_eq!(at(base + kv(65_536) - kv(32_768)), 65_536);
+}
+
+#[test]
+fn unranked_quant_is_excluded_by_bounds() {
+    let c = Catalog {
+        models: vec![model("dense", 0, vec![quant("TQ1_0", "TQ1_0", GIB, 0, 0)])],
+    };
+    let b = budget(8.0, 16);
+    let with = |min: Option<&str>, max: Option<&str>| {
+        recommend(
+            &c,
+            &b,
+            &Filters {
+                quant: None,
+                min_quant: min.map(Into::into),
+                max_quant: max.map(Into::into),
+                ..Filters::default()
+            },
+        )
+        .len()
+    };
+    assert_eq!(with(None, None), 1);
+    assert_eq!(with(Some("IQ1_S"), None), 0);
+    assert_eq!(with(None, Some("Q8_0")), 0);
+}

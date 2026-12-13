@@ -25,7 +25,7 @@ pub struct DirectFile {
     buffered: OnceLock<File>,
     /// Test seam: the next direct read fails with an invalid-parameter error.
     #[cfg(test)]
-    fail_next: AtomicBool,
+    fail_next: std::sync::atomic::AtomicUsize,
 }
 
 /// The OS error for "this file system rejects direct I/O" (EINVAL / ERROR_INVALID_PARAMETER).
@@ -111,13 +111,23 @@ impl DirectFile {
             direct: AtomicBool::new(direct),
             buffered: OnceLock::new(),
             #[cfg(test)]
-            fail_next: AtomicBool::new(false),
+            fail_next: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
     #[cfg(test)]
-    fn fail_next_direct_read(&self) {
-        self.fail_next.store(true, Ordering::SeqCst);
+    fn fail_next_direct_reads(&self, n: usize) {
+        // Treat the handle as direct even if the open already fell back, so the
+        // injected error always reaches the fallback path.
+        self.direct.store(true, Ordering::SeqCst);
+        self.fail_next.store(n, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn take_injected(&self) -> bool {
+        self.fail_next
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
     }
 
     /// The handle reads go through right now.
@@ -168,11 +178,14 @@ impl DirectFile {
         }
         let mut done = 0;
         while done < dst.len() {
+            // Whether this read goes through the direct handle (the flag may flip
+            // under us when another thread falls back first).
+            let was_direct = self.is_direct();
             let pos = offset.checked_add(done as u64).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "read offset overflows")
             })?;
             #[cfg(test)]
-            let injected = if self.is_direct() && self.fail_next.swap(false, Ordering::SeqCst) {
+            let injected = if was_direct && self.take_injected() {
                 #[cfg(windows)]
                 let code = 87;
                 #[cfg(unix)]
@@ -200,7 +213,7 @@ impl DirectFile {
                 #[cfg(windows)]
                 Err(e) if e.raw_os_error() == Some(38) => break, // ERROR_HANDLE_EOF
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) if self.is_direct() && is_direct_rejected(&e) => {
+                Err(e) if was_direct && is_direct_rejected(&e) => {
                     self.fall_back_to_buffered()?;
                 }
                 Err(e) => return Err(e),
@@ -251,11 +264,16 @@ mod tests {
             .write_all(&data)
             .unwrap();
         let f = DirectFile::open(&path).unwrap();
-        f.fail_next_direct_read();
+        f.fail_next_direct_reads(1);
         let mut scratch = AlignedBuf::new(4096);
         assert_eq!(
             f.read_range(5000, 9000, &mut scratch).unwrap(),
             &data[5000..14000]
+        );
+        assert_eq!(
+            f.fail_next.load(Ordering::SeqCst),
+            0,
+            "injected error was not consumed"
         );
         assert!(!f.is_direct());
         assert_eq!(f.read_range(0, 100, &mut scratch).unwrap(), &data[..100]);
@@ -263,5 +281,29 @@ mod tests {
             f.read_range(19_000, 5000, &mut scratch).unwrap(),
             &data[19_000..]
         );
+    }
+
+    #[test]
+    fn concurrent_einval_on_a_shared_handle_both_succeed() {
+        let data: Vec<u8> = (0..20_000usize).map(|i| (i % 251) as u8).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.bin");
+        std::fs::write(&path, &data).unwrap();
+        for _ in 0..50 {
+            let f = DirectFile::open(&path).unwrap();
+            f.fail_next_direct_reads(2);
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                for _ in 0..2 {
+                    s.spawn(|| {
+                        let mut scratch = AlignedBuf::new(4096);
+                        barrier.wait();
+                        let got = f.read_range(100, 9000, &mut scratch).unwrap();
+                        assert_eq!(got, &data[100..9100]);
+                    });
+                }
+            });
+            assert!(!f.is_direct());
+        }
     }
 }

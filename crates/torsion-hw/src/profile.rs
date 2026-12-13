@@ -37,6 +37,15 @@ pub enum GpuBackend {
     Cuda,
 }
 
+impl GpuBackend {
+    /// The lowercase name used in engine labels (`qwen4exp/cuda`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GpuBackend::Cuda => "cuda",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct GpuInfo {
     pub index: u32,

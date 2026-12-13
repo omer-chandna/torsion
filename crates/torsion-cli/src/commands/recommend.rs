@@ -104,7 +104,10 @@ pub fn run(args: Args) -> Result<()> {
                 r.est_tok_s
                     .map_or("-".to_string(), |s| format!("~{s:.0} tok/s*")),
                 table::context(r.context),
-                format!("{}/cuda", r.engine),
+                match profile.gpus.first() {
+                    Some(g) => format!("{}/{}", r.engine, g.backend.as_str()),
+                    None => r.engine.clone(),
+                },
             ]
         })
         .collect();

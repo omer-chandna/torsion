@@ -604,3 +604,33 @@ fn pull_unknown_quant_of_known_model() {
         .stderr(predicate::str::contains("has no quant 'q8_0'"))
         .stderr(predicate::str::contains("UD-Q6_K, UD-Q5_K_M, UD-Q4_K_M"));
 }
+
+/// The ENGINE cell of the first table row (the last column).
+fn first_engine_cell(e: &Env, profile: &str, extra: &[&str]) -> String {
+    let out = e
+        .cmd()
+        .env("TORSION_HW_PROFILE", fixture(profile))
+        .arg("recommend")
+        .args(extra)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8(out).unwrap();
+    let row = text
+        .lines()
+        .find(|l| l.starts_with("qwen4-35b-a3b"))
+        .unwrap_or_else(|| panic!("no row in:\n{text}"));
+    row.split_whitespace().last().unwrap().to_string()
+}
+
+#[test]
+fn engine_column_follows_the_gpu_backend() {
+    let e = Env::new();
+    assert_eq!(first_engine_cell(&e, "rtx4060.json", &[]), "qwen4exp/cuda");
+    assert_eq!(
+        first_engine_cell(&e, "no_gpu.json", &["--fit", "any"]),
+        "qwen4exp"
+    );
+}

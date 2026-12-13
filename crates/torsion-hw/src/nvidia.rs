@@ -267,3 +267,159 @@ impl NvidiaApi for DriverNvidia {
         }
     }
 }
+
+// ---- copy-bandwidth benchmark (driver API only) ----
+
+type CuCtx = *mut std::ffi::c_void;
+type CuDevPtr = u64; // CUdeviceptr (unsigned long long)
+type HostPtr = *mut std::ffi::c_void;
+
+struct CtxGuard {
+    ctx: CuCtx,
+    destroy: unsafe extern "C" fn(CuCtx) -> CuResult,
+}
+
+impl Drop for CtxGuard {
+    fn drop(&mut self) {
+        // SAFETY: `ctx` came from a successful cuCtxCreate_v2 and is destroyed once.
+        unsafe { (self.destroy)(self.ctx) };
+    }
+}
+
+struct DeviceBuf {
+    ptr: CuDevPtr,
+    free: unsafe extern "C" fn(CuDevPtr) -> CuResult,
+}
+
+impl Drop for DeviceBuf {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` came from a successful cuMemAlloc_v2 and is freed once.
+        unsafe { (self.free)(self.ptr) };
+    }
+}
+
+struct PinnedBuf {
+    ptr: HostPtr,
+    free: unsafe extern "C" fn(HostPtr) -> CuResult,
+}
+
+impl Drop for PinnedBuf {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` came from a successful cuMemAllocHost_v2 and is freed once.
+        unsafe { (self.free)(self.ptr) };
+    }
+}
+
+/// Measures pinned host-to-device and device-to-device bandwidth (bytes/s) on
+/// device `index`. The device-to-device figure counts each copied byte twice
+/// (one read plus one write).
+pub(crate) fn measure_copies(index: u32) -> Result<(f64, f64), HwError> {
+    const MIB: usize = 1 << 20;
+    const H2D_BYTES: usize = 256 * MIB;
+    const H2D_REPS: u32 = 8;
+    const D2D_REPS: u32 = 4;
+
+    let lib = load_first(cuda_candidates()).ok_or(HwError::DriverNotFound)?;
+    type Init = unsafe extern "C" fn(c_uint) -> CuResult;
+    type DevGet = unsafe extern "C" fn(*mut CuDevice, c_int) -> CuResult;
+    type CtxCreate = unsafe extern "C" fn(*mut CuCtx, c_uint, CuDevice) -> CuResult;
+    type CtxDestroy = unsafe extern "C" fn(CuCtx) -> CuResult;
+    type MemAlloc = unsafe extern "C" fn(*mut CuDevPtr, usize) -> CuResult;
+    type MemFree = unsafe extern "C" fn(CuDevPtr) -> CuResult;
+    type HostAlloc = unsafe extern "C" fn(*mut HostPtr, usize) -> CuResult;
+    type HostFree = unsafe extern "C" fn(HostPtr) -> CuResult;
+    type HtoD = unsafe extern "C" fn(CuDevPtr, *const std::ffi::c_void, usize) -> CuResult;
+    type DtoD = unsafe extern "C" fn(CuDevPtr, CuDevPtr, usize) -> CuResult;
+    type MemInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> CuResult;
+    type CtxSync = unsafe extern "C" fn() -> CuResult;
+
+    let cu_init: Init = *sym(&lib, "cuInit")?;
+    let cu_dev_get: DevGet = *sym(&lib, "cuDeviceGet")?;
+    let cu_ctx_create: CtxCreate = *sym(&lib, "cuCtxCreate_v2")?;
+    let cu_ctx_destroy: CtxDestroy = *sym(&lib, "cuCtxDestroy_v2")?;
+    let cu_alloc: MemAlloc = *sym(&lib, "cuMemAlloc_v2")?;
+    let cu_free: MemFree = *sym(&lib, "cuMemFree_v2")?;
+    let cu_host_alloc: HostAlloc = *sym(&lib, "cuMemAllocHost_v2")?;
+    let cu_host_free: HostFree = *sym(&lib, "cuMemFreeHost")?;
+    let cu_htod: HtoD = *sym(&lib, "cuMemcpyHtoD_v2")?;
+    let cu_dtod: DtoD = *sym(&lib, "cuMemcpyDtoD_v2")?;
+    let cu_mem_info: MemInfo = *sym(&lib, "cuMemGetInfo_v2")?;
+    let cu_sync: CtxSync = *sym(&lib, "cuCtxSynchronize")?;
+
+    // SAFETY: every call below matches the CUDA driver API signature declared
+    // above; out-pointers are valid locals, device and host allocations are
+    // sized for the copies made on them, and the RAII guards (declared in
+    // reverse order of dependence) release everything on every path while
+    // `lib` is still loaded.
+    unsafe {
+        cu_check(cu_init(0), "cuInit")?;
+        let mut dev: CuDevice = 0;
+        cu_check(cu_dev_get(&mut dev, index as c_int), "cuDeviceGet")?;
+        let mut ctx: CuCtx = std::ptr::null_mut();
+        cu_check(cu_ctx_create(&mut ctx, 0, dev), "cuCtxCreate_v2")?;
+        let _ctx = CtxGuard {
+            ctx,
+            destroy: cu_ctx_destroy,
+        };
+
+        let device_alloc = |bytes: usize| -> Result<DeviceBuf, HwError> {
+            let mut p: CuDevPtr = 0;
+            cu_check(cu_alloc(&mut p, bytes), "cuMemAlloc_v2")?;
+            Ok(DeviceBuf {
+                ptr: p,
+                free: cu_free,
+            })
+        };
+
+        let mut free_mem = 0usize;
+        let mut total_mem = 0usize;
+        cu_check(
+            cu_mem_info(&mut free_mem, &mut total_mem),
+            "cuMemGetInfo_v2",
+        )?;
+
+        // Host to device from pinned memory.
+        let h2d = {
+            let mut hp: HostPtr = std::ptr::null_mut();
+            cu_check(cu_host_alloc(&mut hp, H2D_BYTES), "cuMemAllocHost_v2")?;
+            let host = PinnedBuf {
+                ptr: hp,
+                free: cu_host_free,
+            };
+            let dbuf = device_alloc(H2D_BYTES)?;
+            cu_check(cu_htod(dbuf.ptr, host.ptr, H2D_BYTES), "cuMemcpyHtoD_v2")?; // warm-up
+            cu_check(cu_sync(), "cuCtxSynchronize")?;
+            let t = std::time::Instant::now();
+            for _ in 0..H2D_REPS {
+                cu_check(cu_htod(dbuf.ptr, host.ptr, H2D_BYTES), "cuMemcpyHtoD_v2")?;
+            }
+            cu_check(cu_sync(), "cuCtxSynchronize")?;
+            (H2D_BYTES as f64 * H2D_REPS as f64) / t.elapsed().as_secs_f64().max(1e-9)
+        };
+
+        // Device to device; the copies are asynchronous to the host, hence the syncs.
+        let mut free_after = 0usize;
+        cu_check(
+            cu_mem_info(&mut free_after, &mut total_mem),
+            "cuMemGetInfo_v2",
+        )?;
+        let n = (1usize << 30).min(free_mem.min(free_after) / 4) / MIB * MIB;
+        if n == 0 {
+            return Err(HwError::Driver(
+                "not enough free VRAM for the device copy benchmark".into(),
+            ));
+        }
+        let a = device_alloc(n)?;
+        let b = device_alloc(n)?;
+        cu_check(cu_dtod(b.ptr, a.ptr, n), "cuMemcpyDtoD_v2")?; // warm-up
+        cu_check(cu_sync(), "cuCtxSynchronize")?;
+        let t = std::time::Instant::now();
+        for _ in 0..D2D_REPS {
+            cu_check(cu_dtod(b.ptr, a.ptr, n), "cuMemcpyDtoD_v2")?;
+        }
+        cu_check(cu_sync(), "cuCtxSynchronize")?;
+        let d2d = 2.0 * n as f64 * D2D_REPS as f64 / t.elapsed().as_secs_f64().max(1e-9);
+
+        Ok((h2d, d2d))
+    }
+}

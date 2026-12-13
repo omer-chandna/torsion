@@ -1,10 +1,16 @@
 //! Hardware detection: CPU, RAM and NVIDIA GPUs (driver only, no CUDA toolkit).
 
+mod cache;
 mod cpu;
+mod measure;
 mod memory;
 mod nvidia;
 mod profile;
 
+pub use cache::{fingerprint, load_or_measure};
+pub use measure::{
+    DiskMeasurement, GpuMeasurement, Measurements, measure_disk, measure_gpu, measure_ram,
+};
 pub use nvidia::DriverNvidia;
 pub use profile::{CpuInfo, GpuBackend, GpuInfo, HardwareProfile, HwError, NvidiaApi, RamInfo};
 
@@ -39,5 +45,6 @@ pub fn detect_with(nv: &dyn NvidiaApi) -> HardwareProfile {
         ram: memory::detect_ram(),
         gpus,
         notes,
+        measured: None,
     }
 }

@@ -12,6 +12,9 @@ pub struct HardwareProfile {
     pub gpus: Vec<GpuInfo>,
     #[serde(default)]
     pub notes: Vec<String>,
+    /// Bandwidths measured on this machine; `None` until a benchmark has run.
+    #[serde(default)]
+    pub measured: Option<crate::measure::Measurements>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

@@ -346,3 +346,36 @@ fn model_open_with_crafted_offset_does_not_panic() {
     assert!(torsion_gguf::GgufModel::open(&p).is_err());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn duplicate_metadata_key_is_rejected() {
+    let bytes = GgufBuilder::new()
+        .kv("general.name", Value::String("a".into()))
+        .kv("general.name", Value::String("b".into()))
+        .build();
+    match parse(&bytes) {
+        Err(GgufError::DuplicateKey(k)) => assert_eq!(k, "general.name"),
+        other => panic!("expected DuplicateKey, got {other:?}"),
+    }
+}
+
+#[test]
+fn duplicate_tensor_name_is_rejected() {
+    let bytes = GgufBuilder::new()
+        .tensor("w", &[8], GgmlType::F32)
+        .tensor("w", &[8], GgmlType::F32)
+        .build();
+    match parse(&bytes) {
+        Err(GgufError::BadTensor(m)) => assert!(m.contains("duplicate tensor name"), "{m}"),
+        other => panic!("expected BadTensor, got {other:?}"),
+    }
+}
+
+#[test]
+fn aligned_huge_offset_is_outside_the_file() {
+    let bytes = one_tensor_file(0, &[4], u64::MAX - u64::MAX % 32, 16);
+    match parse(&bytes) {
+        Err(GgufError::BadTensor(m)) => assert!(m.contains("outside the file"), "{m}"),
+        other => panic!("expected BadTensor, got {other:?}"),
+    }
+}

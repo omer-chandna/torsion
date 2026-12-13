@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -180,12 +180,22 @@ impl GgufFile {
             let key = c.string("key length")?;
             let ty = c.u32()?;
             let val = c.value(ty, 0)?;
+            if metadata.contains_key(&key) {
+                return Err(GgufError::DuplicateKey(key));
+            }
             metadata.insert(key, val);
         }
 
-        let mut tensors = Vec::with_capacity((tensor_count as usize).min(MAX_PREALLOC));
+        let mut tensors: Vec<TensorInfo> =
+            Vec::with_capacity((tensor_count as usize).min(MAX_PREALLOC));
+        let mut seen = HashSet::new();
         for _ in 0..tensor_count {
             let name = c.string("tensor name length")?;
+            if !seen.insert(name.clone()) {
+                return Err(GgufError::BadTensor(format!(
+                    "{name}: duplicate tensor name"
+                )));
+            }
             let n_dims = u64::from(c.u32()?);
             if n_dims > MAX_TENSOR_DIMS || n_dims.saturating_mul(8) > c.remaining() {
                 return Err(GgufError::TooLarge {

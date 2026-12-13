@@ -75,16 +75,17 @@ impl GgufModel {
 
     /// Open a model from any of its shards (or a plain single-file model).
     pub fn open(path: &Path) -> Result<Self, GgufError> {
-        let shards = Self::split_paths(path).unwrap_or_else(|| vec![path.to_path_buf()]);
+        let split = Self::split_paths(path);
+        let named_split = split.is_some();
+        let shards = split.unwrap_or_else(|| vec![path.to_path_buf()]);
         let count = shards.len();
-        let is_split = count > 1 || Self::split_paths(path).is_some();
 
         let mut files = Vec::with_capacity(count);
         let mut shard_sizes = Vec::with_capacity(count);
         for (i, p) in shards.iter().enumerate() {
             let size = match std::fs::metadata(p) {
                 Ok(m) => m.len(),
-                Err(e) if is_split && e.kind() == std::io::ErrorKind::NotFound => {
+                Err(e) if named_split && e.kind() == std::io::ErrorKind::NotFound => {
                     let name = p.file_name().map_or_else(
                         || p.display().to_string(),
                         |n| n.to_string_lossy().into_owned(),
@@ -94,6 +95,24 @@ impl GgufModel {
                 Err(e) => return Err(e.into()),
             };
             let file = GgufFile::open(p)?;
+            // A lone `-00001-of-00001` shard without split keys is a plain file.
+            let is_split = if count == 1 {
+                named_split && file.get("split.count").is_some()
+            } else {
+                true
+            };
+            if !named_split
+                && let Some(n) = int(&file, "split.count")
+                && n > 1
+            {
+                let name = p.file_name().map_or_else(
+                    || p.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                return Err(bad(format!(
+                    "{name} declares split.count {n} but is not named <prefix>-NNNNN-of-MMMMM.gguf"
+                )));
+            }
             if is_split {
                 let no = int(&file, "split.no");
                 let cnt = int(&file, "split.count");
@@ -128,7 +147,7 @@ impl GgufModel {
                 });
             }
         }
-        if is_split
+        if (count > 1 || named_split && files[0].get("split.count").is_some())
             && let Some(expected) = int(&files[0], "split.tensors.count")
             && expected != tensors.len() as i64
         {

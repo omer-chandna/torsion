@@ -45,10 +45,19 @@ fn display_name(m: &LocalModel) -> String {
 }
 
 /// `incomplete` > `catalog` > `untested` > `unsupported`.
-fn status(m: &LocalModel, catalog: &Catalog) -> &'static str {
-    if !m.complete {
-        return "incomplete";
+fn classify(complete: bool, in_catalog: bool, architecture: &str) -> &'static str {
+    if !complete {
+        "incomplete"
+    } else if in_catalog {
+        "catalog"
+    } else if matches!(architecture, "qwen35" | "qwen4exp") {
+        "untested"
+    } else {
+        "unsupported"
     }
+}
+
+fn status(m: &LocalModel, catalog: &Catalog) -> &'static str {
     let file = m.path.file_name().and_then(|f| f.to_str());
     let in_catalog = catalog.models.iter().flat_map(|c| &c.quants).any(|q| {
         q.total_bytes() == m.total_bytes
@@ -56,13 +65,7 @@ fn status(m: &LocalModel, catalog: &Catalog) -> &'static str {
                 .first()
                 .is_some_and(|f| f.path.rsplit('/').next() == file)
     });
-    if in_catalog {
-        "catalog"
-    } else if matches!(m.architecture.as_str(), "qwen35" | "qwen4exp") {
-        "untested"
-    } else {
-        "unsupported"
-    }
+    classify(m.complete, in_catalog, &m.architecture)
 }
 
 pub fn run(args: Args) -> Result<()> {
@@ -125,4 +128,20 @@ pub fn run(args: Args) -> Result<()> {
         )
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify;
+
+    #[test]
+    fn status_precedence() {
+        // Incomplete wins over everything, even a catalog match.
+        assert_eq!(classify(false, true, "qwen4exp"), "incomplete");
+        assert_eq!(classify(false, false, "llama"), "incomplete");
+        assert_eq!(classify(true, true, "qwen4exp"), "catalog");
+        assert_eq!(classify(true, false, "qwen35"), "untested");
+        assert_eq!(classify(true, false, "qwen4exp"), "untested");
+        assert_eq!(classify(true, false, "llama"), "unsupported");
+    }
 }

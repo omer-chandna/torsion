@@ -32,7 +32,7 @@ These environment variables exist so tests and developers can control the enviro
 | `TORSION_HOME` | Overrides the Torsion config and data directory. Without it, Windows keeps `config.toml` in `%APPDATA%\torsion` and `models\` and `hw.json` in `%LOCALAPPDATA%\torsion`; Linux and macOS use `~/.torsion`. |
 | `TORSION_HW_PROFILE` | Path to a JSON hardware profile that replaces detection; the measurement cache is ignored. |
 | `TORSION_CATALOG` | Path to a TOML catalog that replaces the embedded one. |
-| `TORSION_DISK_FREE` | Free disk space in bytes, replacing the real value (download space checks and `recommend`). |
+| `TORSION_DISK_FREE` | Free disk space in bytes, replacing the real value (download space checks only; `recommend` ignores free space). |
 | `HF_ENDPOINT` | Overrides the Hugging Face download endpoint (tests point it at a local server). |
 
 Tests that run the CLI also set `HF_TOKEN=""` and `HF_HOME` to a temp directory, so a real Hugging Face token never reaches a test server, and point `OLLAMA_MODELS`, `LLAMA_CACHE` and `HF_HUB_CACHE` (plus every `paths.*` config key a test does not use) at empty temp directories, so `torsion models` never scans the real user's model folders.

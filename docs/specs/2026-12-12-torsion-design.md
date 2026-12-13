@@ -33,7 +33,7 @@ the model or datacenter GPUs.
 6. **GPU + CPU hybrid expert compute**: experts resident in VRAM run on the GPU, experts resident in RAM can run on
    the CPU in parallel; the autotuner picks per machine.
 7. **Every qwen-coder-kernel technique carries over**: speculative decoding (MTP drafts, prompt-lookup drafts,
-   draft policy v2, wide verify, replay-commit rollback), 8-bit KV cache, prefix cache with recurrent-state
+   draft policy v2, wide verify, replay-commit rollback), compressed KV cache (8-bit, and now 8-bit K + 4-bit V), prefix cache with recurrent-state
    snapshots, batched int8 tensor-core prefill, split attention.
 8. **Two engines in v1**: `qwen35` (dense hybrid, ported from qwen-coder-kernel; the regression baseline) and
    `qwen4exp` (Qwen4 35B-A3B; the flagship target).
@@ -47,7 +47,7 @@ Measured on the author's machine (RTX 4060 8 GB on PCIe 4.0 x8, Ryzen 5 7600X, 3
   token-identical to Torsion's own greedy decode. Measured as the geometric mean over the six prompts (the
   aggregate qwen-coder-kernel's draft-policy work used), per-prompt numbers reported, at `--ctx 32768` with the fp16
   KV cache, using the chat template's default mode (thinking on or off as the template defaults; if the template
-  has a toggle, both are reported and the default-mode number is the gate). Model file: Unsloth `UD-Q6_K` (6.10).
+  has a toggle, both are reported and the default-mode number is the gate). Model file: Unsloth `UD-Q6_K` (6.11).
 - **Faster than everything else on the same machine and model file** (author's goal: "blow everything else out of
   the water"): decode tok/s on the coding benchmark and agent-turn latency both beat llama.cpp's best configuration
   (sweeps of `--n-cpu-moe N` / `-ot` expert offload, with its own MTP / speculative decoding enabled where
@@ -62,6 +62,8 @@ Measured on the author's machine (RTX 4060 8 GB on PCIe 4.0 x8, Ryzen 5 7600X, 3
   flags.
 - **Greedy output matches llama.cpp** for the first 64 tokens on 6 of 6 benchmark prompts, both engines (same check
   as `benchmarks/llama_match.py`).
+- **Context, Qwen4 35B-A3B at Q6_K** (my proposal): ≥ 256K usable context on the author's machine, with decode at
+  256K no more than 15% slower than at 32K, and the KV quality suite (§7) passing in the default KV mode.
 - OpenCode completes a multi-step agent task against `torsion serve` with tool calls.
 
 Back-of-envelope behind the 75 tok/s target (to be replaced by measurement): per token Qwen4 reads ~2.3 GB of
@@ -84,7 +86,8 @@ code-heavy prompts reusing experts across columns.
 
 - Speculative output that differs from greedy. Speed claims always come with token identity.
 - Recommending a model/quant that then fails to load, runs out of memory, or runs far below its estimate.
-- Writing to the SSD during inference (no swap files, no write-back caches): streaming is read-only.
+- Writing to the SSD during inference (no swap files, no write-back caches, no KV cache on disk): streaming is
+  read-only.
 - Phoning home: no telemetry; network access only for model downloads the user asked for.
 - Requiring a compiler or CUDA toolkit on the user's machine.
 
@@ -139,7 +142,7 @@ torsion recommend --min-quant q4_k_m --fit gpu+ram --min-speed 40 --family qwen4
 torsion pull qwen4-35b-a3b:q6_k    # download (resumable) + verify hash
 torsion models                     # downloaded + discovered local GGUFs
 torsion tune qwen4-35b-a3b:q6_k    # explicit autotune (otherwise runs on first load), --force to redo
-torsion serve [--port 8090] [--ctx 65536] [--kv8]
+torsion serve [--port 8090] [--ctx 262144] [--kv k8v4|kv8|fp16]
 torsion bench <model> [--suite coding]
 ```
 
@@ -154,7 +157,7 @@ qwen3.8-9b         Q4_K_M   5.8G   gpu            ...
 ```
 
 (Qwen4 sizes include the 21.8 GB / 11.5 GB n-gram table, which is read a few rows per token and lives on SSD; see
-6.10. Illustrative rows; the estimator produces the real ones.)
+6.11. Illustrative rows; the estimator produces the real ones.)
 
 Fit classes: `gpu` (all weights in VRAM, except embedding-style tables that are read a few rows per token: token
 embedding, n-gram / per-layer embedding tables), `gpu+ram`, `gpu+ram+ssd`, `doesn't fit` (hidden unless
@@ -263,7 +266,7 @@ usage profile (if one exists), tunables. Output: a placement map — for every t
 
 Rules:
 
-1. Reserve VRAM for scratch, KV cache at the requested context and recurrent state. **Maximize RAM residency of
+1. Reserve VRAM for scratch, recurrent state and the VRAM part of the KV cache (6.8). **Maximize RAM residency of
    experts (author's direction):** the RAM budget is the RAM available at load time minus a 2 GB safety margin
    (`--ram-budget` / `config.toml` override). Every byte of expert kept in RAM instead of on SSD shortens agent
    follow-up turns, which touch nearly every expert.
@@ -350,8 +353,8 @@ time. Exposed via `torsion bench` and `GET /torsion/stats`.
 ### 6.7 Generation runtime (`torsion-runtime`)
 
 Ported from qwen-coder-kernel: MTP and prompt-lookup drafting with draft policy v2, verify up to 12 columns, replay
-commit, prefix cache with snapshots at chat-message boundaries (including inside a chunk), 8-bit KV cache (opt-in
-`--kv8`, as now), split attention.
+commit, prefix cache with snapshots at chat-message boundaries (including inside a chunk), compressed KV cache
+and KV tiering (6.8), split attention.
 
 **Speculative decoding is always on (author's decision).** There is no user-facing plain-decode mode. Plain greedy
 decode exists only inside the test suite and autotuner, as the reference that speculative output must equal.
@@ -368,13 +371,60 @@ through an indirection table), instead of a launch per expert. A persistent mega
 `AK_BACKEND_PERSISTENT` approach of qwen-coder-kernel's `megakernel.cu`) is an engine tunable, kept if it measures
 faster.
 
-### 6.8 Server (`torsion-server`)
+### 6.8 KV cache and context window
+
+Qwen4 keeps a KV cache in only 11 of 41 layers (10 full-attention layers + the MTP layer); the 30 DeltaNet layers
+have fixed-size recurrent state. Estimated from the GGUF metadata and llama.cpp's `qwen4exp` loader: ~22.5 KB per
+token in fp16 (2 KV heads × 256 dims × K and V × 11 layers), plus the sparse-attention indexer's keys (128 dims,
+raw + pooled over blocks of 4 tokens; a few KB per token). The builder confirms the exact layout first.
+
+**KV precision modes** (author's decision: push the envelope):
+
+| mode | per token (est.) | status |
+|---|---:|---|
+| `k8v4`: 8-bit keys, 4-bit values | ~8.4 KB | **default for qwen4exp** once the KV quality suite passes |
+| `kv8`: 8-bit keys and values (ported from qwen-coder-kernel) | ~11.3 KB | fallback if `k8v4` fails the suite on a model |
+| `fp16` | ~22.5 KB | reference; always available |
+
+- Values tolerate 4 bits better than keys; key outliers sit in fixed channels, so keys use per-head, per-token
+  scales with the scale layout chosen by measurement (builder's call), values use per-token group scales.
+- **Quantization is per token**, so chunk boundaries never change stored values: prefix-cache restores are bitwise
+  equal to a fresh run, and decode and verify read identical KV, so speculative output equals the greedy reference
+  in every mode.
+- The default is per engine and per model in the catalog; an engine/model only defaults to `k8v4` after passing
+  the suite (§7), otherwise `kv8`, otherwise `fp16`.
+
+**Indexer-guided KV tiering** (qwen4exp; author's decision). Qwen4's sparse attention already selects the 2,048
+most relevant past tokens (plus the recent tail) for each query, so the full KV cache does not need to live in VRAM:
+
+- VRAM holds the indexer keys for the whole context, the recent tail, and a **hot KV set** (entries selected
+  recently; LRU, size a tunable). Pinned RAM holds the full KV cache. KV never goes to SSD (it is written every
+  token).
+- Each step: the indexer runs on the GPU over its keys → selected positions → hits are read in place; misses are
+  gathered from RAM (one batched copy per layer), or attention over the RAM-resident part runs on the CPU with the
+  same arithmetic rule as experts (6.6), whichever the autotuner measures faster.
+- Selections change slowly between consecutive tokens, so most should hit the hot set. Worst case per token: ~2 MB
+  per layer × 11 layers ≈ 23 MB from RAM (~1.7 ms over PCIe x8); expected ~0.3 ms with the hot set. Measured and
+  reported like expert hit rates.
+- For speculative verify, the union of selected positions across columns is fetched once per layer.
+- Below 2,048 cached tokens attention is dense and everything stays in VRAM.
+- The indexer keys also get 8-bit storage if the suite allows it (they dominate VRAM use at very long context).
+
+**Planner trade-off.** KV in RAM competes with experts for RAM. Given the requested context, the planner computes
+the RAM the KV cache needs, gives the rest to experts, and reports the expected decode cost of the experts pushed
+to SSD. `torsion recommend` shows usable context per fit class; on a 64 GB machine the model's full 1M context is
+reachable.
+
+**Ruled out:** lossy KV eviction (StreamingLLM, H2O, SnapKV): it changes output, and the indexer gives the memory
+savings without discarding anything.
+
+### 6.9 Server (`torsion-server`)
 
 OpenAI chat completions (streaming and not), tool calls (Qwen `<tool_call>` XML → OpenAI `tool_calls`), `/v1/models`,
 chat template rendered from the GGUF with minijinja. Default port 8090 (OpenCode auto-discovers :8000 as vLLM with
 tools off). Loads a model on first request, unloads after 1 h idle. Bound to 127.0.0.1 unless `--host` is given.
 
-### 6.9 Autotuner (`torsion-tune`)
+### 6.10 Autotuner (`torsion-tune`)
 
 On first load of a (model file hash, quant, GPU, driver version, Torsion version) tuple, or on `torsion tune`:
 
@@ -388,12 +438,12 @@ On first load of a (model file hash, quant, GPU, driver version, Torsion version
    - *arithmetic-changing* (prefill chunk size when it changes split-K, attention slice tiers): the candidate's
      speculative output must equal its own greedy output, its greedy output must agree with llama.cpp at least as
      long as the reference does on the tuning prompts, and its logits must correlate ≥ 0.9995 with the reference.
-   - The 8-bit KV cache is never chosen by the tuner; it stays a user opt-in.
+   - KV precision is never chosen by the tuner: it is the default mode (6.8) or the user's `--kv` choice.
 5. Store the winner and measured speeds in the tuning cache (`~/.torsion/tune/…json`); `recommend` uses them.
 
 Budget: ≤ 3 minutes by default, progress shown; `--quick` for ~30 s.
 
-### 6.10 Engines in v1
+### 6.11 Engines in v1
 
 **`qwen35/cuda`** — port of qwen-coder-kernel (`qwen35_model.cu`, `qgemm.cuh`, `qgemv.cuh`, `ops.cuh`,
 `decode_ops.cuh`, `dequant.cuh`) onto the engine ABI. Kernel code changes only where the ABI requires.
@@ -443,6 +493,11 @@ catalog uses Unsloth's files by default and lists `ggml-org/Qwen4-35B-A3B-GGUF` 
   `attn_bench.cu` / `gemm_bench.cu`).
 - **Model tests** (local GPU, opt-in marker): logits hash, speculative == greedy, prefix cache == fresh, llama.cpp
   greedy match (when `LLAMA_CPP_BIN` is set).
+- **KV quality suite** (local GPU; gates the default KV mode per model): logit correlation vs fp16 ≥ 0.999 at 4K,
+  32K and 128K; needle-in-a-haystack and multi-key retrieval at 32K-256K with a pass rate no lower than fp16;
+  llama.cpp greedy agreement no shorter than fp16's; prefix cache == fresh bitwise in every mode; speculative ==
+  greedy in every mode; an agent-session replay. Tiered KV must produce logits bitwise equal to untiered KV in the
+  same precision mode.
 - **Streaming tests** (CI, CPU-only): planner decisions on synthetic hardware profiles; direct-I/O reader against
   buffered reads; prefetcher on recorded routing traces (hit-rate regression on a frozen trace).
 - **Benchmarks**: `torsion bench` suites (coding decode, agent-session replay, long context), interleaved A/B
@@ -471,7 +526,7 @@ catalog uses Unsloth's files by default and lists `ggml-org/Qwen4-35B-A3B-GGUF` 
 | M3 | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers | greedy matches llama.cpp 64 tokens on 6/6; GPU-only expert streaming from pinned RAM |
 | M4 | SSD tier + 2-layer lookahead | Q6_K runs on the 8 GB card; per-layer hit rates reported; fitted correction evaluated |
 | M5 | Hybrid CPU expert compute + autotuner | AVX-512/AVX2 expert kernels bit-identical to GPU; autotuner chooses compute location |
-| M6 | Speculative decoding, prefix cache, KV8 on qwen4exp, then the performance push | every success criterion in §2 met; **v1.0 release** |
+| M6 | Speculative decoding, prefix cache, compressed + tiered KV (6.8) on qwen4exp, then the performance push | every success criterion in §2 met; **v1.0 release** |
 
 M6's performance push pulls in work until the bar is met. Candidates, each adopted only if measured faster
 (interleaved A/B, bit-identical where it must be):

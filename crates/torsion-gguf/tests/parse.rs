@@ -379,3 +379,23 @@ fn aligned_huge_offset_is_outside_the_file() {
         other => panic!("expected BadTensor, got {other:?}"),
     }
 }
+
+#[test]
+fn builder_handles_zero_alignment() {
+    let bytes = GgufBuilder::new()
+        .kv("general.alignment", Value::U32(0))
+        .tensor("w", &[8], GgmlType::F32)
+        .build();
+    assert!(matches!(parse(&bytes), Err(GgufError::BadAlignment(0))));
+}
+
+#[test]
+#[should_panic(expected = "one element type")]
+fn builder_rejects_mixed_type_arrays() {
+    let _ = GgufBuilder::new()
+        .kv(
+            "mixed",
+            Value::Array(vec![Value::U32(1), Value::String("a".into())]),
+        )
+        .build();
+}

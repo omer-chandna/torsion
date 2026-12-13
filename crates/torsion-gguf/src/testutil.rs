@@ -48,6 +48,10 @@ fn put_value(out: &mut Vec<u8>, v: &Value) {
         Value::F64(x) => out.extend_from_slice(&x.to_le_bytes()),
         Value::Array(a) => {
             let elem = a.first().map_or(4, type_id);
+            assert!(
+                a.iter().all(|e| type_id(e) == elem),
+                "GGUF arrays hold one element type"
+            );
             out.extend_from_slice(&elem.to_le_bytes());
             out.extend_from_slice(&(a.len() as u64).to_le_bytes());
             for e in a {
@@ -88,6 +92,12 @@ impl GgufBuilder {
             .find(|(k, _)| k == "general.alignment")
             .and_then(|(_, v)| v.as_u64())
             .unwrap_or(32);
+        // The declared value is still written; only the layout needs a usable one.
+        let alignment = if alignment.is_power_of_two() {
+            alignment
+        } else {
+            32
+        };
         let align_up = |v: u64| v.div_ceil(alignment) * alignment;
 
         let mut out = Vec::new();

@@ -90,3 +90,23 @@ fn shared_file_reads_from_threads() {
         }
     });
 }
+
+#[test]
+fn one_handle_per_thread_reads_correct_bytes_concurrently() {
+    let (_dir, path) = pattern_file();
+    let data = pattern();
+    std::thread::scope(|s| {
+        for t in 0..4usize {
+            let (path, data) = (&path, &data);
+            s.spawn(move || {
+                let f = DirectFile::open(path).unwrap();
+                let mut scratch = AlignedBuf::new(4096);
+                for i in 0..50usize {
+                    let offset = (t * 100_003 + i * 977) % (LEN - 600);
+                    let got = f.read_range(offset as u64, 500, &mut scratch).unwrap();
+                    assert_eq!(got, &data[offset..offset + 500]);
+                }
+            });
+        }
+    });
+}

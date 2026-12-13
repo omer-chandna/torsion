@@ -10,7 +10,10 @@ const ALIGN64: u64 = DIRECT_ALIGN as u64;
 /// A read-only file opened for direct I/O (falls back to buffered I/O when the
 /// OS or file system rejects it; see [`DirectFile::is_direct`]).
 ///
-/// Reads are positional, so one `DirectFile` can be shared between threads.
+/// Reads are positional, so a `DirectFile` can be shared between threads, but
+/// on Windows concurrent reads through one handle are serialized by the OS
+/// (the handle is not opened for overlapped I/O). For parallel throughput open
+/// one `DirectFile` per thread.
 pub struct DirectFile {
     file: File,
     len: u64,

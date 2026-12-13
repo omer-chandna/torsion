@@ -149,8 +149,12 @@ pub fn measure_disk(dir: &Path, budget: Duration) -> io::Result<DiskMeasurement>
             (p, Some(guard))
         }
     };
-    let file = DirectFile::open(&path)?;
-    let len = file.len();
+    // One handle per benchmark thread: on Windows concurrent reads through a
+    // single non-overlapped handle are serialized by the OS.
+    let files = (0..BENCH_THREADS)
+        .map(|_| DirectFile::open(&path))
+        .collect::<io::Result<Vec<_>>>()?;
+    let len = files[0].len();
     if len < (RAND_CHUNK.max(SEQ_CHUNK) as u64) * 2 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -166,7 +170,7 @@ pub fn measure_disk(dir: &Path, budget: Duration) -> io::Result<DiskMeasurement>
         let mut i = t as u64;
         loop {
             let off = (i % seq_chunks) * SEQ_CHUNK as u64;
-            bytes += file.read_aligned(off, &mut buf)? as u64;
+            bytes += files[t].read_aligned(off, &mut buf)? as u64;
             i += BENCH_THREADS as u64;
             if Instant::now() >= deadline {
                 return Ok(bytes);
@@ -181,7 +185,7 @@ pub fn measure_disk(dir: &Path, budget: Duration) -> io::Result<DiskMeasurement>
         let mut bytes = 0u64;
         loop {
             let off = (xorshift(&mut state) % slots) * 4096;
-            bytes += file.read_aligned(off, &mut buf)? as u64;
+            bytes += files[t].read_aligned(off, &mut buf)? as u64;
             if Instant::now() >= deadline {
                 return Ok(bytes);
             }

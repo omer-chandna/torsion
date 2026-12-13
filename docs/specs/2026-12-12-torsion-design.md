@@ -1,6 +1,6 @@
 # Torsion: design
 
-Status: draft for approval · 2026-12-12
+Status: approved by the author · 2026-12-13
 
 ## 1. Intent
 
@@ -65,6 +65,10 @@ Measured on the author's machine (RTX 4060 8 GB on PCIe 4.0 x8, Ryzen 5 7600X, 3
 - **Context, Qwen4 35B-A3B at Q6_K** (my proposal): ≥ 256K usable context on the author's machine, with decode at
   256K no more than 15% slower than at 32K, and the KV quality suite (§7) passing in the default KV mode.
 - OpenCode completes a multi-step agent task against `torsion serve` with tool calls.
+
+Q6_K is the target every criterion is judged on (author's decision). The same benchmark suites also run on
+Unsloth `UD-Q5_K_M` and `UD-Q4_K_M` and are reported next to Q6_K (not gated), so `recommend` and the docs show the
+measured speed / latency / fit trade-off between quants on the author's machine.
 
 Back-of-envelope behind the 75 tok/s target (to be replaced by measurement): per token Qwen4 reads ~2.3 GB of
 non-expert weights (mostly Q8_0 in the Unsloth file; VRAM, ~10 ms) plus 8 routed experts × 40 layers × ~2.4 MB ≈

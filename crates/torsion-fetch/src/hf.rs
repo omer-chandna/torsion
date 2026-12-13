@@ -1,5 +1,5 @@
 use crate::FetchError;
-use crate::download::Downloader;
+use crate::download::{Downloader, redact_url, same_origin, scrub_urls};
 use serde::Deserialize;
 
 /// A file in a Hugging Face repository at a pinned revision.
@@ -47,6 +47,33 @@ fn build_url(endpoint: &str, segs: &[&str]) -> Option<reqwest::Url> {
     Some(url)
 }
 
+/// Most pages `hf_tree` follows before it stops.
+const MAX_PAGES: usize = 100;
+
+/// The `rel="next"` target of the `Link` headers, resolved against `base`.
+fn next_link(resp: &reqwest::blocking::Response, base: &reqwest::Url) -> Option<reqwest::Url> {
+    for value in resp.headers().get_all(reqwest::header::LINK) {
+        let mut rest = value.to_str().ok()?;
+        while let Some(start) = rest.find('<') {
+            let after = &rest[start + 1..];
+            let end = after.find('>')?;
+            let target = &after[..end];
+            let tail = &after[end + 1..];
+            let params = &tail[..tail.find('<').unwrap_or(tail.len())];
+            let is_next = params.split([';', ',']).any(|p| {
+                let p = p.trim().to_ascii_lowercase().replace('"', "");
+                p.strip_prefix("rel=")
+                    .is_some_and(|v| v.split_whitespace().any(|r| r == "next"))
+            });
+            if is_next {
+                return base.join(target).ok();
+            }
+            rest = tail;
+        }
+    }
+    None
+}
+
 #[derive(Deserialize)]
 struct TreeEntry {
     path: String,
@@ -68,17 +95,29 @@ impl Downloader {
         revision: &str,
         dir: &str,
     ) -> Result<Vec<HfFile>, FetchError> {
-        let url = format!(
-            "{}/api/models/{repo}/tree/{revision}/{dir}",
-            self.endpoint()
-        );
-        let resp = self.send(self.get(&url))?;
-        let entries: Vec<TreeEntry> = resp.json().map_err(|e| {
-            FetchError::Network(format!(
-                "bad tree response from {}: {e}",
-                crate::download::redact_str(&url)
-            ))
+        let endpoint = reqwest::Url::parse(self.endpoint()).map_err(|_| {
+            FetchError::Network("the Hugging Face endpoint is not a valid URL".into())
         })?;
+        let mut segs = vec!["api", "models"];
+        segs.extend(repo.split('/'));
+        segs.push("tree");
+        segs.push(revision);
+        segs.extend(dir.split('/').filter(|s| !s.is_empty()));
+        let mut next = build_url(self.endpoint(), &segs);
+        let mut entries: Vec<TreeEntry> = Vec::new();
+        for _ in 0..MAX_PAGES {
+            let Some(url) = next.take() else { break };
+            let resp = self.send(self.get(url.as_str()))?;
+            next = next_link(&resp, &url).filter(|n| same_origin(n, &endpoint));
+            let page: Vec<TreeEntry> = resp.json().map_err(|e| {
+                FetchError::Network(format!(
+                    "bad tree response from {}: {}",
+                    redact_url(&url),
+                    scrub_urls(&e.to_string())
+                ))
+            })?;
+            entries.extend(page);
+        }
         Ok(entries
             .into_iter()
             .filter_map(|e| {

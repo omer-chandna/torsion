@@ -835,3 +835,56 @@ fn paths_are_percent_encoded() {
         "/acme/model-GGUF/resolve/refs%2Fpr%2F1/dir/a%20b%23c.gguf"
     );
 }
+#[test]
+fn hf_tree_follows_next_links() {
+    let entry = |n: &str| format!(r#"{{"path":"{n}","lfs":{{"oid":"aa","size":1}}}}"#);
+    let (p1, p2) = (
+        format!("[{}]", entry("a.gguf")),
+        format!("[{}]", entry("b.gguf")),
+    );
+    let base = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let b2 = base.clone();
+    let server = Server::start(move |req, logged| {
+        let origin = b2.lock().unwrap().clone();
+        let (body, link) = if logged.path.contains("cursor=2") {
+            (p2.clone(), None)
+        } else {
+            (
+                p1.clone(),
+                Some(format!(
+                    "<{origin}/api/models/acme/m/tree/r/?cursor=2>; rel=\"next\""
+                )),
+            )
+        };
+        let mut resp = tiny_http::Response::from_string(body)
+            .with_header(ranged_hdr("Content-Type", "application/json"));
+        if let Some(l) = link {
+            resp = resp.with_header(ranged_hdr("Link", &l));
+        }
+        let _ = req.respond(resp);
+    });
+    *base.lock().unwrap() = server.url();
+    let files = dl(&server.url()).hf_tree("acme/m", "r", "").unwrap();
+    let names: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(names, ["a.gguf", "b.gguf"]);
+
+    // A next link to another origin is not followed.
+    let other = Server::start(|req, _| respond_json(req, "[]"));
+    let o = other.url();
+    let first = Server::start(move |req, _| {
+        let _ = req.respond(
+            tiny_http::Response::from_string(format!(
+                "[{}]",
+                r#"{"path":"a.gguf","lfs":{"oid":"aa","size":1}}"#
+            ))
+            .with_header(ranged_hdr("Content-Type", "application/json"))
+            .with_header(ranged_hdr(
+                "Link",
+                &format!("<{o}/next?cursor=9>; rel=\"next\""),
+            )),
+        );
+    });
+    let files = dl(&first.url()).hf_tree("acme/m", "r", "").unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(other.requests().is_empty());
+}

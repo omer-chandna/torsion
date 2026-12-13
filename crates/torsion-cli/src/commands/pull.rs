@@ -14,6 +14,20 @@ pub fn run(args: Args) -> Result<()> {
     let cfg = commands::load_config()?;
     let catalog = commands::load_catalog()?;
     let Some((_, quant)) = catalog.find(&args.spec) else {
+        if let Some((id, quant)) = args.spec.split_once(':')
+            && let Some(m) = catalog
+                .models
+                .iter()
+                .find(|m| m.id.eq_ignore_ascii_case(id.trim()))
+        {
+            let labels: Vec<&str> = m.quants.iter().map(|q| q.label.as_str()).collect();
+            bail!(
+                "model '{}' has no quant '{}'; available: {}",
+                m.id,
+                quant.trim(),
+                labels.join(", ")
+            );
+        }
         let known: Vec<String> = catalog
             .models
             .iter()

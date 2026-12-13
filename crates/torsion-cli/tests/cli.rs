@@ -593,3 +593,14 @@ fn min_speed_rejects_bad_values() {
             .stderr(predicate::str::contains("invalid speed"));
     }
 }
+
+#[test]
+fn pull_unknown_quant_of_known_model() {
+    let e = Env::new();
+    e.cmd()
+        .args(["pull", "qwen4-35b-a3b:q8_0"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("has no quant 'q8_0'"))
+        .stderr(predicate::str::contains("UD-Q6_K, UD-Q5_K_M, UD-Q4_K_M"));
+}

@@ -9,7 +9,7 @@ use torsion_stream::DirectFile;
 fn small() -> MeasureOptions {
     MeasureOptions {
         budget: Duration::from_millis(200),
-        disk_bench_bytes: 64 << 20,
+        disk_bench_bytes: 32 << 20,
         ram_bench_bytes: 16 << 20,
     }
 }

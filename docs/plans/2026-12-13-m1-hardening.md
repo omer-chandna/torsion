@@ -24,7 +24,7 @@ fixes complete)
 - Config file: `~/.torsion/config.toml` on Linux/macOS, `%APPDATA%\torsion\config.toml` on Windows; `TORSION_HOME`
   overrides the directory. Models and `hw.json` live in `%LOCALAPPDATA%\torsion` on Windows.
 - Fit class names exactly: `gpu`, `gpu+ram`, `gpu+ram+ssd`, `doesn't fit`. Free disk space does not affect fit.
-- SDLC: branch `feat/m0-m1-foundation`; conventional commit messages, one concern per commit; **no AI co-author
+- SDLC: branch `fix/m1-hardening` from `main`; conventional commit messages, one concern per commit; **no AI co-author
   trailers or AI attribution anywhere**.
 - CI: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`
   on `ubuntu-latest`, `windows-latest`, `macos-latest`. Tests never touch the real network.

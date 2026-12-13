@@ -307,7 +307,16 @@ impl Downloader {
         match lock.try_lock() {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => return Err(FetchError::Busy(dest)),
+            // A file system without locking (e.g. smbfs): go on unlocked.
+            Err(fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => {}
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        // Whoever held the lock may have finished the file while we were
+        // checking above.
+        if fs::metadata(&dest).is_ok_and(|m| m.is_file() && m.len() == file.size) {
+            drop(lock);
+            let _ = fs::remove_file(&lock_path);
+            return Ok(dest);
         }
         let result = self.download_locked(file, &dest, on);
         drop(lock);
@@ -370,7 +379,6 @@ impl Downloader {
                             break (resp, true);
                         }
                         // The bytes are not the ones asked for: start over with a plain GET.
-                        File::create(&part)?;
                         hasher = Sha256::new();
                         resume_from = 0;
                     }

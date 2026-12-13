@@ -84,8 +84,9 @@ fn cu_check(code: CuResult, what: &str) -> Result<(), HwError> {
 }
 
 fn buf_to_string(buf: &[c_char]) -> String {
-    // SAFETY: the buffer was zero-initialised and passed to a call that writes a
-    // NUL-terminated string no longer than the buffer; we also force a NUL at the end.
+    // SAFETY: callers zero-initialise the buffer and pass at most `len - 1` bytes
+    // of capacity to the driver, so the final byte is always NUL and the string
+    // is terminated within the buffer.
     unsafe { CStr::from_ptr(buf.as_ptr()) }
         .to_string_lossy()
         .into_owned()
@@ -100,13 +101,16 @@ struct Nvml {
 impl Nvml {
     fn load() -> Option<Nvml> {
         let lib = load_first(&nvml_candidates())?;
-        let nvml = Nvml { lib };
-        let init: Symbol<unsafe extern "C" fn() -> c_int> = sym(&nvml.lib, "nvmlInit_v2").ok()?;
-        // SAFETY: nvmlInit_v2 takes no arguments.
-        if unsafe { init() } != NVML_SUCCESS {
-            return None;
+        {
+            let init: Symbol<unsafe extern "C" fn() -> c_int> = sym(&lib, "nvmlInit_v2").ok()?;
+            // SAFETY: nvmlInit_v2 takes no arguments.
+            if unsafe { init() } != NVML_SUCCESS {
+                return None;
+            }
         }
-        Some(nvml)
+        // Built only after a successful init, so `Drop` never shuts down an
+        // NVML that this value did not initialise (init is refcounted).
+        Some(Nvml { lib })
     }
 
     fn driver_version(&self) -> Option<String> {
@@ -114,7 +118,8 @@ impl Nvml {
             sym(&self.lib, "nvmlSystemGetDriverVersion").ok()?;
         let mut buf = [0 as c_char; 96];
         // SAFETY: buffer is valid for the given length.
-        let rc = unsafe { f(buf.as_mut_ptr(), buf.len() as c_uint) };
+        // One byte is held back so the string is always NUL-terminated.
+        let rc = unsafe { f(buf.as_mut_ptr(), (buf.len() - 1) as c_uint) };
         (rc == NVML_SUCCESS).then(|| buf_to_string(&buf))
     }
 

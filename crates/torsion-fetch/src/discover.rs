@@ -310,10 +310,7 @@ impl Ctx<'_> {
                 .iter()
                 .find(|l| l.media_type == OLLAMA_MODEL_LAYER)
             else {
-                (self.warn)(format!(
-                    "skipping manifest {}: no model layer",
-                    path.display()
-                ));
+                // Not a model (e.g. an adapter-only or empty manifest): nothing to list.
                 continue;
             };
             let Some(hex) = layer

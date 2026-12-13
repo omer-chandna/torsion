@@ -181,11 +181,16 @@ impl Ctx<'_> {
         let (shard_count, total_bytes, complete) = match GgufModel::split_paths(path) {
             Some(shards) => {
                 let sizes: Vec<Option<u64>> = shards.iter().map(|p| file_len(p)).collect();
-                (
-                    shards.len(),
-                    sizes.iter().flatten().sum(),
-                    sizes.iter().all(Option::is_some),
-                )
+                let mut complete = sizes.iter().all(Option::is_some);
+                if complete && let Err(e) = GgufModel::open(path) {
+                    // All shard files exist, but they do not form one model.
+                    complete = false;
+                    self.warn_once(
+                        path,
+                        format!("split model {} is inconsistent: {e}", path.display()),
+                    );
+                }
+                (shards.len(), sizes.iter().flatten().sum(), complete)
             }
             None => (1, file_len(path).unwrap_or(0), true),
         };

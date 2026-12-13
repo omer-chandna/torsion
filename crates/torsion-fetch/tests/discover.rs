@@ -117,7 +117,7 @@ fn finds_split_model_once_and_marks_incomplete_when_shard_missing() {
     let shard = |no: u16| {
         GgufBuilder::new()
             .kv("general.architecture", Value::String("llama".into()))
-            .split(no, 3, 3)
+            .split(no - 1, 3, 3)
             .tensor(&format!("t{no}"), &[32], GgmlType::F32)
             .build()
     };
@@ -129,7 +129,7 @@ fn finds_split_model_once_and_marks_incomplete_when_shard_missing() {
     for no in 1..=2u16 {
         let b = GgufBuilder::new()
             .kv("general.architecture", Value::String("llama".into()))
-            .split(no, 2, 2)
+            .split(no - 1, 2, 2)
             .tensor("t", &[32], GgmlType::F32)
             .build();
         write(&dir.join(format!("ok-{no:05}-of-00002.gguf")), &b);
@@ -157,7 +157,7 @@ fn split_model_without_first_shard_warns_and_is_skipped() {
     let tmp = tempfile::tempdir().unwrap();
     let b = GgufBuilder::new()
         .kv("general.architecture", Value::String("llama".into()))
-        .split(2, 2, 2)
+        .split(1, 2, 2)
         .tensor("t", &[32], GgmlType::F32)
         .build();
     write(&tmp.path().join("m-00002-of-00002.gguf"), &b);
@@ -369,4 +369,35 @@ fn oversized_manifest_is_skipped_with_one_warning() {
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("big"), "{warnings:?}");
     assert!(warnings[0].contains("too large"), "{warnings:?}");
+}
+
+fn split_shard(no: u16, count: u16, header_no: u16, header_count: u16) -> (String, Vec<u8>) {
+    let b = GgufBuilder::new()
+        .kv("general.architecture", Value::String("llama".into()))
+        .split(header_no, header_count, i32::from(count))
+        .tensor(&format!("t{no}"), &[32], GgmlType::F32)
+        .build();
+    (format!("bad-{no:05}-of-{count:05}.gguf"), b)
+}
+
+#[test]
+fn split_model_with_mismatched_shard_is_incomplete_with_one_warning() {
+    for (wrong_no, wrong_count, what) in [(0, 2, "split.no"), (1, 3, "split.count")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (n1, b1) = split_shard(1, 2, 0, 2);
+        // Shard 2 exists but declares the wrong (0-based) position or count.
+        let (n2, b2) = split_shard(2, 2, wrong_no, wrong_count);
+        write(&tmp.path().join(n1), &b1);
+        write(&tmp.path().join(n2), &b2);
+        let (models, warnings) = run(&roots(tmp.path()));
+        assert_eq!(models.len(), 1, "{what}: {models:?}");
+        assert!(!models[0].complete, "{what}");
+        assert_eq!(models[0].shard_count, 2);
+        assert_eq!(warnings.len(), 1, "{what}: {warnings:?}");
+        assert!(
+            warnings[0].contains("bad-00001-of-00002.gguf"),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains(what), "{warnings:?}");
+    }
 }

@@ -200,7 +200,22 @@ impl Ctx<'_> {
                 }
                 (shards.len(), sizes.iter().flatten().sum(), complete)
             }
-            None => (1, file_len(path).unwrap_or(0), true),
+            None => {
+                // A plain name, but the header may say this is one shard of several.
+                let declared = file.get("split.count").and_then(|v| v.as_u64());
+                let complete = declared.is_none_or(|n| n <= 1);
+                if !complete {
+                    self.warn_once(
+                        path,
+                        format!(
+                            "{} declares split.count {} but is not named <prefix>-NNNNN-of-MMMMM.gguf",
+                            path.display(),
+                            declared.unwrap_or(0)
+                        ),
+                    );
+                }
+                (1, file_len(path).unwrap_or(0), complete)
+            }
         };
         self.out.push(LocalModel {
             path: path.to_path_buf(),

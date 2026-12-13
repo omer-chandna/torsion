@@ -107,6 +107,17 @@ fn check_segments(what: &str, value: &str) -> Result<(), FetchError> {
         if seg.contains([':', '\\', '\0']) {
             return Err(bad("contains `:`, `\\` or NUL"));
         }
+        if seg.ends_with(['.', ' ']) {
+            return Err(bad("ends with `.` or a space"));
+        }
+        let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
+        let digit = |p: &str| {
+            stem.strip_prefix(p)
+                .is_some_and(|d| matches!(d.as_bytes(), [b'1'..=b'9']))
+        };
+        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || digit("COM") || digit("LPT") {
+            return Err(bad("reserved device name"));
+        }
         let mut comps = Path::new(seg).components();
         if !matches!(
             (comps.next(), comps.next()),

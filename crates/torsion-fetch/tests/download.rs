@@ -888,3 +888,31 @@ fn hf_tree_follows_next_links() {
     assert_eq!(files.len(), 1);
     assert!(other.requests().is_empty());
 }
+#[test]
+fn windows_device_names_and_trailing_dots_are_rejected() {
+    let data = pattern(256);
+    let server = file_server(data.clone(), FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    for p in [
+        "CON",
+        "nul.gguf",
+        "com1.txt",
+        "lpt9",
+        "a./b",
+        "x ",
+        "dir/Aux.bin",
+    ] {
+        let mut f = hf_file(&data);
+        f.path = p.into();
+        let err = dl(&server.url())
+            .download(&f, tmp.path(), &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(err, FetchError::UnsafePath(_)), "{p:?}: {err:?}");
+    }
+    for p in ["console.gguf", "a.b/c"] {
+        let mut f = hf_file(&data);
+        f.path = p.into();
+        let r = dl(&server.url()).download(&f, tmp.path(), &mut |_| {});
+        assert!(!matches!(r, Err(FetchError::UnsafePath(_))), "{p:?}");
+    }
+}

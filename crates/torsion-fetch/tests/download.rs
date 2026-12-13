@@ -672,3 +672,28 @@ fn oversized_body_is_cut_at_size() {
     assert_eq!(fs::metadata(&out).unwrap().len(), data.len() as u64);
     assert_eq!(fs::read(out).unwrap(), data);
 }
+
+#[test]
+fn rehash_reports_progress() {
+    let data = pattern(4 * MIB);
+    let server = file_server(data.clone(), FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    seed_part(tmp.path(), &data[..3 * MIB]);
+    let mut events = Vec::new();
+    dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |p| events.push(p))
+        .unwrap();
+    let first_rehash = events
+        .iter()
+        .position(|e| matches!(e, Progress::Rehashing { .. }))
+        .expect("a Rehashing event");
+    let started = events
+        .iter()
+        .position(|e| matches!(e, Progress::Started { .. }))
+        .unwrap();
+    assert!(first_rehash < started);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Progress::Rehashing { done, total } if *done == 3 * MIB as u64 && *total == 3 * MIB as u64
+    )));
+}

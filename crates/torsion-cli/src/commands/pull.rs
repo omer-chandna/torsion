@@ -61,6 +61,11 @@ pub fn run(args: Args) -> Result<()> {
                 bar.set_position(resumed_from);
             }
             Progress::Advanced { bytes } => bar.inc(bytes),
+            Progress::Rehashing { done, total } => {
+                bar.set_message("checking partial download");
+                bar.set_length(total);
+                bar.set_position(done);
+            }
             Progress::Verifying => bar.set_message("verifying"),
             Progress::Done => {}
         });

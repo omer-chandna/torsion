@@ -14,8 +14,18 @@ const DEFAULT_ENDPOINT: &str = "https://huggingface.co";
 /// Download progress events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
-    Started { total: u64, resumed_from: u64 },
-    Advanced { bytes: u64 },
+    Started {
+        total: u64,
+        resumed_from: u64,
+    },
+    Advanced {
+        bytes: u64,
+    },
+    /// Re-reading an existing `.part` to hash it: `done` of `total` bytes.
+    Rehashing {
+        done: u64,
+        total: u64,
+    },
     Verifying,
     Done,
 }
@@ -279,7 +289,7 @@ impl Downloader {
             // Hash the existing part before any request goes out, so the connection
             // is never left idle while a multi-GB part is read. A 200 discards it.
             if part_len > 0 {
-                hash_file(&part, &mut hasher)?;
+                hash_file(&part, &mut hasher, on)?;
             }
             let url = file.url(&self.endpoint);
             let mut resume_from = part_len;
@@ -366,7 +376,7 @@ impl Downloader {
             }
         } else {
             // The part is already complete; only verification is left.
-            hash_file(&part, &mut hasher)?;
+            hash_file(&part, &mut hasher, on)?;
             on(Progress::Started {
                 total: file.size,
                 resumed_from: part_len,
@@ -401,15 +411,25 @@ fn parse_content_range(v: &str) -> Option<(u64, u64)> {
     (start <= end).then_some((start, total.trim().parse().ok()?))
 }
 
-fn hash_file(path: &Path, hasher: &mut Sha256) -> io::Result<()> {
+/// Hash `path` into `hasher`, reporting `Rehashing` every 64 MiB and at the end.
+fn hash_file(path: &Path, hasher: &mut Sha256, on: &mut dyn FnMut(Progress)) -> io::Result<()> {
+    const STEP: u64 = 64 << 20;
     let mut f = File::open(path)?;
+    let total = f.metadata()?.len();
     let mut buf = vec![0u8; 1 << 20];
+    let (mut done, mut reported) = (0u64, 0u64);
     loop {
         let n = f.read(&mut buf)?;
         if n == 0 {
+            on(Progress::Rehashing { done, total });
             return Ok(());
         }
         hasher.update(&buf[..n]);
+        done += n as u64;
+        if done - reported >= STEP {
+            reported = done;
+            on(Progress::Rehashing { done, total });
+        }
     }
 }
 

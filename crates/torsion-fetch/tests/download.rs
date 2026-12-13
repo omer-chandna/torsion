@@ -310,12 +310,10 @@ fn token_is_not_forwarded_to_another_host_on_redirect() {
     let data = pattern(4096);
     let b = file_server(data.clone(), FileOpts::default());
     let b_url = b.url();
-    let a_data = data.clone();
     let a = Server::start(move |req, logged| {
         if logged.path.contains("/resolve/") {
             respond_redirect(req, &format!("{b_url}/blob"));
         } else {
-            let _ = &a_data;
             respond_json(req, "[]");
         }
     });
@@ -742,4 +740,64 @@ fn remaining_bytes_ignores_an_oversized_part() {
         torsion_fetch::remaining_bytes(&hf_file(&data), tmp.path()),
         data.len() as u64
     );
+}
+
+#[test]
+fn oversized_part_is_discarded() {
+    let data = pattern(MIB);
+    let server = file_server(data.clone(), FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    seed_part(tmp.path(), &pattern(MIB + 500));
+    let out = dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap();
+    assert_eq!(fs::read(out).unwrap(), data);
+    assert!(server.requests()[0].range.is_none());
+}
+
+#[test]
+fn complete_part_is_verified_without_a_request() {
+    let data = pattern(MIB);
+    let server = file_server(data.clone(), FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    seed_part(tmp.path(), &data);
+    let out = dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap();
+    assert_eq!(fs::read(out).unwrap(), data);
+    assert_eq!(server.requests().len(), 0);
+}
+
+#[test]
+fn complete_part_with_bad_hash_is_deleted() {
+    let data = pattern(MIB);
+    let server = file_server(data.clone(), FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    seed_part(tmp.path(), &data);
+    let mut file = hf_file(&data);
+    file.sha256 = "0".repeat(64);
+    let err = dl(&server.url())
+        .download(&file, tmp.path(), &mut |_| {})
+        .unwrap_err();
+    assert!(matches!(err, FetchError::HashMismatch { .. }), "{err:?}");
+    assert!(!part_of(tmp.path()).exists());
+    assert_eq!(server.requests().len(), 0);
+}
+
+#[test]
+fn range_not_satisfiable_is_reported() {
+    let server = Server::start(|req, _| {
+        let _ = req.respond(tiny_http::Response::from_string("").with_status_code(416));
+    });
+    let data = pattern(MIB);
+    let tmp = tempfile::tempdir().unwrap();
+    seed_part(tmp.path(), &data[..1000]);
+    let err = dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap_err();
+    assert!(
+        matches!(err, FetchError::Http { status: 416, .. }),
+        "{err:?}"
+    );
+    assert_eq!(fs::metadata(part_of(tmp.path())).unwrap().len(), 1000);
 }

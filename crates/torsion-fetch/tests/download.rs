@@ -585,6 +585,52 @@ fn stalled_server_times_out_and_keeps_the_part() {
     assert_eq!(fs::metadata(part_of(tmp.path())).unwrap().len(), 1024);
 }
 
+/// Serves `data` in 64 KiB pieces, one every 200 ms; always finishes by itself.
+struct Trickle {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+impl io::Read for Trickle {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.data.len() {
+            return Ok(0);
+        }
+        if self.pos > 0 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let n = buf.len().min(64 * 1024).min(self.data.len() - self.pos);
+        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn slow_but_alive_server_is_not_cut_off() {
+    let data = pattern(11 * 64 * 1024); // ~2 s of trickle, > 3x the timeout
+    let body = data.clone();
+    let server = Server::start(move |req, _| {
+        let len = body.len();
+        let trickle = Trickle {
+            data: body.clone(),
+            pos: 0,
+        };
+        let _ = req.respond(
+            tiny_http::Response::new(tiny_http::StatusCode(200), vec![], trickle, Some(len), None)
+                .with_chunked_threshold(usize::MAX),
+        );
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let start = Instant::now();
+    let path = dl(&server.url())
+        .with_read_timeout(Duration::from_millis(500))
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap();
+    assert!(start.elapsed() > Duration::from_millis(1500));
+    assert_eq!(fs::read(path).unwrap(), data);
+}
+
 /// Answers a Range request with 206 and the whole file under the given
 /// `Content-Range`; answers a plain GET with 200 and the whole file.
 fn lying_range_server(data: Vec<u8>, content_range: String) -> Server {

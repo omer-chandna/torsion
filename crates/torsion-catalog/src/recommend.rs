@@ -45,14 +45,21 @@ impl FromStr for FitFilter {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Filters {
-    /// `None` means any quant.
+    /// Exact quant (name or label); `None` means any quant.
     pub quant: Option<String>,
+    /// Lowest quant to include, by bits ordering. Quants Torsion cannot order never match a bound.
     pub min_quant: Option<String>,
+    /// Highest quant to include, by bits ordering.
     pub max_quant: Option<String>,
+    /// Which fit classes to show.
     pub fit: FitFilter,
+    /// Minimum estimated tokens per second; rows without an estimate are dropped.
     pub min_speed: Option<f64>,
+    /// Model family, case-insensitive.
     pub family: Option<String>,
+    /// License identifier, case-insensitive.
     pub license: Option<String>,
+    /// Minimum context in tokens; `doesn't fit` rows have context 0.
     pub min_ctx: Option<u64>,
 }
 

@@ -60,10 +60,15 @@ impl fmt::Display for FitClass {
 /// Resources available on this machine.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Budget {
+    /// Free VRAM of the first GPU, in bytes (0 with no GPU).
     pub vram_bytes: u64,
+    /// Available RAM minus the safety margin, in bytes.
     pub ram_bytes: u64,
+    /// Effective GPU memory bandwidth in bytes per second (0 with no GPU).
     pub gpu_bw: f64,
+    /// Effective RAM copy bandwidth in bytes per second.
     pub ram_bw: f64,
+    /// Sequential SSD read bandwidth in bytes per second.
     pub ssd_bw: f64,
 }
 
@@ -98,8 +103,11 @@ impl Budget {
 /// Expert bytes per tier.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Placement {
+    /// Expert bytes held in VRAM.
     pub expert_vram: u64,
+    /// Expert bytes held in RAM.
     pub expert_ram: u64,
+    /// Expert bytes streamed from the SSD.
     pub expert_ssd: u64,
 }
 

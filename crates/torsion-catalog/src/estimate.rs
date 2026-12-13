@@ -12,8 +12,11 @@
 //! - Context is the largest power of two `c` in `[32768, max_context]` with
 //!   `dense + 768 MiB + kv(c) + min(1 GiB, expert_bytes) <= vram`.
 //! - Experts fill VRAM first, then RAM, the rest goes to SSD (exclusive
-//!   tiers). Only the SSD share needs disk space (`disk_free >= total size`).
-//!   Table bytes do not affect fit.
+//!   tiers). Table bytes do not affect fit.
+//! - Free disk space does not affect fit: spec section 6.4 defines
+//!   `doesn't fit` by placement alone, and SSD streaming reads the GGUF in
+//!   place. `Budget::disk_free_bytes` is carried for callers (`pull` refuses
+//!   a download that lacks space) but is not read by `plan_preview`.
 //! - Decode estimate: `epb = expert_bytes * experts_per_token / experts`;
 //!   `t = dense/gpu_bw + epb * (vram_share/gpu_bw + ram_share/ram_bw +
 //!   ssd_share/ssd_bw)`; `tok/s = 1/t`. This is an estimate, not a benchmark.
@@ -59,6 +62,7 @@ impl fmt::Display for FitClass {
 pub struct Budget {
     pub vram_bytes: u64,
     pub ram_bytes: u64,
+    /// Free bytes where models are stored. Informational: it does not affect fit.
     pub disk_free_bytes: u64,
     pub gpu_bw: f64,
     pub ram_bw: f64,
@@ -123,10 +127,8 @@ pub fn plan_preview(m: &CatalogModel, q: &CatalogQuant, b: &Budget) -> (FitClass
         FitClass::Gpu
     } else if expert_ssd == 0 {
         FitClass::GpuRam
-    } else if b.disk_free_bytes >= q.total_bytes() {
-        FitClass::GpuRamSsd
     } else {
-        return (FitClass::DoesntFit, placement, 0);
+        FitClass::GpuRamSsd
     };
     let headroom = w.expert_bytes.min(GIB);
     let fits = |c: u64| fixed.saturating_add(kv(m, c)).saturating_add(headroom) <= b.vram_bytes;

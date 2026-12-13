@@ -365,3 +365,17 @@ fn fit_class_strings_and_filter_parsing() {
     assert!("nope".parse::<FitFilter>().is_err());
     assert!(FitClass::Gpu < FitClass::DoesntFit);
 }
+
+#[test]
+fn free_disk_space_does_not_change_the_fit_class() {
+    let m = moe();
+    let b = Budget {
+        disk_free_bytes: 0,
+        ..budget(8.0, 8)
+    };
+    let (fit, p, ctx) = plan_preview(&m, &m.quants[0], &b);
+    assert_eq!(fit, FitClass::GpuRamSsd);
+    assert_eq!(p.expert_ssd, gib(7.25));
+    assert!(ctx >= 32_768);
+    assert!(estimate_tok_s(&m, &m.quants[0], &p, &b) > 0.0);
+}

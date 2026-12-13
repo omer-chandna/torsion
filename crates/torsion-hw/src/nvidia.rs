@@ -34,14 +34,26 @@ struct NvmlMemory {
     used: u64,
 }
 
-fn cuda_candidates() -> &'static [&'static str] {
-    if cfg!(windows) {
-        &["nvcuda.dll"]
-    } else if cfg!(target_os = "linux") {
+/// Opens the CUDA driver library. On Windows only System32 is searched, so a
+/// planted `nvcuda.dll` in the current directory, the application directory or
+/// PATH is never loaded.
+#[cfg(windows)]
+fn load_cuda() -> Option<Library> {
+    use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library as WinLibrary};
+    // SAFETY: loading the NVIDIA driver library runs its initialisers; it is
+    // resolved from System32 only.
+    unsafe { WinLibrary::load_with_flags("nvcuda.dll", LOAD_LIBRARY_SEARCH_SYSTEM32).ok() }
+        .map(Library::from)
+}
+
+#[cfg(not(windows))]
+fn load_cuda() -> Option<Library> {
+    let names: &[&str] = if cfg!(target_os = "linux") {
         &["libcuda.so.1", "libcuda.so"]
     } else {
         &[]
-    }
+    };
+    load_first(names)
 }
 
 fn nvml_candidates() -> Vec<String> {
@@ -171,7 +183,7 @@ impl Drop for Nvml {
 
 impl NvidiaApi for DriverNvidia {
     fn devices(&self) -> Result<Vec<GpuInfo>, HwError> {
-        let lib = load_first(cuda_candidates()).ok_or(HwError::DriverNotFound)?;
+        let lib = load_cuda().ok_or(HwError::DriverNotFound)?;
 
         let cu_init: Symbol<unsafe extern "C" fn(c_uint) -> CuResult> = sym(&lib, "cuInit")?;
         let cu_version: Symbol<unsafe extern "C" fn(*mut c_int) -> CuResult> =
@@ -319,7 +331,7 @@ pub(crate) fn measure_copies(index: u32) -> Result<(f64, f64), HwError> {
     const H2D_REPS: u32 = 8;
     const D2D_REPS: u32 = 4;
 
-    let lib = load_first(cuda_candidates()).ok_or(HwError::DriverNotFound)?;
+    let lib = load_cuda().ok_or(HwError::DriverNotFound)?;
     type Init = unsafe extern "C" fn(c_uint) -> CuResult;
     type DevGet = unsafe extern "C" fn(*mut CuDevice, c_int) -> CuResult;
     type CtxCreate = unsafe extern "C" fn(*mut CuCtx, c_uint, CuDevice) -> CuResult;

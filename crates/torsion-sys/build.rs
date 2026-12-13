@@ -7,12 +7,18 @@ fn main() {
         env!("CARGO_PKG_VERSION_MINOR"),
         env!("CARGO_PKG_VERSION_PATCH")
     );
+    let profile = if std::env::var("PROFILE").as_deref() == Ok("release") {
+        "Release"
+    } else {
+        "RelWithDebInfo"
+    };
     let dst = cmake::Config::new("../../native")
         .define("TORSION_VERSION", numeric_version)
         .define("TORSION_VERSION_FULL", env!("CARGO_PKG_VERSION"))
         .define("TORSION_CUDA", "OFF")
         // Rust always links the release CRT on MSVC; a Debug native build would mix in MSVCRTD.
-        .profile("Release")
+        // So never use "Debug": RelWithDebInfo keeps debug info with the release CRT (/MD).
+        .profile(profile)
         .build();
 
     println!(

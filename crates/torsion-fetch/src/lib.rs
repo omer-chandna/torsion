@@ -1,9 +1,11 @@
 //! Hugging Face downloads (resumable, SHA-256 verified) and remote GGUF headers.
 
+mod discover;
 mod download;
 mod hf;
 mod remote;
 
+pub use discover::{DiscoveryRoots, LocalModel, LocalSource, discover, ftype_name};
 pub use download::{Downloader, Progress};
 pub use hf::HfFile;
 pub use remote::read_remote_header;

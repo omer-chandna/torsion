@@ -1,6 +1,15 @@
 fn main() {
+    // CMake's project(VERSION) accepts numeric components only, so pass the
+    // pre-release-free triple separately from the full Cargo version.
+    let numeric_version = format!(
+        "{}.{}.{}",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH")
+    );
     let dst = cmake::Config::new("../../native")
-        .define("TORSION_VERSION", env!("CARGO_PKG_VERSION"))
+        .define("TORSION_VERSION", numeric_version)
+        .define("TORSION_VERSION_FULL", env!("CARGO_PKG_VERSION"))
         .define("TORSION_CUDA", "OFF")
         // Rust always links the release CRT on MSVC; a Debug native build would mix in MSVCRTD.
         .profile("Release")

@@ -51,12 +51,14 @@ pub fn run(args: Args) -> Result<()> {
     let mut done = Vec::new();
     for f in &files {
         let bar = ProgressBar::new(f.size).with_style(style.clone());
-        bar.set_message(f.path.rsplit('/').next().unwrap_or(&f.path).to_string());
+        let name = f.path.rsplit('/').next().unwrap_or(&f.path).to_string();
+        bar.set_message(name.clone());
         let result = downloader.download(f, &dest, &mut |p| match p {
             Progress::Started {
                 total,
                 resumed_from,
             } => {
+                bar.set_message(name.clone());
                 bar.set_length(total);
                 bar.set_position(resumed_from);
             }

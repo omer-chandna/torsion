@@ -50,13 +50,3 @@ pub fn load_profile(models_dir: &Path) -> Result<(HardwareProfile, bool)> {
     profile.measured = torsion_hw::load_cached(&paths::hw_cache_path(), &profile, models_dir);
     Ok((profile, false))
 }
-
-/// Free bytes on the volume that holds (or would hold) `dir`.
-pub fn disk_free_near(dir: &Path) -> Result<u64> {
-    let existing = dir
-        .ancestors()
-        .find(|a| a.is_dir())
-        .unwrap_or_else(|| Path::new("."));
-    torsion_fetch::disk_free(existing)
-        .with_context(|| format!("checking free disk space at {}", existing.display()))
-}

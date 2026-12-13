@@ -73,8 +73,7 @@ pub fn run(args: Args) -> Result<()> {
     let filters = filters(&args, &cfg)?;
     let (profile, _) = commands::load_profile(&commands::models_dir(&cfg))?;
     let catalog = commands::load_catalog()?;
-    let disk_free = commands::disk_free_near(&commands::models_dir(&cfg))?;
-    let budget = Budget::from_profile(&profile, disk_free, cfg.ram_safety_bytes());
+    let budget = Budget::from_profile(&profile, cfg.ram_safety_bytes());
     let rows = recommend(&catalog, &budget, &filters);
 
     const NO_GPU: &str =

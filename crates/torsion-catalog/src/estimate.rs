@@ -62,15 +62,13 @@ impl fmt::Display for FitClass {
 pub struct Budget {
     pub vram_bytes: u64,
     pub ram_bytes: u64,
-    /// Free bytes where models are stored. Informational: it does not affect fit.
-    pub disk_free_bytes: u64,
     pub gpu_bw: f64,
     pub ram_bw: f64,
     pub ssd_bw: f64,
 }
 
 impl Budget {
-    pub fn from_profile(p: &HardwareProfile, disk_free_bytes: u64, ram_safety_bytes: u64) -> Self {
+    pub fn from_profile(p: &HardwareProfile, ram_safety_bytes: u64) -> Self {
         let gpu = p.gpus.first();
         let vram_bytes = gpu.map_or(0, |g| {
             g.vram_free_bytes
@@ -90,7 +88,6 @@ impl Budget {
         Budget {
             vram_bytes,
             ram_bytes: p.ram.available_bytes.saturating_sub(ram_safety_bytes),
-            disk_free_bytes,
             gpu_bw,
             ram_bw,
             ssd_bw,

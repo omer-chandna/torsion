@@ -53,7 +53,6 @@ fn budget(vram_gib: f64, ram_gib: u64) -> Budget {
     Budget {
         vram_bytes: (vram_gib * GIB as f64) as u64,
         ram_bytes: ram_gib * GIB,
-        disk_free_bytes: 100 * GIB,
         gpu_bw: 200e9,
         ram_bw: 40e9,
         ssd_bw: 4e9,
@@ -171,12 +170,12 @@ fn gpu(free: Option<u64>) -> GpuInfo {
 
 #[test]
 fn ram_budget_saturates_at_zero() {
-    let b = Budget::from_profile(&profile(GIB, vec![gpu(None)]), 10 * GIB, 2 * GIB);
+    let b = Budget::from_profile(&profile(GIB, vec![gpu(None)]), 2 * GIB);
     assert_eq!(b.ram_bytes, 0);
     assert_eq!(b.vram_bytes, 8 * GIB - 600 * MIB);
     assert_eq!(b.ram_bw, 40e9);
     assert_eq!(b.ssd_bw, 3e9);
-    let b = Budget::from_profile(&profile(8 * GIB, vec![gpu(Some(5 * GIB))]), 0, 2 * GIB);
+    let b = Budget::from_profile(&profile(8 * GIB, vec![gpu(Some(5 * GIB))]), 2 * GIB);
     assert_eq!(b.ram_bytes, 6 * GIB);
     assert_eq!(b.vram_bytes, 5 * GIB);
 }
@@ -197,7 +196,7 @@ fn low_vram_never_underflows() {
 
 #[test]
 fn no_gpu_means_moe_does_not_fit() {
-    let b = Budget::from_profile(&profile(16 * GIB, vec![]), 100 * GIB, 2 * GIB);
+    let b = Budget::from_profile(&profile(16 * GIB, vec![]), 2 * GIB);
     assert_eq!((b.vram_bytes, b.gpu_bw), (0, 0.0));
     let m = moe();
     let (fit, p, _) = plan_preview(&m, &m.quants[0], &b);
@@ -366,20 +365,6 @@ fn fit_class_strings_and_filter_parsing() {
     assert!(FitClass::Gpu < FitClass::DoesntFit);
 }
 
-#[test]
-fn free_disk_space_does_not_change_the_fit_class() {
-    let m = moe();
-    let b = Budget {
-        disk_free_bytes: 0,
-        ..budget(8.0, 8)
-    };
-    let (fit, p, ctx) = plan_preview(&m, &m.quants[0], &b);
-    assert_eq!(fit, FitClass::GpuRamSsd);
-    assert_eq!(p.expert_ssd, gib(7.25));
-    assert!(ctx >= 32_768);
-    assert!(estimate_tok_s(&m, &m.quants[0], &p, &b) > 0.0);
-}
-
 fn measured(ram: f64, disk: f64) -> torsion_hw::Measurements {
     torsion_hw::Measurements {
         measured_at_unix: 0,
@@ -400,13 +385,13 @@ fn zero_measured_bandwidth_uses_defaults() {
     for bad in [0.0, f64::NAN, -5.0, f64::INFINITY] {
         let mut p = profile(16 * GIB, vec![gpu(None)]);
         p.measured = Some(measured(bad, bad));
-        let b = Budget::from_profile(&p, 10 * GIB, 2 * GIB);
+        let b = Budget::from_profile(&p, 2 * GIB);
         assert_eq!(b.ram_bw, 40e9, "{bad}");
         assert_eq!(b.ssd_bw, 3e9, "{bad}");
     }
     let mut p = profile(16 * GIB, vec![gpu(None)]);
     p.measured = Some(measured(10e9, 2e9));
-    let b = Budget::from_profile(&p, 10 * GIB, 2 * GIB);
+    let b = Budget::from_profile(&p, 2 * GIB);
     assert_eq!((b.ram_bw, b.ssd_bw), (7e9, 2e9));
 }
 

@@ -4,6 +4,15 @@
 
 use torsion_hw::{DriverNvidia, HwError, NvidiaApi};
 
+/// Deletes the planted file even when the test panics.
+struct RemoveOnDrop(std::path::PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[test]
 fn planted_nvcuda_next_to_the_executable_is_ignored() {
     let exe_dir = std::env::current_exe()
@@ -12,10 +21,11 @@ fn planted_nvcuda_next_to_the_executable_is_ignored() {
         .unwrap()
         .to_path_buf();
     let planted = exe_dir.join("nvcuda.dll");
-    assert!(!planted.exists(), "stale planted file");
+    // A leftover from an earlier aborted run would be removed here, not trusted.
+    let _ = std::fs::remove_file(&planted);
     std::fs::write(&planted, b"not a real dll").unwrap();
+    let _cleanup = RemoveOnDrop(planted);
     let result = DriverNvidia.devices();
-    std::fs::remove_file(&planted).unwrap();
 
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
     let installed = std::path::Path::new(&root)

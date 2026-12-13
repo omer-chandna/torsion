@@ -1,0 +1,20 @@
+[package]
+name = "torsion-catalog"
+description = "Built-in model catalog and weight classification"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+torsion-gguf = { path = "../torsion-gguf" }
+torsion-fetch = { path = "../torsion-fetch" }
+torsion-hw = { path = "../torsion-hw" }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+thiserror = "2"
+
+[dev-dependencies]
+torsion-gguf = { path = "../torsion-gguf", features = ["testutil"] }
+tiny_http = "0.12"
+serde_json = "1"

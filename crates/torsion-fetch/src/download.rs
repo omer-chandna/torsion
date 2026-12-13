@@ -1,0 +1,389 @@
+use crate::FetchError;
+use crate::hf::HfFile;
+use reqwest::blocking::{Client, RequestBuilder, Response};
+use sha2::{Digest, Sha256};
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const SPARE: u64 = 1 << 30;
+const DEFAULT_ENDPOINT: &str = "https://huggingface.co";
+
+/// Download progress events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Progress {
+    Started { total: u64, resumed_from: u64 },
+    Advanced { bytes: u64 },
+    Verifying,
+    Done,
+}
+
+type SpaceFn = fn(&Path) -> io::Result<u64>;
+
+/// Resumable, verified downloader for Hugging Face files.
+pub struct Downloader {
+    client: Client,
+    endpoint: String,
+    token: Option<String>,
+    space_fn: SpaceFn,
+}
+
+/// Bytes still to download for `file` under `dest_dir`: 0 when the finished
+/// file is already there, else its size minus the length of a `.part`.
+pub fn remaining_bytes(file: &HfFile, dest_dir: &Path) -> u64 {
+    let dest = dest_dir.join(file.repo.replace('/', "__")).join(&file.path);
+    if fs::metadata(&dest).is_ok_and(|m| m.is_file() && m.len() == file.size) {
+        return 0;
+    }
+    let part_len = fs::metadata(with_suffix(&dest, ".part")).map_or(0, |m| m.len());
+    file.size.saturating_sub(part_len)
+}
+
+/// Free bytes on the volume holding `dir`; `TORSION_DISK_FREE` (bytes) overrides it.
+pub fn disk_free(dir: &Path) -> io::Result<u64> {
+    if let Some(v) = std::env::var("TORSION_DISK_FREE")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        return Ok(v);
+    }
+    fs4::available_space(dir)
+}
+
+fn token_from_env() -> Option<String> {
+    let clean = |s: String| {
+        let s = s.trim().to_string();
+        (!s.is_empty()).then_some(s)
+    };
+    if let Some(t) = std::env::var("HF_TOKEN").ok().and_then(clean) {
+        return Some(t);
+    }
+    let home = std::env::var_os("HF_HOME")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".cache").join("huggingface")))?;
+    fs::read_to_string(home.join("token")).ok().and_then(clean)
+}
+
+fn check_segments(what: &str, value: &str) -> Result<(), FetchError> {
+    let bad = |why: &str| FetchError::UnsafePath(format!("{what} {value:?}: {why}"));
+    if value.is_empty() {
+        return Err(bad("empty"));
+    }
+    for seg in value.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(bad("empty, `.` or `..` segment"));
+        }
+        if seg.contains([':', '\\', '\0']) {
+            return Err(bad("contains `:`, `\\` or NUL"));
+        }
+        let mut comps = Path::new(seg).components();
+        if !matches!(
+            (comps.next(), comps.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) {
+            return Err(bad("not a plain name"));
+        }
+    }
+    Ok(())
+}
+
+/// Reject repo and file paths that could leave the download directory.
+pub(crate) fn check_hf_file(file: &HfFile) -> Result<(), FetchError> {
+    check_segments("repo", &file.repo)?;
+    check_segments("path", &file.path)
+}
+
+fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
+    let mut s: OsString = p.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+fn net(e: impl std::fmt::Display) -> FetchError {
+    FetchError::Network(e.to_string())
+}
+
+/// Network error text without the request URL, which may carry a signed query.
+fn net_req(e: reqwest::Error) -> FetchError {
+    net(e.without_url())
+}
+
+/// `url` without credentials, query or fragment, safe to show in an error.
+pub(crate) fn redact_url(url: &reqwest::Url) -> String {
+    let mut u = url.clone();
+    u.set_query(None);
+    u.set_fragment(None);
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    u.to_string()
+}
+
+/// Cuts the query and fragment off every URL inside free-form error text.
+pub(crate) fn scrub_urls(text: &str) -> String {
+    text.split(' ')
+        .map(|w| match w.find("://") {
+            Some(_) => w.split(['?', '#']).next().unwrap_or(w).to_string(),
+            None => w.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Same for a URL held as text; unparsable text is cut at the first `?` or `#`.
+pub(crate) fn redact_str(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(u) => redact_url(&u),
+        Err(_) => url.split(['?', '#']).next().unwrap_or("").to_string(),
+    }
+}
+
+impl Downloader {
+    /// Endpoint from `HF_ENDPOINT` (default `https://huggingface.co`), token from
+    /// `HF_TOKEN` or `<HF_HOME or ~/.cache/huggingface>/token`.
+    pub fn new() -> Result<Self, FetchError> {
+        let client = Client::builder()
+            .timeout(None)
+            .connect_timeout(Duration::from_secs(30))
+            .user_agent(concat!("torsion/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(net)?;
+        let endpoint = std::env::var("HF_ENDPOINT")
+            .ok()
+            .filter(|e| !e.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_ENDPOINT.to_string());
+        Ok(Downloader {
+            client,
+            endpoint: endpoint.trim_end_matches('/').to_string(),
+            token: token_from_env(),
+            space_fn: disk_free,
+        })
+    }
+
+    pub fn with_endpoint(mut self, endpoint: &str) -> Self {
+        self.endpoint = endpoint.trim_end_matches('/').to_string();
+        self
+    }
+
+    /// Replace the token (`None` sends no `Authorization` header at all).
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token = token;
+        self
+    }
+
+    pub fn with_space_fn(mut self, f: SpaceFn) -> Self {
+        self.space_fn = f;
+        self
+    }
+
+    /// Fail with `InsufficientSpace` unless the volume under `dest_dir` has room
+    /// for everything still to download in `files`, plus 1 GiB spare. Makes no
+    /// request and creates nothing.
+    pub fn check_space(&self, files: &[HfFile], dest_dir: &Path) -> Result<(), FetchError> {
+        let mut needed = SPARE;
+        for f in files {
+            check_hf_file(f)?;
+            needed = needed.saturating_add(remaining_bytes(f, dest_dir));
+        }
+        let existing = dest_dir
+            .ancestors()
+            .find(|a| a.is_dir())
+            .unwrap_or_else(|| Path::new("."));
+        let available = (self.space_fn)(existing)?;
+        if available < needed {
+            return Err(FetchError::InsufficientSpace { needed, available });
+        }
+        Ok(())
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// A GET request; the bearer token is attached only when `url`'s host is the endpoint's host.
+    pub(crate) fn get(&self, url: &str) -> RequestBuilder {
+        let req = self.client.get(url);
+        let Some(token) = &self.token else { return req };
+        let host = |u: &str| reqwest::Url::parse(u).ok()?.host_str().map(str::to_string);
+        match (host(url), host(&self.endpoint)) {
+            (Some(a), Some(b)) if a == b => req.bearer_auth(token),
+            _ => req,
+        }
+    }
+
+    /// Send, mapping transport failures to `Network` and non-2xx to `Http`.
+    pub(crate) fn send(&self, req: RequestBuilder) -> Result<Response, FetchError> {
+        let resp = req.send().map_err(net_req)?;
+        if resp.status().is_success() {
+            Ok(resp)
+        } else {
+            Err(FetchError::Http {
+                status: resp.status().as_u16(),
+                url: redact_url(resp.url()),
+            })
+        }
+    }
+
+    /// Download `file` into `dest_dir/<repo with "/" as "__">/<path>`, resuming a
+    /// `.part` file when present, and verify its SHA-256.
+    pub fn download(
+        &self,
+        file: &HfFile,
+        dest_dir: &Path,
+        on: &mut dyn FnMut(Progress),
+    ) -> Result<PathBuf, FetchError> {
+        check_hf_file(file)?;
+        let dest = dest_dir.join(file.repo.replace('/', "__")).join(&file.path);
+        if fs::metadata(&dest).is_ok_and(|m| m.is_file() && m.len() == file.size) {
+            return Ok(dest);
+        }
+        let parent = dest.parent().expect("dest has a parent");
+        fs::create_dir_all(parent)?;
+        let part = with_suffix(&dest, ".part");
+
+        let mut part_len = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        if part_len > file.size {
+            fs::remove_file(&part)?;
+            part_len = 0;
+        }
+
+        let needed = (file.size - part_len).saturating_add(SPARE);
+        let available = (self.space_fn)(parent)?;
+        if available < needed {
+            return Err(FetchError::InsufficientSpace { needed, available });
+        }
+
+        let mut hasher = Sha256::new();
+        let mut written = 0u64;
+        let mut out: Option<BufWriter<File>> = None;
+
+        if part_len < file.size {
+            // Hash the existing part before any request goes out, so the connection
+            // is never left idle while a multi-GB part is read. A 200 discards it.
+            if part_len > 0 {
+                hash_file(&part, &mut hasher)?;
+            }
+            let url = file.url(&self.endpoint);
+            let mut req = self.get(&url);
+            if part_len > 0 {
+                req = req.header("Range", format!("bytes={part_len}-"));
+            }
+            let resp = req.send().map_err(net_req)?;
+            let status = resp.status().as_u16();
+            let resume = match (part_len > 0, status) {
+                (true, 206) => true,
+                (_, 200) => false,
+                _ => {
+                    return Err(FetchError::Http {
+                        status,
+                        url: redact_url(resp.url()),
+                    });
+                }
+            };
+            let f = if resume {
+                written = part_len;
+                OpenOptions::new().append(true).open(&part)?
+            } else {
+                hasher = Sha256::new();
+                OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&part)?
+            };
+            on(Progress::Started {
+                total: file.size,
+                resumed_from: written,
+            });
+            let mut w = BufWriter::with_capacity(1 << 20, f);
+            let mut resp = resp;
+            let mut buf = vec![0u8; 256 * 1024];
+            let result = loop {
+                match resp.read(&mut buf) {
+                    Ok(0) => break Ok(()),
+                    Ok(n) => {
+                        hasher.update(&buf[..n]);
+                        if let Err(e) = w.write_all(&buf[..n]) {
+                            break Err(FetchError::Io(e));
+                        }
+                        written += n as u64;
+                        on(Progress::Advanced { bytes: n as u64 });
+                        if written >= file.size {
+                            break Ok(());
+                        }
+                    }
+                    Err(e) => break Err(FetchError::Network(scrub_urls(&e.to_string()))),
+                }
+            };
+            // Keep whatever arrived, even on failure, so the next run resumes.
+            w.flush()?;
+            if result.is_ok() {
+                w.get_ref().sync_all()?;
+            }
+            out = Some(w);
+            result?;
+            if written < file.size {
+                return Err(FetchError::Network(format!(
+                    "connection closed after {written} of {} bytes",
+                    file.size
+                )));
+            }
+        } else {
+            // The part is already complete; only verification is left.
+            hash_file(&part, &mut hasher)?;
+            on(Progress::Started {
+                total: file.size,
+                resumed_from: part_len,
+            });
+        }
+        drop(out);
+
+        on(Progress::Verifying);
+        let actual = hex(&hasher.finalize());
+        if !actual.eq_ignore_ascii_case(&file.sha256) {
+            let _ = fs::remove_file(&part);
+            return Err(FetchError::HashMismatch {
+                path: dest,
+                expected: file.sha256.clone(),
+                actual,
+            });
+        }
+        if dest.exists() {
+            fs::remove_file(&dest)?;
+        }
+        fs::rename(&part, &dest)?;
+        on(Progress::Done);
+        Ok(dest)
+    }
+}
+
+fn hash_file(path: &Path, hasher: &mut Sha256) -> io::Result<()> {
+    let mut f = File::open(path)?;
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        hasher.update(&buf[..n]);
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_free_reports_free_space() {
+        let dir = tempfile::tempdir().unwrap();
+        // Skip when a developer has the hidden hook set.
+        if std::env::var_os("TORSION_DISK_FREE").is_none() {
+            assert!(disk_free(dir.path()).unwrap() > 0);
+        }
+    }
+}

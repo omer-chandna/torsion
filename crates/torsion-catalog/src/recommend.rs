@@ -1,0 +1,166 @@
+//! Filtering and ranking of catalog models for a machine.
+
+use crate::estimate::{Budget, FitClass, Placement, estimate_tok_s, plan_preview};
+use crate::{Catalog, CatalogQuant, normalize_quant, quant_rank};
+use serde::Serialize;
+use std::cmp::Ordering;
+use std::str::FromStr;
+
+/// Which fit classes to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FitFilter {
+    Gpu,
+    GpuRam,
+    /// Everything except `doesn't fit`.
+    #[default]
+    GpuRamSsd,
+    Any,
+}
+
+impl FitFilter {
+    fn allows(self, f: FitClass) -> bool {
+        match self {
+            FitFilter::Gpu => f == FitClass::Gpu,
+            FitFilter::GpuRam => f <= FitClass::GpuRam,
+            FitFilter::GpuRamSsd => f <= FitClass::GpuRamSsd,
+            FitFilter::Any => true,
+        }
+    }
+}
+
+impl FromStr for FitFilter {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gpu" => Ok(Self::Gpu),
+            "gpu+ram" => Ok(Self::GpuRam),
+            "gpu+ram+ssd" => Ok(Self::GpuRamSsd),
+            "any" => Ok(Self::Any),
+            _ => Err(format!(
+                "unknown fit filter '{s}' (expected gpu, gpu+ram, gpu+ram+ssd or any)"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Filters {
+    /// `None` means any quant.
+    pub quant: Option<String>,
+    pub min_quant: Option<String>,
+    pub max_quant: Option<String>,
+    pub fit: FitFilter,
+    pub min_speed: Option<f64>,
+    pub family: Option<String>,
+    pub license: Option<String>,
+    pub min_ctx: Option<u64>,
+}
+
+impl Default for Filters {
+    fn default() -> Self {
+        Filters {
+            quant: Some("Q6_K".into()),
+            min_quant: None,
+            max_quant: None,
+            fit: FitFilter::GpuRamSsd,
+            min_speed: None,
+            family: None,
+            license: None,
+            min_ctx: None,
+        }
+    }
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Recommendation {
+    pub model_id: String,
+    pub quant_name: String,
+    pub quant_label: String,
+    pub size_bytes: u64,
+    pub fit: FitClass,
+    pub est_tok_s: Option<f64>,
+    pub context: u64,
+    pub engine: String,
+    pub placement: Placement,
+}
+
+fn quant_matches(want: &str, q: &CatalogQuant) -> bool {
+    normalize_quant(want) == normalize_quant(&q.name) || want.trim().eq_ignore_ascii_case(&q.label)
+}
+
+fn rank_ok(q: &CatalogQuant, f: &Filters) -> bool {
+    if f.min_quant.is_none() && f.max_quant.is_none() {
+        return true;
+    }
+    let Some(r) = quant_rank(&q.name) else {
+        return false;
+    };
+    // A bound with an unknown quant name cannot be satisfied.
+    let min_ok = f
+        .min_quant
+        .as_deref()
+        .is_none_or(|m| quant_rank(m).is_some_and(|b| r >= b));
+    let max_ok = f
+        .max_quant
+        .as_deref()
+        .is_none_or(|m| quant_rank(m).is_some_and(|b| r <= b));
+    min_ok && max_ok
+}
+
+/// Matching models and quants for this machine, best fit first, then fastest.
+pub fn recommend(c: &Catalog, b: &Budget, f: &Filters) -> Vec<Recommendation> {
+    let mut rows: Vec<(Recommendation, Option<u32>)> = Vec::new();
+    for m in &c.models {
+        if f.family
+            .as_deref()
+            .is_some_and(|x| !m.family.eq_ignore_ascii_case(x.trim()))
+            || f.license
+                .as_deref()
+                .is_some_and(|x| !m.license.eq_ignore_ascii_case(x.trim()))
+        {
+            continue;
+        }
+        for q in &m.quants {
+            if f.quant.as_deref().is_some_and(|w| !quant_matches(w, q)) || !rank_ok(q, f) {
+                continue;
+            }
+            let (fit, placement, context) = plan_preview(m, q, b);
+            if !f.fit.allows(fit) {
+                continue;
+            }
+            let est = (fit != FitClass::DoesntFit).then(|| estimate_tok_s(m, q, &placement, b));
+            if f.min_speed.is_some_and(|s| est.is_none_or(|e| e < s))
+                || f.min_ctx.is_some_and(|c| context < c)
+            {
+                continue;
+            }
+            rows.push((
+                Recommendation {
+                    model_id: m.id.clone(),
+                    quant_name: q.name.clone(),
+                    quant_label: q.label.clone(),
+                    size_bytes: q.total_bytes(),
+                    fit,
+                    est_tok_s: est,
+                    context,
+                    engine: m.engine.clone(),
+                    placement,
+                },
+                quant_rank(&q.name),
+            ));
+        }
+    }
+    rows.sort_by(|(a, ra), (b, rb)| {
+        a.fit
+            .cmp(&b.fit)
+            .then_with(|| {
+                b.est_tok_s
+                    .unwrap_or(0.0)
+                    .partial_cmp(&a.est_tok_s.unwrap_or(0.0))
+                    .unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| a.model_id.cmp(&b.model_id))
+            .then_with(|| rb.cmp(ra))
+    });
+    rows.into_iter().map(|(r, _)| r).collect()
+}

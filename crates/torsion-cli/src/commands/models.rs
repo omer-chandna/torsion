@@ -1,0 +1,128 @@
+use crate::{commands, table};
+use anyhow::Result;
+use clap::Parser;
+use serde::Serialize;
+use torsion_catalog::Catalog;
+use torsion_fetch::{DiscoveryRoots, LocalModel, LocalSource, discover};
+
+#[derive(Parser)]
+pub struct Args {
+    /// Print JSON instead of a table.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Serialize)]
+struct Row {
+    name: String,
+    source: &'static str,
+    path: String,
+    architecture: String,
+    quant: String,
+    size_bytes: u64,
+    status: &'static str,
+}
+
+fn source_name(s: &LocalSource) -> &'static str {
+    match s {
+        LocalSource::Torsion => "torsion",
+        LocalSource::Ollama { .. } => "ollama",
+        LocalSource::LmStudio => "lmstudio",
+        LocalSource::HuggingFaceCache { .. } => "hf-cache",
+        LocalSource::LlamaCpp => "llama.cpp",
+    }
+}
+
+fn display_name(m: &LocalModel) -> String {
+    match &m.source {
+        LocalSource::Ollama { name } => name.clone(),
+        _ => m.name.clone().unwrap_or_else(|| {
+            m.path
+                .file_stem()
+                .map_or_else(String::new, |s| s.to_string_lossy().into_owned())
+        }),
+    }
+}
+
+/// `incomplete` > `catalog` > `untested` > `unsupported`.
+fn status(m: &LocalModel, catalog: &Catalog) -> &'static str {
+    if !m.complete {
+        return "incomplete";
+    }
+    let file = m.path.file_name().and_then(|f| f.to_str());
+    let in_catalog = catalog.models.iter().flat_map(|c| &c.quants).any(|q| {
+        q.total_bytes() == m.total_bytes
+            && q.files
+                .first()
+                .is_some_and(|f| f.path.rsplit('/').next() == file)
+    });
+    if in_catalog {
+        "catalog"
+    } else if matches!(m.architecture.as_str(), "qwen35" | "qwen4exp") {
+        "untested"
+    } else {
+        "unsupported"
+    }
+}
+
+pub fn run(args: Args) -> Result<()> {
+    let cfg = commands::load_config()?;
+    let catalog = commands::load_catalog()?;
+    let mut roots = DiscoveryRoots::default_for_user(&commands::models_dir(&cfg));
+    let p = &cfg.paths;
+    if let Some(d) = &p.ollama_dir {
+        roots.ollama = Some(d.clone());
+    }
+    if !p.lmstudio_dirs.is_empty() {
+        roots.lmstudio = p.lmstudio_dirs.clone();
+    }
+    if let Some(d) = &p.hf_hub_dir {
+        roots.hf_hub = Some(d.clone());
+    }
+    if let Some(d) = &p.llama_cpp_dir {
+        roots.llama_cpp = Some(d.clone());
+    }
+    let found = discover(&roots, &mut |w| eprintln!("warning: {w}"));
+    let rows: Vec<Row> = found
+        .iter()
+        .map(|m| Row {
+            name: display_name(m),
+            source: source_name(&m.source),
+            path: m.path.display().to_string(),
+            architecture: m.architecture.clone(),
+            quant: m.quant.clone(),
+            size_bytes: m.total_bytes,
+            status: status(m, &catalog),
+        })
+        .collect();
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    if rows.is_empty() {
+        println!("No models found.");
+        return Ok(());
+    }
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            vec![
+                r.name.clone(),
+                r.source.to_string(),
+                r.architecture.clone(),
+                r.quant.clone(),
+                table::size_g(r.size_bytes),
+                r.status.to_string(),
+            ]
+        })
+        .collect();
+    print!(
+        "{}",
+        table::render(
+            &["NAME", "SOURCE", "ARCH", "QUANT", "SIZE", "STATUS"],
+            &cells
+        )
+    );
+    Ok(())
+}

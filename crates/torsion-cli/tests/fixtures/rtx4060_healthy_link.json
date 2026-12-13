@@ -1,0 +1,51 @@
+{
+  "os": "windows",
+  "arch": "x86_64",
+  "cpu": {
+    "vendor": "AuthenticAMD",
+    "brand": "AMD Ryzen 5 7600X 6-Core Processor",
+    "physical_cores": 6,
+    "logical_cores": 12,
+    "features": [
+      "avx2",
+      "avx512f",
+      "avx512_vnni"
+    ]
+  },
+  "ram": {
+    "total_bytes": 33393000000,
+    "available_bytes": 24000000000
+  },
+  "gpus": [
+    {
+      "index": 0,
+      "backend": "Cuda",
+      "name": "NVIDIA GeForce RTX 4060",
+      "compute_capability": [
+        8,
+        9
+      ],
+      "vram_total_bytes": 8585216000,
+      "vram_free_bytes": 7600000000,
+      "sm_count": 24,
+      "mem_bus_width_bits": 128,
+      "mem_clock_khz": 8501000,
+      "pcie_gen": 4,
+      "pcie_width": 8,
+      "driver_version": "560.94"
+    }
+  ],
+  "notes": [],
+  "measured": {
+    "measured_at_unix": 1700000000,
+    "disk": null,
+    "ram_copy_bytes_per_s": 50000000000.0,
+    "gpus": [
+      {
+        "index": 0,
+        "h2d_pinned_bytes_per_s": 14000000000.0,
+        "d2d_bytes_per_s": 250000000000.0
+      }
+    ]
+  }
+}

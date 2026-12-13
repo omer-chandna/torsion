@@ -1,0 +1,566 @@
+use assert_cmd::Command;
+use predicates::prelude::*;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+use torsion_gguf::testutil::GgufBuilder;
+use torsion_gguf::{GgmlType, Value};
+
+/// A temp dir plus a `TORSION_HOME` inside it whose path has a space and a non-ASCII letter.
+struct Env {
+    tmp: TempDir,
+    home: PathBuf,
+}
+
+impl Env {
+    fn new() -> Env {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("Torsion Hé");
+        Env { tmp, home }
+    }
+
+    fn empty_dir(&self, name: &str) -> PathBuf {
+        let d = self.tmp.path().join(name);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Point every model-discovery config key at its own empty temp dir,
+    /// except `keep`, which the caller sets to its fixture root.
+    fn isolate_model_roots(&self, keep: &str) {
+        for key in [
+            "paths.ollama_dir",
+            "paths.lmstudio_dirs",
+            "paths.hf_hub_dir",
+            "paths.llama_cpp_dir",
+        ] {
+            if key == keep {
+                continue;
+            }
+            self.cmd()
+                .args(["config", "set", key])
+                .arg(self.empty_dir(&format!("cfg-{key}")))
+                .assert()
+                .success();
+        }
+    }
+
+    /// `torsion models --json` as parsed rows.
+    fn models_json(&self) -> Vec<serde_json::Value> {
+        let out = self
+            .cmd()
+            .args(["models", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
+    }
+
+    fn cmd(&self) -> Command {
+        let mut c = Command::cargo_bin("torsion").unwrap();
+        c.env("TORSION_HOME", &self.home)
+            .env("HF_TOKEN", "")
+            .env("HF_HOME", self.tmp.path().join("hf"))
+            .env("TORSION_DISK_FREE", "2000000000000")
+            // Discovery must never scan the real user's model folders.
+            .env("OLLAMA_MODELS", self.empty_dir("env-ollama"))
+            .env("LLAMA_CACHE", self.empty_dir("env-llama"))
+            .env("HF_HUB_CACHE", self.empty_dir("env-hf-hub"))
+            .env_remove("TORSION_HW_PROFILE")
+            .env_remove("TORSION_CATALOG")
+            .env_remove("HF_ENDPOINT");
+        c
+    }
+}
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+#[test]
+fn version_flag_prints_package_and_native_abi_version() {
+    Command::cargo_bin("torsion")
+        .unwrap()
+        .arg("--version")
+        .assert()
+        .success()
+        .stdout(predicates::str::starts_with(format!(
+            "torsion {} (native abi 1)",
+            env!("CARGO_PKG_VERSION")
+        )));
+}
+
+#[test]
+fn config_set_then_get_round_trips() {
+    let e = Env::new();
+    e.cmd()
+        .args(["config", "set", "recommend.quant", "q5_k_m"])
+        .assert()
+        .success();
+    e.cmd()
+        .args(["config", "get", "recommend.quant"])
+        .assert()
+        .success()
+        .stdout("q5_k_m\n");
+    assert!(e.home.join("config.toml").is_file());
+    e.cmd()
+        .args(["config", "path"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("config.toml"));
+}
+
+#[test]
+fn config_set_rejects_unknown_key() {
+    let e = Env::new();
+    e.cmd()
+        .args(["config", "set", "recommend.bogus", "1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unknown key"));
+}
+
+#[test]
+fn config_set_rejects_unknown_quant_listing_known_ones() {
+    let e = Env::new();
+    e.cmd()
+        .args(["config", "set", "recommend.quant", "q9_z"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Q6_K"));
+}
+
+fn recommend_json(e: &Env, extra: &[&str]) -> serde_json::Value {
+    let out = e
+        .cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+        .args(["recommend", "--json"])
+        .args(extra)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    serde_json::from_slice(&out).unwrap()
+}
+
+#[test]
+fn recommend_json_defaults_to_q6k() {
+    let e = Env::new();
+    let v = recommend_json(&e, &[]);
+    let rows = v.as_array().unwrap();
+    assert!(!rows.is_empty());
+    for r in rows {
+        assert_eq!(r["quant_name"], "Q6_K");
+        assert_ne!(r["fit"], "doesn't fit");
+    }
+    assert_eq!(rows[0]["model_id"], "qwen4-35b-a3b");
+}
+
+#[test]
+fn recommend_quant_any_lists_three_qwen4_quants() {
+    let e = Env::new();
+    let v = recommend_json(&e, &["--quant", "any"]);
+    let rows: Vec<_> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["model_id"] == "qwen4-35b-a3b")
+        .collect();
+    assert_eq!(rows.len(), 3);
+}
+
+#[test]
+fn recommend_table_has_header_and_footer() {
+    let e = Env::new();
+    e.cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+        .arg("recommend")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("MODEL          QUANT"))
+        .stdout(predicate::str::contains("EST. SPEED"))
+        .stdout(predicate::str::contains(
+            "* estimate; replaced by measured numbers after `torsion tune`",
+        ));
+}
+
+#[test]
+fn recommend_with_no_gpu_says_nothing_matches() {
+    let e = Env::new();
+    e.cmd()
+        .env("TORSION_HW_PROFILE", fixture("no_gpu.json"))
+        .arg("recommend")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "No NVIDIA GPU detected (see `torsion hw`); v1 engines need an NVIDIA GPU.",
+        ))
+        .stdout(predicate::str::contains("No models match"));
+}
+
+#[test]
+fn recommend_json_without_gpu_notes_on_stderr_and_keeps_stdout_clean() {
+    let e = Env::new();
+    let out = e
+        .cmd()
+        .env("TORSION_HW_PROFILE", fixture("no_gpu.json"))
+        .args(["recommend", "--json"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("No NVIDIA GPU detected"))
+        .get_output()
+        .stdout
+        .clone();
+    serde_json::from_slice::<serde_json::Value>(&out).unwrap();
+}
+
+#[test]
+fn recommend_with_a_gpu_prints_no_gpu_note() {
+    let e = Env::new();
+    e.cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+        .arg("recommend")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No NVIDIA GPU").not())
+        .stderr(predicate::str::contains("No NVIDIA GPU").not());
+}
+
+#[test]
+fn recommend_rejects_unknown_quant_listing_known_ones() {
+    let e = Env::new();
+    e.cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+        .args(["recommend", "--quant", "q9_z"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Q4_K_M"));
+}
+
+#[test]
+fn recommend_min_ctx_accepts_suffixes() {
+    let e = Env::new();
+    e.cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+        .args(["recommend", "--min-ctx", "1M", "--json"])
+        .assert()
+        .success();
+    e.cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+        .args(["recommend", "--min-ctx", "128k", "--json"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn hw_prints_machine_and_pcie_link() {
+    let e = Env::new();
+    e.cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+        .arg("hw")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("RTX 4060"))
+        .stdout(predicate::str::contains("PCIe 4.0 x8"))
+        .stdout(predicate::str::contains("8.9"));
+}
+
+#[test]
+fn hw_without_gpu_reports_note_and_succeeds() {
+    let e = Env::new();
+    e.cmd()
+        .env("TORSION_HW_PROFILE", fixture("no_gpu.json"))
+        .arg("hw")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No NVIDIA GPU or driver"))
+        .stdout(predicate::str::contains("NVIDIA driver not found"));
+}
+
+fn write_model(path: &Path, arch: &str, name: &str) -> usize {
+    let data = GgufBuilder::new()
+        .kv("general.architecture", Value::String(arch.into()))
+        .kv("general.name", Value::String(name.into()))
+        .kv("general.file_type", Value::U32(15))
+        .tensor("t", &[32], GgmlType::F32)
+        .build();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, &data).unwrap();
+    data.len()
+}
+
+#[test]
+fn models_lists_ollama_model_from_configured_dir() {
+    let e = Env::new();
+    let ollama = e.tmp.path().join("ollama");
+    let hex = "ab".repeat(32);
+    let n = write_model(
+        &ollama.join(format!("blobs/sha256-{hex}")),
+        "qwen35",
+        "Qwen3.5 9B",
+    );
+    let manifest = format!(
+        r#"{{"layers":[{{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:{hex}","size":{n}}}]}}"#
+    );
+    let mp = ollama.join("manifests/registry.ollama.ai/library/qwen3.5/9b");
+    fs::create_dir_all(mp.parent().unwrap()).unwrap();
+    fs::write(mp, manifest).unwrap();
+    e.isolate_model_roots("paths.ollama_dir");
+    e.cmd()
+        .args(["config", "set", "paths.ollama_dir"])
+        .arg(&ollama)
+        .assert()
+        .success();
+    e.cmd()
+        .arg("models")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("NAME"));
+    let rows = e.models_json();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["name"], "qwen3.5:9b");
+    assert_eq!(rows[0]["source"], "ollama");
+    assert_eq!(rows[0]["status"], "untested");
+}
+
+#[test]
+fn models_marks_unknown_architecture_unsupported_and_json_works() {
+    let e = Env::new();
+    let dir = e.tmp.path().join("llama");
+    write_model(&dir.join("x.gguf"), "llama", "Tiny");
+    e.isolate_model_roots("paths.llama_cpp_dir");
+    e.cmd()
+        .args(["config", "set", "paths.llama_cpp_dir"])
+        .arg(&dir)
+        .assert()
+        .success();
+    let rows = e.models_json();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["name"], "Tiny");
+    assert_eq!(rows[0]["source"], "llama.cpp");
+    assert_eq!(rows[0]["status"], "unsupported");
+}
+
+#[test]
+fn pull_unknown_model_lists_catalog_ids() {
+    let e = Env::new();
+    e.cmd()
+        .args(["pull", "nope:q4"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("qwen4-35b-a3b"))
+        .stderr(predicate::str::starts_with("error:"));
+}
+
+#[test]
+fn pull_downloads_from_hf_endpoint() {
+    let e = Env::new();
+    let body: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+    let sha = format!("{:x}", Sha256::digest(&body));
+    let catalog = format!(
+        r#"[[models]]
+id = "tiny"
+family = "tiny"
+architecture = "llama"
+engine = "llama"
+license = "mit"
+max_context = 32768
+kv_bytes_per_token_fp16 = 1024
+experts = 0
+experts_per_token = 0
+
+[[models.quants]]
+name = "Q4_K_M"
+label = "Q4_K_M"
+repo = "acme/tiny-GGUF"
+revision = "abc123"
+
+[[models.quants.files]]
+path = "tiny-Q4_K_M.gguf"
+size = {size}
+sha256 = "{sha}"
+
+[models.quants.weights]
+dense_bytes = 5000
+expert_bytes = 0
+table_bytes = 0
+"#,
+        size = body.len()
+    );
+    let cat_path = e.tmp.path().join("catalog.toml");
+    fs::write(&cat_path, catalog).unwrap();
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let served = body.clone();
+    let t = std::thread::spawn(move || {
+        let req = server.recv().unwrap();
+        assert_eq!(req.url(), "/acme/tiny-GGUF/resolve/abc123/tiny-Q4_K_M.gguf");
+        req.respond(tiny_http::Response::from_data(served)).unwrap();
+    });
+
+    let assert = e
+        .cmd()
+        .env("TORSION_CATALOG", &cat_path)
+        .env("HF_ENDPOINT", format!("http://127.0.0.1:{port}"))
+        .args(["pull", "tiny:q4_k_m"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("tiny-Q4_K_M.gguf"));
+    t.join().unwrap();
+    drop(assert);
+    let file = e
+        .home
+        .join("models")
+        .join("acme__tiny-GGUF")
+        .join("tiny-Q4_K_M.gguf");
+    assert_eq!(fs::read(file).unwrap(), body);
+}
+
+fn two_file_catalog(sizes: [usize; 2]) -> String {
+    format!(
+        r#"[[models]]
+id = "duo"
+family = "duo"
+architecture = "llama"
+engine = "llama"
+license = "mit"
+max_context = 32768
+kv_bytes_per_token_fp16 = 1024
+experts = 0
+experts_per_token = 0
+
+[[models.quants]]
+name = "Q4_K_M"
+label = "Q4_K_M"
+repo = "acme/duo-GGUF"
+revision = "abc123"
+
+[[models.quants.files]]
+path = "duo-00001-of-00002.gguf"
+size = {a}
+sha256 = "{z}"
+
+[[models.quants.files]]
+path = "duo-00002-of-00002.gguf"
+size = {b}
+sha256 = "{z}"
+
+[models.quants.weights]
+dense_bytes = {t}
+expert_bytes = 0
+table_bytes = 0
+"#,
+        a = sizes[0],
+        b = sizes[1],
+        t = sizes[0] + sizes[1],
+        z = "0".repeat(64)
+    )
+}
+
+#[test]
+fn pull_checks_space_for_the_whole_quant_before_any_request() {
+    let e = Env::new();
+    let cat_path = e.tmp.path().join("catalog.toml");
+    fs::write(&cat_path, two_file_catalog([5000, 5000])).unwrap();
+    // Nothing listens on the endpoint: a request would be a network error.
+    let free = (1u64 << 30) + 5000 + 100; // room for one file plus the spare, not both
+    e.cmd()
+        .env("TORSION_CATALOG", &cat_path)
+        .env("HF_ENDPOINT", "http://127.0.0.1:1")
+        .env("TORSION_DISK_FREE", free.to_string())
+        .args(["pull", "duo:q4_k_m"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not enough disk space"));
+    assert!(!e.home.join("models").join("acme__duo-GGUF").exists());
+}
+
+#[test]
+fn hw_measure_reports_why_the_disk_could_not_be_measured() {
+    let e = Env::new();
+    fs::create_dir_all(&e.home).unwrap();
+    let blocker = e.tmp.path().join("blocker");
+    fs::write(&blocker, b"x").unwrap();
+    let models = blocker.join("models");
+    e.cmd()
+        .args(["config", "set", "paths.models_dir"])
+        .arg(&models)
+        .assert()
+        .success();
+    let out = e.cmd().args(["hw", "--measure"]).assert().success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    let line = stdout
+        .lines()
+        .find(|l| l.contains("Disk:"))
+        .expect("a Disk line");
+    assert!(line.contains("not measured ("), "{line}");
+    assert!(line.contains("blocker"), "{line}");
+    assert!(!line.contains("1 GiB or more"), "{line}");
+}
+
+#[test]
+fn hw_measure_creates_a_missing_models_dir_and_measures_the_disk() {
+    let e = Env::new();
+    let out = e.cmd().args(["hw", "--measure"]).assert().success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    let line = stdout.lines().find(|l| l.contains("Disk:")).unwrap();
+    assert!(line.contains("sequential"), "{line}");
+    assert!(e.home.join("models").is_dir());
+}
+
+#[test]
+fn hw_shows_measured_h2d_next_to_the_link_and_warns_when_it_trails() {
+    let e = Env::new();
+    let out = e
+        .cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060_slow_link.json"))
+        .arg("hw")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8(out).unwrap();
+    let gpu_line = text.lines().find(|l| l.starts_with("GPU 0:")).unwrap();
+    assert!(gpu_line.contains("PCIe 4.0 x8"), "{gpu_line}");
+    assert!(gpu_line.contains("3.3 GB/s"), "{gpu_line}");
+    assert!(
+        text.contains(
+            "GPU 0: measured host\u{2192}GPU copy 3.3 GB/s is well below this PCIe link's 15.8 GB/s \u{2014} the card may be in a chipset-connected slot, sharing lanes with an M.2 drive, or limited by a BIOS PCIe setting."
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn hw_does_not_warn_when_measured_h2d_is_near_the_link() {
+    let e = Env::new();
+    e.cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060_healthy_link.json"))
+        .arg("hw")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "(measured host\u{2192}GPU 14.0 GB/s)",
+        ))
+        .stdout(predicate::str::contains("well below").not());
+}
+
+#[test]
+fn hw_without_measurements_prints_no_link_comparison() {
+    let e = Env::new();
+    e.cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+        .arg("hw")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("well below").not())
+        .stdout(predicate::str::contains("measured host").not());
+}

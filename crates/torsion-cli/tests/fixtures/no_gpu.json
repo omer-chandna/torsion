@@ -1,0 +1,15 @@
+{
+  "os": "linux",
+  "arch": "x86_64",
+  "cpu": {
+    "vendor": "GenuineIntel",
+    "brand": "Intel(R) Xeon(R) CPU",
+    "physical_cores": 2,
+    "logical_cores": 4,
+    "features": ["avx2"]
+  },
+  "ram": { "total_bytes": 16000000000, "available_bytes": 12000000000 },
+  "gpus": [],
+  "notes": ["NVIDIA driver not found"],
+  "measured": null
+}

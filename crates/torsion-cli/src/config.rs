@@ -142,6 +142,30 @@ pub fn parse_speed(s: &str) -> Result<f64> {
         .ok_or_else(|| anyhow!("invalid speed '{s}' (expected a non-negative number)"))
 }
 
+/// The dotted keys in `text` that [`KEYS`] does not list (misspellings, removed keys).
+/// Text that is not valid TOML has none; loading reports that error.
+pub fn unknown_keys(text: &str) -> Vec<String> {
+    fn walk(prefix: &str, table: &toml::Table, out: &mut Vec<String>) {
+        for (k, v) in table {
+            let key = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{prefix}.{k}")
+            };
+            match v {
+                toml::Value::Table(t) if !KEYS.contains(&key.as_str()) => walk(&key, t, out),
+                _ if KEYS.contains(&key.as_str()) => {}
+                _ => out.push(key),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Ok(table) = text.parse::<toml::Table>() {
+        walk("", &table, &mut out);
+    }
+    out
+}
+
 impl Config {
     /// A missing file gives the defaults.
     pub fn load(path: &Path) -> Result<Config> {
@@ -304,6 +328,23 @@ mod tests {
         assert_eq!(back, c);
         c.set("recommend.family", "none").unwrap();
         assert_eq!(c.get("recommend.family"), None);
+    }
+
+    #[test]
+    fn unknown_keys_are_dotted_and_known_ones_pass() {
+        let text = "[recommend]\nquantt = \"x\"\nfit = \"any\"\n[paths]\nlmstudio_dirs = [\"a\"]\n\
+                    [extra]\nk = 1\n[extra.deep]\nz = 2\nroot = true\n";
+        assert_eq!(
+            unknown_keys(text),
+            [
+                "extra.deep.root",
+                "extra.deep.z",
+                "extra.k",
+                "recommend.quantt"
+            ]
+        );
+        assert!(unknown_keys("not = = toml [").is_empty());
+        assert!(unknown_keys(&toml::to_string_pretty(&Config::default()).unwrap()).is_empty());
     }
 
     #[test]

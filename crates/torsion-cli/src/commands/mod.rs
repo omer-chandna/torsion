@@ -13,8 +13,17 @@ use torsion_catalog::Catalog;
 use torsion_fetch::env_path;
 use torsion_hw::HardwareProfile;
 
+/// Loads the config, warning on stderr about each key the file has that Torsion does not know.
+/// Every command calls this once, so each warning prints once.
 pub fn load_config() -> Result<Config> {
-    Config::load(&paths::config_path())
+    let path = paths::config_path();
+    let cfg = Config::load(&path)?;
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        for key in crate::config::unknown_keys(&text) {
+            eprintln!("warning: {}: unknown key '{key}' ignored", path.display());
+        }
+    }
+    Ok(cfg)
 }
 
 /// The folder downloaded models go to.

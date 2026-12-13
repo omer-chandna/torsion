@@ -634,3 +634,28 @@ fn engine_column_follows_the_gpu_backend() {
         "qwen4exp"
     );
 }
+
+#[test]
+fn unknown_config_keys_warn_once_and_commands_still_succeed() {
+    let e = Env::new();
+    fs::create_dir_all(&e.home).unwrap();
+    fs::write(
+        e.home.join("config.toml"),
+        "[recommend]\nquantt = \"q4_k_m\"\n",
+    )
+    .unwrap();
+    let out = e
+        .cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+        .arg("recommend")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("warning:"))
+        .get_output()
+        .stderr
+        .clone();
+    let stderr = String::from_utf8(out).unwrap();
+    assert_eq!(stderr.matches("recommend.quantt").count(), 1, "{stderr}");
+    assert!(stderr.contains("unknown key 'recommend.quantt' ignored"));
+    e.cmd().args(["config", "path"]).assert().success();
+}

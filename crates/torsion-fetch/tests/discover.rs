@@ -303,3 +303,70 @@ fn lists_real_machine_models() {
         println!("WARN {w}");
     }
 }
+
+fn ollama_manifest(hex: &str) -> String {
+    format!(
+        r#"{{"layers":[{{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:{hex}","size":1}}]}}"#
+    )
+}
+
+#[test]
+fn ollama_tags_sharing_a_blob_pick_the_first_sorted_tag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ollama = tmp.path().join("ollama");
+    let hex = "34".repeat(32);
+    write(
+        &ollama.join(format!("blobs/sha256-{hex}")),
+        &model_bytes("llama", "X", Some(15)),
+    );
+    for tag in ["latest", "9b"] {
+        write(
+            &ollama.join(format!("manifests/registry.ollama.ai/library/m/{tag}")),
+            ollama_manifest(&hex).as_bytes(),
+        );
+    }
+    let mut r = roots(&tmp.path().join("none"));
+    r.ollama = Some(ollama);
+    for _ in 0..3 {
+        let (models, warnings) = run(&r);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(models.len(), 1, "{models:?}");
+        assert_eq!(
+            models[0].source,
+            LocalSource::Ollama {
+                name: "m:9b".into()
+            }
+        );
+    }
+}
+
+#[test]
+fn junk_file_reached_through_two_roots_warns_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("shared");
+    write(&dir.join("junk.gguf"), &[7u8; 2048]);
+    let mut r = roots(&dir);
+    r.lmstudio = vec![dir.clone()];
+    r.llama_cpp = Some(dir);
+    let (models, warnings) = run(&r);
+    assert!(models.is_empty());
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+}
+
+#[test]
+fn oversized_manifest_is_skipped_with_one_warning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ollama = tmp.path().join("ollama");
+    let big = vec![b' '; 1024 * 1024 + 1];
+    write(
+        &ollama.join("manifests/registry.ollama.ai/library/big/latest"),
+        &big,
+    );
+    let mut r = roots(&tmp.path().join("none"));
+    r.ollama = Some(ollama);
+    let (models, warnings) = run(&r);
+    assert!(models.is_empty());
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("big"), "{warnings:?}");
+    assert!(warnings[0].contains("too large"), "{warnings:?}");
+}

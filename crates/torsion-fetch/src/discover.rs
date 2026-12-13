@@ -167,7 +167,7 @@ impl Ctx<'_> {
         let file = match GgufFile::open(path) {
             Ok(f) => f,
             Err(e) => {
-                (self.warn)(format!("skipping {}: {e}", path.display()));
+                self.warn_once(&key, format!("skipping {}: {e}", path.display()));
                 return;
             }
         };
@@ -210,7 +210,12 @@ impl Ctx<'_> {
     }
 
     fn scan_gguf_root(&mut self, root: &Path, source: impl Fn(&Path) -> LocalSource) {
-        for entry in WalkDir::new(root).follow_links(true).into_iter().flatten() {
+        for entry in WalkDir::new(root)
+            .follow_links(true)
+            .sort_by_file_name()
+            .into_iter()
+            .flatten()
+        {
             let path = entry.path();
             if !entry.file_type().is_file() {
                 continue;
@@ -243,6 +248,7 @@ impl Ctx<'_> {
         let manifests = root.join("manifests");
         for entry in WalkDir::new(&manifests)
             .follow_links(true)
+            .sort_by_file_name()
             .into_iter()
             .flatten()
         {
@@ -261,8 +267,7 @@ impl Ctx<'_> {
             let [_registry, namespace, model, tag] = parts.as_slice() else {
                 continue;
             };
-            let manifest = std::fs::read(path)
-                .map_err(|e| e.to_string())
+            let manifest = read_bounded(path)
                 .and_then(|b| serde_json::from_slice::<Manifest>(&b).map_err(|e| e.to_string()));
             let manifest = match manifest {
                 Ok(m) => m,
@@ -311,6 +316,16 @@ impl Ctx<'_> {
             self.add(&blob, LocalSource::Ollama { name });
         }
     }
+}
+
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
+    let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if len > MAX_MANIFEST_BYTES {
+        return Err(format!("manifest is too large ({len} bytes)"));
+    }
+    std::fs::read(path).map_err(|e| e.to_string())
 }
 
 fn hf_repo(path: &Path) -> LocalSource {

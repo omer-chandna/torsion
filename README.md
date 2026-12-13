@@ -23,4 +23,4 @@ torsion config get recommend.quant
 torsion config path
 ```
 
-The config file is `~/.torsion/config.toml` (`%APPDATA%\torsion\config.toml` on Windows); `TORSION_HOME` overrides the directory.
+On Linux and macOS everything lives in `~/.torsion` (`config.toml`, `hw.json`, `models/`). On Windows the config file is `%APPDATA%\torsion\config.toml`, while the large data goes to `%LOCALAPPDATA%\torsion` (`models\` and `hw.json`), so roaming profiles never sync model files. `TORSION_HOME` overrides all of it: with it set, everything lives under that one directory.

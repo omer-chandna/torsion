@@ -402,3 +402,36 @@ fn pull_checks_space_for_the_whole_quant_before_any_request() {
         .stderr(predicate::str::contains("not enough disk space"));
     assert!(!e.home.join("models").join("acme__duo-GGUF").exists());
 }
+
+#[test]
+fn hw_measure_reports_why_the_disk_could_not_be_measured() {
+    let e = Env::new();
+    fs::create_dir_all(&e.home).unwrap();
+    let blocker = e.tmp.path().join("blocker");
+    fs::write(&blocker, b"x").unwrap();
+    let models = blocker.join("models");
+    e.cmd()
+        .args(["config", "set", "paths.models_dir"])
+        .arg(&models)
+        .assert()
+        .success();
+    let out = e.cmd().args(["hw", "--measure"]).assert().success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    let line = stdout
+        .lines()
+        .find(|l| l.contains("Disk:"))
+        .expect("a Disk line");
+    assert!(line.contains("not measured ("), "{line}");
+    assert!(line.contains("blocker"), "{line}");
+    assert!(!line.contains("1 GiB or more"), "{line}");
+}
+
+#[test]
+fn hw_measure_creates_a_missing_models_dir_and_measures_the_disk() {
+    let e = Env::new();
+    let out = e.cmd().args(["hw", "--measure"]).assert().success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    let line = stdout.lines().find(|l| l.contains("Disk:")).unwrap();
+    assert!(line.contains("sequential"), "{line}");
+    assert!(e.home.join("models").is_dir());
+}

@@ -58,7 +58,8 @@ pub fn load_cached(cache: &Path, profile: &HardwareProfile) -> Option<Measuremen
 /// Returns cached measurements when the fingerprint still matches (and `force`
 /// is false); otherwise measures, stores the result and returns it.
 ///
-/// A missing `models_dir` or failing disk benchmark gives `disk: None`; a GPU
+/// `models_dir` is created when missing. A failing disk benchmark gives
+/// `disk: None` and the reason in `disk_error`; a GPU
 /// whose benchmark fails is left out of `gpus`.
 pub fn load_or_measure(
     cache: &Path,
@@ -75,11 +76,11 @@ pub fn load_or_measure(
         return Ok(c.measurements);
     }
 
-    let disk = if models_dir.is_dir() {
-        measure_disk(models_dir, budget).ok()
-    } else {
-        None
-    };
+    let (disk, disk_error) =
+        match std::fs::create_dir_all(models_dir).and_then(|()| measure_disk(models_dir, budget)) {
+            Ok(d) => (Some(d), None),
+            Err(e) => (None, Some(format!("{}: {e}", models_dir.display()))),
+        };
     let threads = (profile.cpu.physical_cores as usize).clamp(1, 8);
     let ram_copy_bytes_per_s = measure_ram(threads, budget);
     let gpus = profile
@@ -90,6 +91,7 @@ pub fn load_or_measure(
     let measurements = Measurements {
         measured_at_unix: now_unix(),
         disk,
+        disk_error,
         ram_copy_bytes_per_s,
         gpus,
     };

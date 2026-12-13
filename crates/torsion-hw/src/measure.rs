@@ -12,6 +12,9 @@ use torsion_stream::{AlignedBuf, DirectFile};
 pub struct Measurements {
     pub measured_at_unix: u64,
     pub disk: Option<DiskMeasurement>,
+    /// Why `disk` is `None`, when the disk benchmark was attempted and failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_error: Option<String>,
     pub ram_copy_bytes_per_s: f64,
     pub gpus: Vec<GpuMeasurement>,
 }

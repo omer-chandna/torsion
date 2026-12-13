@@ -60,7 +60,10 @@ fn print_measurements(m: &Measurements) {
             gb_s(d.rand_read_bytes_per_s),
             d.path.display()
         ),
-        None => println!("  Disk: not measured (no model file of 1 GiB or more to read)"),
+        None => match &m.disk_error {
+            Some(why) => println!("  Disk: not measured ({why})"),
+            None => println!("  Disk: not measured"),
+        },
     }
     for g in &m.gpus {
         println!(

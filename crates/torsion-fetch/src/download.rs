@@ -163,6 +163,11 @@ impl Downloader {
         let mut out: Option<BufWriter<File>> = None;
 
         if part_len < file.size {
+            // Hash the existing part before any request goes out, so the connection
+            // is never left idle while a multi-GB part is read. A 200 discards it.
+            if part_len > 0 {
+                hash_file(&part, &mut hasher)?;
+            }
             let url = file.url(&self.endpoint);
             let mut req = self.get(&url);
             if part_len > 0 {
@@ -181,10 +186,10 @@ impl Downloader {
                 }
             };
             let f = if resume {
-                hash_file(&part, &mut hasher)?;
                 written = part_len;
                 OpenOptions::new().append(true).open(&part)?
             } else {
+                hasher = Sha256::new();
                 OpenOptions::new()
                     .write(true)
                     .create(true)

@@ -342,3 +342,43 @@ fn token_is_not_forwarded_to_another_host_on_redirect() {
     assert_eq!(b_reqs.len(), 1);
     assert_eq!(b_reqs[0].auth, None);
 }
+
+#[test]
+fn part_is_hashed_before_the_resume_request_is_sent() {
+    // When the request arrives, the handler flips the first byte of the part on
+    // disk. A downloader that hashed before sending sees the original bytes and
+    // verifies; one that hashes after the response is open reads the flipped
+    // byte and fails with HashMismatch.
+    let data = pattern(3 * MIB);
+    let tmp = tempfile::tempdir().unwrap();
+    let part = part_of(tmp.path());
+    fs::create_dir_all(part.parent().unwrap()).unwrap();
+    fs::write(&part, &data[..MIB]).unwrap();
+    let served = data.clone();
+    let part_path = part.clone();
+    let server = Server::start(move |req, _| {
+        let mut bytes = fs::read(&part_path).unwrap();
+        bytes[0] ^= 0xff;
+        fs::write(&part_path, bytes).unwrap();
+        let body = served[MIB..].to_vec();
+        let len = body.len();
+        let resp = tiny_http::Response::new(
+            tiny_http::StatusCode(206),
+            vec![
+                tiny_http::Header::from_bytes(
+                    "Content-Range".as_bytes(),
+                    format!("bytes {MIB}-{}/{}", served.len() - 1, served.len()).as_bytes(),
+                )
+                .unwrap(),
+            ],
+            std::io::Cursor::new(body),
+            Some(len),
+            None,
+        )
+        .with_chunked_threshold(usize::MAX);
+        let _ = req.respond(resp);
+    });
+    dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .expect("hash must cover the part as it was before the request");
+}

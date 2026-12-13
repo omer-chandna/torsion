@@ -1475,11 +1475,13 @@ name = "torsion-catalog"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "thiserror",
  "tiny_http",
  "toml",
  "torsion-fetch",
  "torsion-gguf",
+ "torsion-hw",
 ]
 
 [[package]]

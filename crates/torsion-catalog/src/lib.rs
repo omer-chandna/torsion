@@ -1,12 +1,16 @@
 //! Built-in model catalog, quant ordering and weight classification.
 
 mod classify;
+mod estimate;
 mod quant;
+mod recommend;
 mod scan;
 mod schema;
 
 pub use classify::{WeightBreakdown, WeightClass, breakdown, classify_tensor};
+pub use estimate::{Budget, FitClass, Placement, estimate_tok_s, plan_preview};
 pub use quant::{normalize_quant, quant_rank};
+pub use recommend::{Filters, FitFilter, Recommendation, recommend};
 pub use scan::scan_hf;
 pub use schema::{Catalog, CatalogFile, CatalogModel, CatalogQuant};
 

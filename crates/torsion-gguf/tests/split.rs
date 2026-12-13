@@ -154,7 +154,7 @@ fn duplicate_tensor_across_shards_is_rejected() {
     fs::write(&p1, shard(0, 2, 2, &["a"])).unwrap();
     fs::write(&p2, shard(1, 2, 2, &["a"])).unwrap();
     match GgufModel::open(&p1) {
-        Err(GgufError::BadSplit(m)) => assert!(m.contains('a'), "{m}"),
+        Err(GgufError::BadSplit(m)) => assert!(m.contains("tensor a appears"), "{m}"),
         other => panic!("expected BadSplit, got {other:?}"),
     }
 }

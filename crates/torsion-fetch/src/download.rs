@@ -55,6 +55,35 @@ fn token_from_env() -> Option<String> {
     fs::read_to_string(home.join("token")).ok().and_then(clean)
 }
 
+fn check_segments(what: &str, value: &str) -> Result<(), FetchError> {
+    let bad = |why: &str| FetchError::UnsafePath(format!("{what} {value:?}: {why}"));
+    if value.is_empty() {
+        return Err(bad("empty"));
+    }
+    for seg in value.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(bad("empty, `.` or `..` segment"));
+        }
+        if seg.contains([':', '\\', '\0']) {
+            return Err(bad("contains `:`, `\\` or NUL"));
+        }
+        let mut comps = Path::new(seg).components();
+        if !matches!(
+            (comps.next(), comps.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) {
+            return Err(bad("not a plain name"));
+        }
+    }
+    Ok(())
+}
+
+/// Reject repo and file paths that could leave the download directory.
+pub(crate) fn check_hf_file(file: &HfFile) -> Result<(), FetchError> {
+    check_segments("repo", &file.repo)?;
+    check_segments("path", &file.path)
+}
+
 fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
     let mut s: OsString = p.as_os_str().to_owned();
     s.push(suffix);
@@ -173,6 +202,7 @@ impl Downloader {
         dest_dir: &Path,
         on: &mut dyn FnMut(Progress),
     ) -> Result<PathBuf, FetchError> {
+        check_hf_file(file)?;
         let dest = dest_dir.join(file.repo.replace('/', "__")).join(&file.path);
         if fs::metadata(&dest).is_ok_and(|m| m.is_file() && m.len() == file.size) {
             return Ok(dest);

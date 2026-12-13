@@ -19,6 +19,8 @@ use torsion_gguf::GgufError;
 pub enum FetchError {
     #[error("HTTP {status} from {url}")]
     Http { status: u16, url: String },
+    #[error("unsafe repository or file path: {0}")]
+    UnsafePath(String),
     #[error("network error: {0}")]
     Network(String),
     #[error("I/O error: {0}")]

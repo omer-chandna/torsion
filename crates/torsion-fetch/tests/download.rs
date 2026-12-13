@@ -432,3 +432,67 @@ fn signed_query_strings_never_appear_in_hf_tree_errors() {
     let text = format!("{err} {err:?}");
     assert!(!text.contains("secret"), "{text}");
 }
+
+#[test]
+fn unsafe_repo_and_path_are_rejected_before_any_request() {
+    let data = pattern(1024);
+    let server = file_server(data.clone(), FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let dest_dir = tmp.path().join("models");
+    let abs = tmp.path().join("abs.gguf").to_string_lossy().into_owned();
+    let bad_paths = [
+        "../evil.gguf",
+        "a/../../evil.gguf",
+        "a//b.gguf",
+        "",
+        "./a.gguf",
+        "a/",
+        "/etc/evil.gguf",
+        "C:\\evil.gguf",
+        "C:evil.gguf",
+        "a\\b.gguf",
+        "nul\0.gguf",
+        abs.as_str(),
+    ];
+    for p in bad_paths {
+        let mut f = hf_file(&data);
+        f.path = p.into();
+        let err = dl(&server.url())
+            .download(&f, &dest_dir, &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(err, FetchError::UnsafePath(_)), "{p:?}: {err:?}");
+    }
+    let bad_repos = [
+        "../x", "acme/..", "/acme/m", "acme//m", "", "acme\\m", "C:/m",
+    ];
+    for r in bad_repos {
+        let mut f = hf_file(&data);
+        f.repo = r.into();
+        let err = dl(&server.url())
+            .download(&f, &dest_dir, &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(err, FetchError::UnsafePath(_)), "{r:?}: {err:?}");
+    }
+    assert!(server.requests().is_empty());
+    assert!(!dest_dir.exists());
+    assert!(!tmp.path().join("evil.gguf").exists());
+}
+
+#[test]
+fn nested_repo_file_paths_are_still_allowed() {
+    let data = pattern(2048);
+    let server = file_server(data.clone(), FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let mut f = hf_file(&data);
+    f.path = "Q4_K_M/model-00001-of-00002.gguf".into();
+    let out = dl(&server.url())
+        .download(&f, tmp.path(), &mut |_| {})
+        .unwrap();
+    assert_eq!(
+        out,
+        tmp.path()
+            .join("acme__model-GGUF")
+            .join("Q4_K_M")
+            .join("model-00001-of-00002.gguf")
+    );
+}

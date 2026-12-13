@@ -287,3 +287,62 @@ fn partial_download_with_full_length_parses_header() {
     assert_eq!(f.tensors.len(), 1);
     assert_eq!(f.architecture(), Some("llama"));
 }
+
+/// Raw file with one tensor: `ty_id`, `dims`, `offset`, then `data_len` bytes
+/// of tensor data after the 32-aligned header.
+fn one_tensor_file(ty_id: u32, dims: &[u64], offset: u64, data_len: usize) -> Vec<u8> {
+    let mut b = header(0);
+    b[8..16].copy_from_slice(&1u64.to_le_bytes());
+    b.extend_from_slice(&1u64.to_le_bytes());
+    b.push(b'w');
+    b.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+    for d in dims {
+        b.extend_from_slice(&d.to_le_bytes());
+    }
+    b.extend_from_slice(&ty_id.to_le_bytes());
+    b.extend_from_slice(&offset.to_le_bytes());
+    let data_offset = b.len().div_ceil(32) * 32;
+    b.resize(data_offset + data_len, 0);
+    b
+}
+
+#[test]
+fn unknown_type_with_huge_offset_is_an_error_not_a_panic() {
+    let bytes = one_tensor_file(200, &[16], u64::MAX - 10, 64);
+    assert!(matches!(parse(&bytes), Err(GgufError::BadTensor(_))));
+}
+
+#[test]
+fn unknown_type_with_in_range_offset_is_accepted() {
+    let bytes = one_tensor_file(200, &[16], 0, 64);
+    assert!(parse(&bytes).is_ok());
+}
+
+#[test]
+fn offset_past_end_of_file_is_rejected() {
+    let bytes = one_tensor_file(0, &[4], 4096, 16);
+    assert!(matches!(parse(&bytes), Err(GgufError::BadTensor(_))));
+}
+
+#[test]
+fn ragged_tensor_is_rejected() {
+    // Q4_0 has 32-element blocks; 33 elements is ragged.
+    let bytes = one_tensor_file(2, &[33], 0, 128);
+    assert!(matches!(parse(&bytes), Err(GgufError::BadTensor(_))));
+}
+
+#[test]
+fn misaligned_offset_is_rejected() {
+    let bytes = one_tensor_file(0, &[4], 16, 64);
+    assert!(matches!(parse(&bytes), Err(GgufError::BadTensor(_))));
+}
+
+#[test]
+fn model_open_with_crafted_offset_does_not_panic() {
+    let dir = std::env::temp_dir().join(format!("torsion-gguf-crafted-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("evil.gguf");
+    std::fs::write(&p, one_tensor_file(200, &[16], u64::MAX - 10, 64)).unwrap();
+    assert!(torsion_gguf::GgufModel::open(&p).is_err());
+    std::fs::remove_dir_all(&dir).ok();
+}

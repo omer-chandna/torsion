@@ -117,8 +117,12 @@ impl GgufModel {
         let mut tensors = Vec::new();
         for (shard, f) in files.iter().enumerate() {
             for info in &f.tensors {
+                let file_offset = f
+                    .data_offset
+                    .checked_add(info.offset)
+                    .ok_or_else(|| bad(format!("tensor {} offset overflows", info.name)))?;
                 tensors.push(ShardTensor {
-                    file_offset: f.data_offset + info.offset,
+                    file_offset,
                     info: info.clone(),
                     shard,
                 });

@@ -220,12 +220,23 @@ impl GgufFile {
             return Err(GgufError::Truncated { at: file_len });
         }
         for t in &tensors {
-            if let Some(n) = t.n_bytes() {
-                let end = data_offset
-                    .checked_add(t.offset)
-                    .and_then(|s| s.checked_add(n));
-                if end.is_none_or(|e| e > file_len) {
-                    return Err(GgufError::Truncated { at: file_len });
+            let bad = |why: &str| GgufError::BadTensor(format!("{}: {why}", t.name));
+            if t.offset % alignment != 0 {
+                return Err(bad(&format!(
+                    "offset {} is not a multiple of the alignment {alignment}",
+                    t.offset
+                )));
+            }
+            let start = data_offset
+                .checked_add(t.offset)
+                .filter(|&s| s <= file_len)
+                .ok_or_else(|| bad(&format!("offset {} is outside the file", t.offset)))?;
+            if t.ggml_type.block_size().is_some() {
+                let n = t
+                    .n_bytes()
+                    .ok_or_else(|| bad("element count is not a whole number of blocks"))?;
+                if start.checked_add(n).is_none_or(|e| e > file_len) {
+                    return Err(bad("data extends past the end of the file"));
                 }
             }
         }

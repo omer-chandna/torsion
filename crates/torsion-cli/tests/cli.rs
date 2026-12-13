@@ -659,3 +659,23 @@ fn unknown_config_keys_warn_once_and_commands_still_succeed() {
     assert!(stderr.contains("unknown key 'recommend.quantt' ignored"));
     e.cmd().args(["config", "path"]).assert().success();
 }
+
+#[test]
+fn config_save_is_atomic() {
+    let e = Env::new();
+    e.cmd()
+        .args(["config", "set", "recommend.family", "qwen4"])
+        .assert()
+        .success();
+    e.cmd()
+        .args(["config", "set", "recommend.family", "qwen5"])
+        .assert()
+        .success();
+    assert!(e.home.join("config.toml").is_file());
+    let leftovers: Vec<_> = fs::read_dir(&e.home)
+        .unwrap()
+        .map(|f| f.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("config.toml.") && n.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}

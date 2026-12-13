@@ -6,7 +6,7 @@ mod hf;
 mod remote;
 
 pub use discover::{DiscoveryRoots, LocalModel, LocalSource, discover, ftype_name};
-pub use download::{Downloader, Progress, disk_free};
+pub use download::{Downloader, Progress, disk_free, remaining_bytes};
 pub use hf::HfFile;
 pub use remote::read_remote_header;
 

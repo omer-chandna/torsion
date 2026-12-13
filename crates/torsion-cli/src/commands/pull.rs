@@ -35,18 +35,24 @@ pub fn run(args: Args) -> Result<()> {
         "{msg:40!} [{bar:30}] {bytes}/{total_bytes} {bytes_per_sec} eta {eta}",
     )?
     .progress_chars("=> ");
-    let mut done = Vec::new();
-    for f in &quant.files {
-        let file = HfFile {
+    let files: Vec<HfFile> = quant
+        .files
+        .iter()
+        .map(|f| HfFile {
             repo: quant.repo.clone(),
             revision: quant.revision.clone(),
             path: f.path.clone(),
             size: f.size,
             sha256: f.sha256.clone(),
-        };
+        })
+        .collect();
+    // One check for the whole quant, so a late shard cannot fail after hours.
+    downloader.check_space(&files, &dest)?;
+    let mut done = Vec::new();
+    for f in &files {
         let bar = ProgressBar::new(f.size).with_style(style.clone());
         bar.set_message(f.path.rsplit('/').next().unwrap_or(&f.path).to_string());
-        let result = downloader.download(&file, &dest, &mut |p| match p {
+        let result = downloader.download(f, &dest, &mut |p| match p {
             Progress::Started {
                 total,
                 resumed_from,

@@ -496,3 +496,35 @@ fn nested_repo_file_paths_are_still_allowed() {
             .join("model-00001-of-00002.gguf")
     );
 }
+
+#[test]
+fn check_space_counts_only_what_is_still_missing() {
+    let data = pattern(2 * MIB);
+    let tmp = tempfile::tempdir().unwrap();
+    let f = hf_file(&data);
+    let size = data.len() as u64;
+    assert_eq!(torsion_fetch::remaining_bytes(&f, tmp.path()), size);
+    fs::create_dir_all(part_of(tmp.path()).parent().unwrap()).unwrap();
+    fs::write(part_of(tmp.path()), &data[..MIB]).unwrap();
+    assert_eq!(
+        torsion_fetch::remaining_bytes(&f, tmp.path()),
+        size - MIB as u64
+    );
+    fs::write(dest_of(tmp.path()), &data).unwrap();
+    assert_eq!(torsion_fetch::remaining_bytes(&f, tmp.path()), 0);
+
+    fn one_gib_plus_2k(_: &Path) -> io::Result<u64> {
+        Ok((1 << 30) + 2048)
+    }
+    let d = dl("http://127.0.0.1:1").with_space_fn(one_gib_plus_2k);
+    // Finished file: nothing needed beyond the spare.
+    d.check_space(std::slice::from_ref(&f), tmp.path()).unwrap();
+    fs::remove_file(dest_of(tmp.path())).unwrap();
+    let err = d
+        .check_space(std::slice::from_ref(&f), tmp.path())
+        .unwrap_err();
+    assert!(
+        matches!(err, FetchError::InsufficientSpace { .. }),
+        "{err:?}"
+    );
+}

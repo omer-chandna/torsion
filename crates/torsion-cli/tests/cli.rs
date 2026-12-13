@@ -343,3 +343,62 @@ table_bytes = 0
         .join("tiny-Q4_K_M.gguf");
     assert_eq!(fs::read(file).unwrap(), body);
 }
+
+fn two_file_catalog(sizes: [usize; 2]) -> String {
+    format!(
+        r#"[[models]]
+id = "duo"
+family = "duo"
+architecture = "llama"
+engine = "llama"
+license = "mit"
+max_context = 32768
+kv_bytes_per_token_fp16 = 1024
+experts = 0
+experts_per_token = 0
+
+[[models.quants]]
+name = "Q4_K_M"
+label = "Q4_K_M"
+repo = "acme/duo-GGUF"
+revision = "abc123"
+
+[[models.quants.files]]
+path = "duo-00001-of-00002.gguf"
+size = {a}
+sha256 = "{z}"
+
+[[models.quants.files]]
+path = "duo-00002-of-00002.gguf"
+size = {b}
+sha256 = "{z}"
+
+[models.quants.weights]
+dense_bytes = {t}
+expert_bytes = 0
+table_bytes = 0
+"#,
+        a = sizes[0],
+        b = sizes[1],
+        t = sizes[0] + sizes[1],
+        z = "0".repeat(64)
+    )
+}
+
+#[test]
+fn pull_checks_space_for_the_whole_quant_before_any_request() {
+    let e = Env::new();
+    let cat_path = e.tmp.path().join("catalog.toml");
+    fs::write(&cat_path, two_file_catalog([5000, 5000])).unwrap();
+    // Nothing listens on the endpoint: a request would be a network error.
+    let free = (1u64 << 30) + 5000 + 100; // room for one file plus the spare, not both
+    e.cmd()
+        .env("TORSION_CATALOG", &cat_path)
+        .env("HF_ENDPOINT", "http://127.0.0.1:1")
+        .env("TORSION_DISK_FREE", free.to_string())
+        .args(["pull", "duo:q4_k_m"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not enough disk space"));
+    assert!(!e.home.join("models").join("acme__duo-GGUF").exists());
+}

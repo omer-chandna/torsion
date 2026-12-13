@@ -30,6 +30,17 @@ pub struct Downloader {
     space_fn: SpaceFn,
 }
 
+/// Bytes still to download for `file` under `dest_dir`: 0 when the finished
+/// file is already there, else its size minus the length of a `.part`.
+pub fn remaining_bytes(file: &HfFile, dest_dir: &Path) -> u64 {
+    let dest = dest_dir.join(file.repo.replace('/', "__")).join(&file.path);
+    if fs::metadata(&dest).is_ok_and(|m| m.is_file() && m.len() == file.size) {
+        return 0;
+    }
+    let part_len = fs::metadata(with_suffix(&dest, ".part")).map_or(0, |m| m.len());
+    file.size.saturating_sub(part_len)
+}
+
 /// Free bytes on the volume holding `dir`; `TORSION_DISK_FREE` (bytes) overrides it.
 pub fn disk_free(dir: &Path) -> io::Result<u64> {
     if let Some(v) = std::env::var("TORSION_DISK_FREE")
@@ -164,6 +175,26 @@ impl Downloader {
     pub fn with_space_fn(mut self, f: SpaceFn) -> Self {
         self.space_fn = f;
         self
+    }
+
+    /// Fail with `InsufficientSpace` unless the volume under `dest_dir` has room
+    /// for everything still to download in `files`, plus 1 GiB spare. Makes no
+    /// request and creates nothing.
+    pub fn check_space(&self, files: &[HfFile], dest_dir: &Path) -> Result<(), FetchError> {
+        let mut needed = SPARE;
+        for f in files {
+            check_hf_file(f)?;
+            needed = needed.saturating_add(remaining_bytes(f, dest_dir));
+        }
+        let existing = dest_dir
+            .ancestors()
+            .find(|a| a.is_dir())
+            .unwrap_or_else(|| Path::new("."));
+        let available = (self.space_fn)(existing)?;
+        if available < needed {
+            return Err(FetchError::InsufficientSpace { needed, available });
+        }
+        Ok(())
     }
 
     pub fn endpoint(&self) -> &str {

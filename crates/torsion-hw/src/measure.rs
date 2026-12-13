@@ -199,7 +199,14 @@ pub fn measure_disk(dir: &Path, opts: &MeasureOptions) -> io::Result<DiskMeasure
         .map(|_| DirectFile::open(&path))
         .collect::<io::Result<Vec<_>>>()?;
     if is_bench {
-        std::fs::remove_file(&path)?;
+        // Probe-read every handle first: a read-time direct-I/O rejection makes
+        // DirectFile reopen the file by path, which must still exist.
+        let mut probe = AlignedBuf::new(4096);
+        for f in &files {
+            f.read_aligned(0, &mut probe)?;
+        }
+        // Best effort: the guard retries the delete on drop.
+        let _ = std::fs::remove_file(&path);
     }
     let len = files[0].len();
     if len < (RAND_CHUNK.max(SEQ_CHUNK) as u64) * 2 {

@@ -130,9 +130,9 @@ impl DirectFile {
             .is_ok()
     }
 
-    /// The handle reads go through right now.
-    fn handle(&self) -> &File {
-        if self.direct.load(Ordering::Acquire) {
+    /// The handle for a read that was decided as direct (`was_direct`) or not.
+    fn handle_for(&self, was_direct: bool) -> &File {
+        if was_direct {
             &self.file
         } else {
             self.buffered.get().unwrap_or(&self.file)
@@ -142,7 +142,15 @@ impl DirectFile {
     /// Switches to a buffered handle after a read-time direct-I/O rejection.
     fn fall_back_to_buffered(&self) -> io::Result<()> {
         if self.buffered.get().is_none() {
-            let f = OpenOptions::new().read(true).open(&self.path)?;
+            let f = OpenOptions::new()
+                .read(true)
+                .open(&self.path)
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("reopening {} without direct I/O: {e}", self.path.display()),
+                    )
+                })?;
             // Another thread may have won the race; either handle is fine.
             let _ = self.buffered.set(f);
         }
@@ -198,15 +206,17 @@ impl DirectFile {
             let injected: Option<io::Error> = None;
             let result = match injected {
                 Some(e) => Err(e),
-                None => read_at(self.handle(), &mut dst[done..], pos),
+                None => read_at(self.handle_for(was_direct), &mut dst[done..], pos),
             };
             match result {
                 Ok(0) => break,
                 Ok(n) => {
                     done += n;
-                    // A read that is not a whole number of sectors ended at EOF;
-                    // retrying would use an unaligned offset.
-                    if n % DIRECT_ALIGN != 0 {
+                    // On a direct handle a read that is not a whole number of
+                    // sectors ended at EOF; retrying would use an unaligned
+                    // offset. A buffered read may be short anywhere, so it
+                    // loops until Ok(0).
+                    if was_direct && n % DIRECT_ALIGN != 0 {
                         break;
                     }
                 }
@@ -280,6 +290,26 @@ mod tests {
         assert_eq!(
             f.read_range(19_000, 5000, &mut scratch).unwrap(),
             &data[19_000..]
+        );
+    }
+
+    #[test]
+    fn fallback_after_unlink_names_the_reopen() {
+        // The fallback reopens by path, so it cannot succeed once the file is
+        // gone; the error must say what was being reopened (callers such as the
+        // disk benchmark therefore probe-read before deleting).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.bin");
+        std::fs::write(&path, vec![7u8; 8192]).unwrap();
+        let f = DirectFile::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        f.fail_next_direct_reads(1);
+        let mut scratch = AlignedBuf::new(4096);
+        let err = f.read_range(0, 100, &mut scratch).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            err.to_string().contains("reopening"),
+            "error lacks reopen context: {err}"
         );
     }
 

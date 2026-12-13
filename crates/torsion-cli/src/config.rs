@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use torsion_catalog::{FitFilter, known_quants, quant_rank};
@@ -193,11 +194,21 @@ impl Config {
         let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
         tmp_name.push(format!(".{}.tmp", std::process::id()));
         let tmp = path.with_file_name(tmp_name);
-        std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| {
+        let result = (|| -> Result<()> {
+            let mut f = std::fs::File::create(&tmp)
+                .with_context(|| format!("creating {}", tmp.display()))?;
+            f.write_all(text.as_bytes())
+                .with_context(|| format!("writing {}", tmp.display()))?;
+            // Flush to disk before the rename, so a power loss cannot leave an empty config.
+            f.sync_all()
+                .with_context(|| format!("syncing {}", tmp.display()))?;
+            drop(f);
+            std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+        })();
+        if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
-            anyhow!("replacing {}: {e}", path.display())
-        })
+        }
+        result
     }
 
     /// Sets `key`; the value `none` clears it (`recommend.quant` is cleared to `any`).

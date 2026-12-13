@@ -1,5 +1,6 @@
 //! One model view over a GGUF file or all shards of a split GGUF model.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::error::GgufError;
@@ -21,9 +22,12 @@ pub struct ShardTensor {
 pub struct GgufModel {
     pub shards: Vec<PathBuf>,
     pub shard_sizes: Vec<u64>,
-    /// Shard 0's parsed file; it carries the model metadata.
+    /// Shard 0's parsed file; it carries the model metadata. Its `tensors`
+    /// list is empty: the tensor infos of every shard, shard 0's included,
+    /// live in [`GgufModel::tensors`].
     pub header: GgufFile,
     pub tensors: Vec<ShardTensor>,
+    index: HashMap<String, usize>,
 }
 
 const SUFFIX_LEN: usize = "-00001-of-00001".len();
@@ -134,15 +138,22 @@ impl GgufModel {
         }
 
         let mut tensors = Vec::new();
-        for (shard, f) in files.iter().enumerate() {
-            for info in &f.tensors {
+        let mut index = HashMap::new();
+        for (shard, f) in files.iter_mut().enumerate() {
+            for info in std::mem::take(&mut f.tensors) {
                 let file_offset = f
                     .data_offset
                     .checked_add(info.offset)
                     .ok_or_else(|| bad(format!("tensor {} offset overflows", info.name)))?;
+                if index.insert(info.name.clone(), tensors.len()).is_some() {
+                    return Err(bad(format!(
+                        "tensor {} appears in more than one shard",
+                        info.name
+                    )));
+                }
                 tensors.push(ShardTensor {
                     file_offset,
-                    info: info.clone(),
+                    info,
                     shard,
                 });
             }
@@ -163,6 +174,7 @@ impl GgufModel {
             shard_sizes,
             header,
             tensors,
+            index,
         })
     }
 
@@ -171,7 +183,7 @@ impl GgufModel {
     }
 
     pub fn tensor(&self, name: &str) -> Option<&ShardTensor> {
-        self.tensors.iter().find(|t| t.info.name == name)
+        self.index.get(name).map(|&i| &self.tensors[i])
     }
 
     pub fn architecture(&self) -> Option<&str> {

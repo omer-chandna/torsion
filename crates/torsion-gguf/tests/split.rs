@@ -147,6 +147,19 @@ fn split_paths_parses_the_name_pattern() {
 }
 
 #[test]
+fn duplicate_tensor_across_shards_is_rejected() {
+    let d = TempDir::new("dupacross");
+    let p1 = d.path().join("m-00001-of-00002.gguf");
+    let p2 = d.path().join("m-00002-of-00002.gguf");
+    fs::write(&p1, shard(0, 2, 2, &["a"])).unwrap();
+    fs::write(&p2, shard(1, 2, 2, &["a"])).unwrap();
+    match GgufModel::open(&p1) {
+        Err(GgufError::BadSplit(m)) => assert!(m.contains('a'), "{m}"),
+        other => panic!("expected BadSplit, got {other:?}"),
+    }
+}
+
+#[test]
 fn missing_middle_shard_is_named() {
     let d = TempDir::new("middle");
     let p1 = d.path().join("m-00001-of-00003.gguf");
@@ -189,4 +202,13 @@ fn single_shard_name_without_split_keys_opens_as_one_file() {
     // With split keys present they are still validated.
     fs::write(&p, shard(1, 1, 1, &["a"])).unwrap();
     assert!(matches!(GgufModel::open(&p), Err(GgufError::BadSplit(_))));
+}
+
+#[test]
+fn model_header_does_not_duplicate_tensors() {
+    let d = TempDir::new("hdrtensors");
+    let (p1, _p2) = write_pair(d.path());
+    let m = GgufModel::open(&p1).unwrap();
+    assert!(m.header.tensors.is_empty());
+    assert_eq!(m.tensors.len(), 3);
 }

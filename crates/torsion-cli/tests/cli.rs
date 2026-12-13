@@ -514,3 +514,53 @@ fn hw_measure_creates_a_missing_models_dir_and_measures_the_disk() {
     assert!(line.contains("sequential"), "{line}");
     assert!(e.home.join("models").is_dir());
 }
+
+#[test]
+fn hw_shows_measured_h2d_next_to_the_link_and_warns_when_it_trails() {
+    let e = Env::new();
+    let out = e
+        .cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060_slow_link.json"))
+        .arg("hw")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8(out).unwrap();
+    let gpu_line = text.lines().find(|l| l.starts_with("GPU 0:")).unwrap();
+    assert!(gpu_line.contains("PCIe 4.0 x8"), "{gpu_line}");
+    assert!(gpu_line.contains("3.3 GB/s"), "{gpu_line}");
+    assert!(
+        text.contains(
+            "GPU 0: measured host\u{2192}GPU copy 3.3 GB/s is well below this PCIe link's 15.8 GB/s \u{2014} the card may be in a chipset-connected slot, sharing lanes with an M.2 drive, or limited by a BIOS PCIe setting."
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn hw_does_not_warn_when_measured_h2d_is_near_the_link() {
+    let e = Env::new();
+    e.cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060_healthy_link.json"))
+        .arg("hw")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "(measured host\u{2192}GPU 14.0 GB/s)",
+        ))
+        .stdout(predicate::str::contains("well below").not());
+}
+
+#[test]
+fn hw_without_measurements_prints_no_link_comparison() {
+    let e = Env::new();
+    e.cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+        .arg("hw")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("well below").not())
+        .stdout(predicate::str::contains("measured host").not());
+}

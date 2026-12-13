@@ -30,7 +30,30 @@ fn pcie(g: &GpuInfo) -> Option<String> {
     })
 }
 
-fn print_gpu(g: &GpuInfo) {
+/// Measured pinned host-to-GPU copy speed for `g`, if it was benchmarked.
+fn measured_h2d(p: &HardwareProfile, g: &GpuInfo) -> Option<f64> {
+    p.measured
+        .as_ref()?
+        .gpus
+        .iter()
+        .find(|m| m.index == g.index)
+        .map(|m| m.h2d_pinned_bytes_per_s)
+}
+
+/// Warning when the measured copy speed is under half of the link's peak.
+fn link_warning(g: &GpuInfo, h2d: f64) -> Option<String> {
+    let peak = g.pcie_bandwidth()?;
+    (h2d < 0.5 * peak).then(|| {
+        format!(
+            "GPU {}: measured host\u{2192}GPU copy {} is well below this PCIe link's {} \u{2014} the card may be in a chipset-connected slot, sharing lanes with an M.2 drive, or limited by a BIOS PCIe setting.",
+            g.index,
+            gb_s(h2d),
+            gb_s(peak)
+        )
+    })
+}
+
+fn print_gpu(g: &GpuInfo, h2d: Option<f64>) {
     let mut line = format!(
         "GPU {}: {}, compute {}.{}, {} VRAM",
         g.index,
@@ -45,6 +68,9 @@ fn print_gpu(g: &GpuInfo) {
     line.push_str(&format!(", {}", gb_s(g.theoretical_bandwidth())));
     if let Some(p) = pcie(g) {
         line.push_str(&format!(", {p}"));
+        if let Some(h) = h2d {
+            line.push_str(&format!(" (measured host\u{2192}GPU {})", gb_s(h)));
+        }
     }
     line.push_str(&format!(", driver {}", g.driver_version));
     println!("{line}");
@@ -93,10 +119,15 @@ fn print_profile(p: &HardwareProfile) {
         println!("GPU: none (No NVIDIA GPU or driver; GPU-bound models are not recommended)");
     }
     for g in &p.gpus {
-        print_gpu(g);
+        print_gpu(g, measured_h2d(p, g));
     }
     for n in &p.notes {
         println!("Note: {n}");
+    }
+    for g in &p.gpus {
+        if let Some(w) = measured_h2d(p, g).and_then(|h| link_warning(g, h)) {
+            println!("Note: {w}");
+        }
     }
     match &p.measured {
         Some(m) => print_measurements(m),

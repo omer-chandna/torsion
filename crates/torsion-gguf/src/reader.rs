@@ -12,6 +12,13 @@ const DEFAULT_ALIGNMENT: u64 = 32;
 const MAX_ARRAY_DEPTH: u32 = 8;
 const MAX_PREALLOC: usize = 1 << 16;
 
+/// Hard caps on header contents; exceeding any yields `GgufError::TooLarge`.
+pub const MAX_STRING_LEN: u64 = 16 << 20;
+pub const MAX_TENSOR_DIMS: u64 = 4;
+pub const MAX_KV_COUNT: u64 = 65_536;
+pub const MAX_TENSOR_COUNT: u64 = 1_048_576;
+pub const MAX_ARRAY_ELEMENTS_TOTAL: u64 = 8_388_608;
+
 /// A parsed GGUF header (metadata and tensor infos, no tensor data).
 #[derive(Debug, Clone)]
 pub struct GgufFile {
@@ -26,6 +33,7 @@ struct Cursor<R: Read> {
     r: BufReader<R>,
     pos: u64,
     len: u64,
+    array_elems: u64,
 }
 
 impl<R: Read> Cursor<R> {
@@ -67,12 +75,16 @@ impl<R: Read> Cursor<R> {
 
     fn string(&mut self, what: &'static str) -> Result<String, GgufError> {
         let len = self.u64()?;
-        if len > self.remaining() {
+        if len > self.remaining() || len > MAX_STRING_LEN {
             return Err(GgufError::TooLarge { what, len });
         }
         let at = self.pos;
-        let mut buf = vec![0u8; len as usize];
-        self.fill(&mut buf)?;
+        let mut buf = Vec::new();
+        let n = (&mut self.r).take(len).read_to_end(&mut buf)?;
+        self.pos += n as u64;
+        if (n as u64) < len {
+            return Err(GgufError::Truncated { at: self.pos });
+        }
         String::from_utf8(buf).map_err(|_| GgufError::InvalidUtf8 { at })
     }
 
@@ -100,12 +112,13 @@ impl<R: Read> Cursor<R> {
                 }
                 let count = self.u64()?;
                 // Every element occupies at least one byte.
-                if count > self.remaining() {
+                if count > self.remaining() || count > MAX_ARRAY_ELEMENTS_TOTAL - self.array_elems {
                     return Err(GgufError::TooLarge {
                         what: "array length",
                         len: count,
                     });
                 }
+                self.array_elems += count;
                 let mut v = Vec::with_capacity((count as usize).min(MAX_PREALLOC));
                 for _ in 0..count {
                     v.push(self.value(elem, depth + 1)?);
@@ -126,13 +139,16 @@ fn align_up(v: u64, a: u64) -> u64 {
 
 impl GgufFile {
     /// Parse the header from `r`; `file_len` is the total file size, used to
-    /// bound every declared length before allocating.
+    /// bound every declared length before allocating. Callers parsing a
+    /// partial download pass the real total length with a reader over only
+    /// the bytes received so far; parsing succeeds if the header is complete.
     pub fn read<R: Read + Seek>(r: &mut R, file_len: u64) -> Result<Self, GgufError> {
         r.seek(SeekFrom::Start(0))?;
         let mut c = Cursor {
             r: BufReader::with_capacity(1 << 20, r),
             pos: 0,
             len: file_len,
+            array_elems: 0,
         };
 
         let magic = c.arr::<4>()?;
@@ -146,13 +162,13 @@ impl GgufFile {
         let tensor_count = c.u64()?;
         let kv_count = c.u64()?;
         // A KV entry takes at least 13 bytes, a tensor info at least 24.
-        if kv_count > c.remaining() {
+        if kv_count > c.remaining() || kv_count > MAX_KV_COUNT {
             return Err(GgufError::TooLarge {
                 what: "metadata count",
                 len: kv_count,
             });
         }
-        if tensor_count > c.remaining() {
+        if tensor_count > c.remaining() || tensor_count > MAX_TENSOR_COUNT {
             return Err(GgufError::TooLarge {
                 what: "tensor count",
                 len: tensor_count,
@@ -171,7 +187,7 @@ impl GgufFile {
         for _ in 0..tensor_count {
             let name = c.string("tensor name length")?;
             let n_dims = u64::from(c.u32()?);
-            if n_dims.saturating_mul(8) > c.remaining() {
+            if n_dims > MAX_TENSOR_DIMS || n_dims.saturating_mul(8) > c.remaining() {
                 return Err(GgufError::TooLarge {
                     what: "tensor dimensions",
                     len: n_dims,

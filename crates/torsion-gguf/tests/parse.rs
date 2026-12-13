@@ -198,3 +198,92 @@ fn reads_real_model_header() {
     assert!(f.architecture().is_some());
     assert!(!f.tensors.is_empty());
 }
+
+const BIG: u64 = 64 << 30;
+
+fn header(kv_count: u64) -> Vec<u8> {
+    let mut b = b"GGUF".to_vec();
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&0u64.to_le_bytes());
+    b.extend_from_slice(&kv_count.to_le_bytes());
+    b
+}
+
+fn parse_big(bytes: &[u8]) -> Result<GgufFile, GgufError> {
+    GgufFile::read(&mut Cursor::new(bytes), BIG)
+}
+
+#[test]
+fn one_gib_string_is_rejected_without_allocating() {
+    let mut b = header(1);
+    b.extend_from_slice(&(1u64 << 30).to_le_bytes());
+    assert!(matches!(parse_big(&b), Err(GgufError::TooLarge { .. })));
+}
+
+#[test]
+fn huge_n_dims_is_rejected() {
+    let mut b = GgufBuilder::new().build();
+    b[8..16].copy_from_slice(&1u64.to_le_bytes());
+    b[16..24].copy_from_slice(&0u64.to_le_bytes());
+    b.truncate(24);
+    b.extend_from_slice(&1u64.to_le_bytes());
+    b.push(b'w');
+    b.extend_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(parse_big(&b), Err(GgufError::TooLarge { .. })));
+}
+
+#[test]
+fn huge_array_count_with_large_file_is_rejected() {
+    let mut b = header(1);
+    b.extend_from_slice(&1u64.to_le_bytes());
+    b.push(b'k');
+    b.extend_from_slice(&9u32.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&(1u64 << 32).to_le_bytes());
+    assert!(matches!(parse_big(&b), Err(GgufError::TooLarge { .. })));
+}
+
+#[test]
+fn huge_kv_and_tensor_counts_are_rejected() {
+    assert!(matches!(
+        parse_big(&header(1 << 40)),
+        Err(GgufError::TooLarge { .. })
+    ));
+    let mut b = header(0);
+    b[8..16].copy_from_slice(&(1u64 << 40).to_le_bytes());
+    assert!(matches!(parse_big(&b), Err(GgufError::TooLarge { .. })));
+}
+
+#[test]
+fn non_model_files_are_errors() {
+    let dir = std::env::temp_dir().join(format!("torsion-gguf-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cases: [(&str, Vec<u8>); 3] = [
+        ("empty", Vec::new()),
+        (
+            "random",
+            (0..4096u32)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+                .collect(),
+        ),
+        ("text", b"MIT License\n\nCopyright".to_vec()),
+    ];
+    for (name, bytes) in cases {
+        let p = dir.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        assert!(GgufFile::open(&p).is_err(), "{name}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn partial_download_with_full_length_parses_header() {
+    let full = GgufBuilder::new()
+        .kv("general.architecture", Value::String("llama".into()))
+        .tensor("w", &[64], GgmlType::F32)
+        .build();
+    let data_offset = parse(&full).unwrap().data_offset as usize;
+    let f = GgufFile::read(&mut Cursor::new(&full[..data_offset]), full.len() as u64).unwrap();
+    assert_eq!(f.tensors.len(), 1);
+    assert_eq!(f.architecture(), Some("llama"));
+}

@@ -333,7 +333,12 @@ impl Downloader {
             let mut resp = resp;
             let mut buf = vec![0u8; 256 * 1024];
             let result = loop {
-                match resp.read(&mut buf) {
+                // Never take more than the file's size; the hash then decides.
+                let want = (file.size - written).min(buf.len() as u64) as usize;
+                if want == 0 {
+                    break Ok(());
+                }
+                match resp.read(&mut buf[..want]) {
                     Ok(0) => break Ok(()),
                     Ok(n) => {
                         hasher.update(&buf[..n]);
@@ -342,9 +347,6 @@ impl Downloader {
                         }
                         written += n as u64;
                         on(Progress::Advanced { bytes: n as u64 });
-                        if written >= file.size {
-                            break Ok(());
-                        }
                     }
                     Err(e) => break Err(FetchError::Network(scrub_urls(&e.to_string()))),
                 }

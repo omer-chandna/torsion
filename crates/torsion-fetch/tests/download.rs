@@ -658,3 +658,17 @@ fn wrong_total_in_content_range_restarts() {
     assert_eq!(fs::read(out).unwrap(), data);
     assert_eq!(server.requests().len(), 2);
 }
+
+#[test]
+fn oversized_body_is_cut_at_size() {
+    let data = pattern(MIB);
+    let mut served = data.clone();
+    served.extend(std::iter::repeat_n(0xAB, 100));
+    let server = file_server(served, FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let out = dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap();
+    assert_eq!(fs::metadata(&out).unwrap().len(), data.len() as u64);
+    assert_eq!(fs::read(out).unwrap(), data);
+}

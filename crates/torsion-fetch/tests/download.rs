@@ -819,3 +819,19 @@ fn token_needs_the_same_scheme_and_port() {
     assert_eq!(b.requests()[0].auth, None, "other port");
     assert_eq!(a.requests()[0].auth.as_deref(), Some("Bearer tok"));
 }
+#[test]
+fn paths_are_percent_encoded() {
+    let data = pattern(512);
+    let server = file_server(data.clone(), FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let mut f = hf_file(&data);
+    f.path = "dir/a b#c.gguf".into();
+    f.revision = "refs/pr/1".into();
+    dl(&server.url())
+        .download(&f, tmp.path(), &mut |_| {})
+        .unwrap();
+    assert_eq!(
+        server.requests()[0].path,
+        "/acme/model-GGUF/resolve/refs%2Fpr%2F1/dir/a%20b%23c.gguf"
+    );
+}

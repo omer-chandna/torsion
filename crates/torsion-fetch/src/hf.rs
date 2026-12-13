@@ -13,16 +13,38 @@ pub struct HfFile {
 }
 
 impl HfFile {
-    /// Download URL under `endpoint`.
+    /// Download URL under `endpoint`, every path segment percent-encoded and
+    /// the revision sent as a single segment.
     pub fn url(&self, endpoint: &str) -> String {
-        format!(
-            "{}/{}/resolve/{}/{}",
-            endpoint.trim_end_matches('/'),
-            self.repo,
-            self.revision,
-            self.path
-        )
+        let mut segs: Vec<&str> = self.repo.split('/').collect();
+        segs.push("resolve");
+        segs.push(&self.revision);
+        segs.extend(self.path.split('/'));
+        match build_url(endpoint, &segs) {
+            Some(u) => u.to_string(),
+            None => format!(
+                "{}/{}/resolve/{}/{}",
+                endpoint.trim_end_matches('/'),
+                self.repo,
+                self.revision,
+                self.path
+            ),
+        }
     }
+}
+
+/// `endpoint` with each of `segs` appended as one percent-encoded path
+/// segment; `None` when `endpoint` is not a usable base URL.
+fn build_url(endpoint: &str, segs: &[&str]) -> Option<reqwest::Url> {
+    let mut url = reqwest::Url::parse(endpoint).ok()?;
+    {
+        let mut path = url.path_segments_mut().ok()?;
+        path.pop_if_empty();
+        for seg in segs {
+            path.push(seg);
+        }
+    }
+    Some(url)
 }
 
 #[derive(Deserialize)]

@@ -272,6 +272,22 @@ fn hw_prints_machine_and_pcie_link() {
 }
 
 #[test]
+fn hw_warns_but_works_with_a_malformed_config() {
+    let e = Env::new();
+    std::fs::create_dir_all(&e.home).unwrap();
+    std::fs::write(e.home.join("config.toml"), "this is = = not toml [").unwrap();
+    for extra in [&[][..], &["--json"][..]] {
+        e.cmd()
+            .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+            .arg("hw")
+            .args(extra)
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("warning:"));
+    }
+}
+
+#[test]
 fn hw_without_gpu_reports_note_and_succeeds() {
     let e = Env::new();
     e.cmd()

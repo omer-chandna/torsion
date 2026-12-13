@@ -71,7 +71,7 @@ fn filters(args: &Args, cfg: &crate::config::Config) -> Result<Filters> {
 pub fn run(args: Args) -> Result<()> {
     let cfg = commands::load_config()?;
     let filters = filters(&args, &cfg)?;
-    let (profile, _) = commands::load_profile()?;
+    let (profile, _) = commands::load_profile(&commands::models_dir(&cfg))?;
     let catalog = commands::load_catalog()?;
     let disk_free = commands::disk_free_near(&commands::models_dir(&cfg))?;
     let budget = Budget::from_profile(&profile, disk_free, cfg.ram_safety_bytes());

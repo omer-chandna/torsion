@@ -41,8 +41,9 @@ pub fn load_catalog() -> Result<Catalog> {
 /// The hardware profile and whether it came from the `TORSION_HW_PROFILE` file.
 ///
 /// A fixture is used as-is. A detected profile gets the cached measurements
-/// attached, if any; nothing is ever benchmarked here.
-pub fn load_profile() -> Result<(HardwareProfile, bool)> {
+/// attached when they were measured under `models_dir`; nothing is ever
+/// benchmarked here.
+pub fn load_profile(models_dir: &Path) -> Result<(HardwareProfile, bool)> {
     if let Some(p) = env_path("TORSION_HW_PROFILE") {
         let bytes = std::fs::read(&p)
             .with_context(|| format!("reading hardware profile {}", p.display()))?;
@@ -51,8 +52,7 @@ pub fn load_profile() -> Result<(HardwareProfile, bool)> {
         return Ok((profile, true));
     }
     let mut profile = torsion_hw::detect();
-    let models = models_dir(&load_config()?);
-    profile.measured = torsion_hw::load_cached(&paths::hw_cache_path(), &profile, &models);
+    profile.measured = torsion_hw::load_cached(&paths::hw_cache_path(), &profile, models_dir);
     Ok((profile, false))
 }
 

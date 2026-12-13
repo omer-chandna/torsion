@@ -140,16 +140,22 @@ fn print_profile(p: &HardwareProfile) {
 }
 
 pub fn run(args: Args) -> Result<()> {
-    let (mut profile, fixture) = commands::load_profile()?;
+    // Hardware needs only the models folder from the config, so a broken
+    // config file is a warning here, not an error.
+    let cfg = commands::load_config().unwrap_or_else(|e| {
+        eprintln!("warning: {e:#}; using the default models folder");
+        Default::default()
+    });
+    let models_dir = commands::models_dir(&cfg);
+    let (mut profile, fixture) = commands::load_profile(&models_dir)?;
     if args.measure {
         if fixture {
             bail!("--measure cannot be combined with TORSION_HW_PROFILE");
         }
-        let cfg = commands::load_config()?;
         let m = torsion_hw::load_or_measure(
             &paths::hw_cache_path(),
             &profile,
-            &commands::models_dir(&cfg),
+            &models_dir,
             true,
             &MeasureOptions::default(),
         )?;

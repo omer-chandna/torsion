@@ -2,11 +2,13 @@
 
 mod discover;
 mod download;
+mod env;
 mod hf;
 mod remote;
 
 pub use discover::{DiscoveryRoots, LocalModel, LocalSource, discover, ftype_name};
 pub use download::{Downloader, Progress, disk_free, remaining_bytes};
+pub use env::{env_path, hf_home};
 pub use hf::HfFile;
 pub use remote::read_remote_header;
 

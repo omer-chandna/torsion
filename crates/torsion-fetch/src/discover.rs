@@ -1,5 +1,6 @@
 //! Discovery of GGUF models already on the machine.
 
+use crate::env::env_path;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -55,18 +56,23 @@ pub struct DiscoveryRoots {
     pub llama_cpp: Option<PathBuf>,
 }
 
-fn env_path(key: &str) -> Option<PathBuf> {
-    std::env::var_os(key)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
-
 impl DiscoveryRoots {
     /// The conventional locations for the current user.
     pub fn default_for_user(torsion_models: &Path) -> Self {
-        let home = dirs::home_dir();
-        let under_home = |rel: &str| home.as_ref().map(|h| h.join(rel));
-        let ollama = env_path("OLLAMA_MODELS").or_else(|| under_home(".ollama/models"));
+        Self::from_env(torsion_models, dirs::home_dir().as_deref(), &env_path)
+    }
+
+    /// The conventional locations given `home` and an environment lookup
+    /// (unset or empty variables must give `None`). Reads nothing itself, so
+    /// it is testable; on Windows the llama.cpp default comes from
+    /// `LOCALAPPDATA`, else `<home>/AppData/Local`.
+    pub fn from_env(
+        torsion_models: &Path,
+        home: Option<&Path>,
+        env: &dyn Fn(&str) -> Option<PathBuf>,
+    ) -> Self {
+        let under_home = |rel: &str| home.map(|h| h.join(rel));
+        let ollama = env("OLLAMA_MODELS").or_else(|| under_home(".ollama/models"));
         let lmstudio = [
             under_home(".lmstudio/models"),
             under_home(".cache/lm-studio/models"),
@@ -74,12 +80,14 @@ impl DiscoveryRoots {
         .into_iter()
         .flatten()
         .collect();
-        let hf_hub = env_path("HF_HUB_CACHE")
-            .or_else(|| env_path("HF_HOME").map(|p| p.join("hub")))
+        let hf_hub = env("HF_HUB_CACHE")
+            .or_else(|| env("HF_HOME").map(|p| p.join("hub")))
             .or_else(|| under_home(".cache/huggingface/hub"));
-        let llama_cpp = env_path("LLAMA_CACHE").or_else(|| {
+        let llama_cpp = env("LLAMA_CACHE").or_else(|| {
             if cfg!(windows) {
-                dirs::data_local_dir().map(|p| p.join("llama.cpp"))
+                env("LOCALAPPDATA")
+                    .or_else(|| under_home("AppData/Local"))
+                    .map(|p| p.join("llama.cpp"))
             } else {
                 under_home(".cache/llama.cpp")
             }
@@ -268,7 +276,8 @@ impl Ctx<'_> {
                     .collect(),
                 Err(_) => continue,
             };
-            // <registry>/<namespace>/<model>/<tag>
+            // Ollama keeps manifests at exactly <registry>/<namespace>/<model>/<tag>;
+            // anything at another depth is not a manifest and is skipped silently.
             let [_registry, namespace, model, tag] = parts.as_slice() else {
                 continue;
             };

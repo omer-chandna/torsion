@@ -10,13 +10,8 @@ use crate::{config::Config, paths};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use torsion_catalog::Catalog;
+use torsion_fetch::env_path;
 use torsion_hw::HardwareProfile;
-
-fn env_path(key: &str) -> Option<PathBuf> {
-    std::env::var_os(key)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
 
 pub fn load_config() -> Result<Config> {
     Config::load(&paths::config_path())

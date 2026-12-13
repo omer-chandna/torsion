@@ -89,9 +89,7 @@ fn token_from_env() -> Option<String> {
     if let Some(t) = std::env::var("HF_TOKEN").ok().and_then(clean) {
         return Some(t);
     }
-    let home = std::env::var_os("HF_HOME")
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|h| h.join(".cache").join("huggingface")))?;
+    let home = crate::env::hf_home()?;
     fs::read_to_string(home.join("token")).ok().and_then(clean)
 }
 

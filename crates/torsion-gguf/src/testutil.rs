@@ -67,6 +67,13 @@ impl GgufBuilder {
         self
     }
 
+    /// Add the `split.*` metadata a shard of a split model carries.
+    pub fn split(self, no: u16, count: u16, total_tensors: i32) -> Self {
+        self.kv("split.no", Value::U16(no))
+            .kv("split.count", Value::U16(count))
+            .kv("split.tensors.count", Value::I32(total_tensors))
+    }
+
     pub fn tensor(mut self, name: &str, dims: &[u64], ty: GgmlType) -> Self {
         self.tensors.push((name.to_string(), dims.to_vec(), ty));
         self

@@ -3,6 +3,7 @@ mod support;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::time::{Duration, Instant};
 use support::{FileOpts, Server, file_server, pattern, respond_json, respond_redirect};
 use torsion_fetch::{Downloader, FetchError, HfFile, Progress, read_remote_header};
 use torsion_gguf::Value;
@@ -527,4 +528,61 @@ fn check_space_counts_only_what_is_still_missing() {
         matches!(err, FetchError::InsufficientSpace { .. }),
         "{err:?}"
     );
+}
+
+fn ranged_hdr(name: &str, value: &str) -> tiny_http::Header {
+    tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
+}
+
+/// Yields 1 KiB, then blocks (polling `release`) while the headers promised more.
+struct Stalling {
+    sent: bool,
+    release: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl io::Read for Stalling {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::sync::atomic::Ordering;
+        if !self.sent {
+            self.sent = true;
+            let n = buf.len().min(1024);
+            buf[..n].fill(7);
+            return Ok(n);
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until && !self.release.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err(io::Error::new(io::ErrorKind::BrokenPipe, "stall over"))
+    }
+}
+
+#[test]
+fn stalled_server_times_out_and_keeps_the_part() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let release = Arc::new(AtomicBool::new(false));
+    let r = release.clone();
+    let server = Server::start(move |req, _| {
+        let body = Stalling {
+            sent: false,
+            release: r.clone(),
+        };
+        let _ = req.respond(
+            tiny_http::Response::new(tiny_http::StatusCode(200), vec![], body, Some(MIB), None)
+                .with_chunked_threshold(usize::MAX),
+        );
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let data = pattern(MIB);
+    let start = Instant::now();
+    let err = dl(&server.url())
+        .with_read_timeout(Duration::from_secs(1))
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap_err();
+    let took = start.elapsed();
+    release.store(true, Ordering::SeqCst);
+    assert!(matches!(err, FetchError::Network(_)), "{err:?}");
+    assert!(took < Duration::from_secs(4), "took {took:?}");
+    assert_eq!(fs::metadata(part_of(tmp.path())).unwrap().len(), 1024);
 }

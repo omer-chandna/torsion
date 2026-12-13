@@ -30,6 +30,21 @@ pub struct Downloader {
     space_fn: SpaceFn,
 }
 
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The blocking reqwest client applies `timeout` to the wait for the response
+/// headers and to each individual body `read`, not to the whole transfer. So a
+/// dead peer fails within `read_timeout` while a multi-hour download of a
+/// healthy connection is never cut off.
+fn build_client(read_timeout: Duration) -> Result<Client, FetchError> {
+    Client::builder()
+        .timeout(Some(read_timeout))
+        .connect_timeout(Duration::from_secs(30))
+        .user_agent(concat!("torsion/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(net)
+}
+
 /// Bytes still to download for `file` under `dest_dir`: 0 when the finished
 /// file is already there, else its size minus the length of a `.part`.
 pub fn remaining_bytes(file: &HfFile, dest_dir: &Path) -> u64 {
@@ -143,12 +158,7 @@ impl Downloader {
     /// Endpoint from `HF_ENDPOINT` (default `https://huggingface.co`), token from
     /// `HF_TOKEN` or `<HF_HOME or ~/.cache/huggingface>/token`.
     pub fn new() -> Result<Self, FetchError> {
-        let client = Client::builder()
-            .timeout(None)
-            .connect_timeout(Duration::from_secs(30))
-            .user_agent(concat!("torsion/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(net)?;
+        let client = build_client(DEFAULT_READ_TIMEOUT)?;
         let endpoint = std::env::var("HF_ENDPOINT")
             .ok()
             .filter(|e| !e.trim().is_empty())
@@ -169,6 +179,13 @@ impl Downloader {
     /// Replace the token (`None` sends no `Authorization` header at all).
     pub fn with_token(mut self, token: Option<String>) -> Self {
         self.token = token;
+        self
+    }
+
+    /// How long a response header or a single body read may stall before the
+    /// call fails with `Network` (default 60 s). The `.part` is kept.
+    pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
+        self.client = build_client(timeout).expect("the same client config built once already");
         self
     }
 

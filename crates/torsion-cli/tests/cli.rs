@@ -20,12 +20,55 @@ impl Env {
         Env { tmp, home }
     }
 
+    fn empty_dir(&self, name: &str) -> PathBuf {
+        let d = self.tmp.path().join(name);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Point every model-discovery config key at its own empty temp dir,
+    /// except `keep`, which the caller sets to its fixture root.
+    fn isolate_model_roots(&self, keep: &str) {
+        for key in [
+            "paths.ollama_dir",
+            "paths.lmstudio_dirs",
+            "paths.hf_hub_dir",
+            "paths.llama_cpp_dir",
+        ] {
+            if key == keep {
+                continue;
+            }
+            self.cmd()
+                .args(["config", "set", key])
+                .arg(self.empty_dir(&format!("cfg-{key}")))
+                .assert()
+                .success();
+        }
+    }
+
+    /// `torsion models --json` as parsed rows.
+    fn models_json(&self) -> Vec<serde_json::Value> {
+        let out = self
+            .cmd()
+            .args(["models", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
+    }
+
     fn cmd(&self) -> Command {
         let mut c = Command::cargo_bin("torsion").unwrap();
         c.env("TORSION_HOME", &self.home)
             .env("HF_TOKEN", "")
             .env("HF_HOME", self.tmp.path().join("hf"))
             .env("TORSION_DISK_FREE", "2000000000000")
+            // Discovery must never scan the real user's model folders.
+            .env("OLLAMA_MODELS", self.empty_dir("env-ollama"))
+            .env("LLAMA_CACHE", self.empty_dir("env-llama"))
+            .env("HF_HUB_CACHE", self.empty_dir("env-hf-hub"))
             .env_remove("TORSION_HW_PROFILE")
             .env_remove("TORSION_CATALOG")
             .env_remove("HF_ENDPOINT");
@@ -268,6 +311,7 @@ fn models_lists_ollama_model_from_configured_dir() {
     let mp = ollama.join("manifests/registry.ollama.ai/library/qwen3.5/9b");
     fs::create_dir_all(mp.parent().unwrap()).unwrap();
     fs::write(mp, manifest).unwrap();
+    e.isolate_model_roots("paths.ollama_dir");
     e.cmd()
         .args(["config", "set", "paths.ollama_dir"])
         .arg(&ollama)
@@ -277,9 +321,12 @@ fn models_lists_ollama_model_from_configured_dir() {
         .arg("models")
         .assert()
         .success()
-        .stdout(predicate::str::contains("NAME"))
-        .stdout(predicate::str::contains("qwen3.5:9b"))
-        .stdout(predicate::str::contains("untested"));
+        .stdout(predicate::str::contains("NAME"));
+    let rows = e.models_json();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["name"], "qwen3.5:9b");
+    assert_eq!(rows[0]["source"], "ollama");
+    assert_eq!(rows[0]["status"], "untested");
 }
 
 #[test]
@@ -287,16 +334,17 @@ fn models_marks_unknown_architecture_unsupported_and_json_works() {
     let e = Env::new();
     let dir = e.tmp.path().join("llama");
     write_model(&dir.join("x.gguf"), "llama", "Tiny");
+    e.isolate_model_roots("paths.llama_cpp_dir");
     e.cmd()
         .args(["config", "set", "paths.llama_cpp_dir"])
         .arg(&dir)
         .assert()
         .success();
-    e.cmd()
-        .args(["models", "--json"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("unsupported"));
+    let rows = e.models_json();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["name"], "Tiny");
+    assert_eq!(rows[0]["source"], "llama.cpp");
+    assert_eq!(rows[0]["status"], "unsupported");
 }
 
 #[test]

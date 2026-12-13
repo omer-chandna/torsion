@@ -65,6 +65,40 @@ fn net(e: impl std::fmt::Display) -> FetchError {
     FetchError::Network(e.to_string())
 }
 
+/// Network error text without the request URL, which may carry a signed query.
+fn net_req(e: reqwest::Error) -> FetchError {
+    net(e.without_url())
+}
+
+/// `url` without credentials, query or fragment, safe to show in an error.
+pub(crate) fn redact_url(url: &reqwest::Url) -> String {
+    let mut u = url.clone();
+    u.set_query(None);
+    u.set_fragment(None);
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    u.to_string()
+}
+
+/// Cuts the query and fragment off every URL inside free-form error text.
+pub(crate) fn scrub_urls(text: &str) -> String {
+    text.split(' ')
+        .map(|w| match w.find("://") {
+            Some(_) => w.split(['?', '#']).next().unwrap_or(w).to_string(),
+            None => w.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Same for a URL held as text; unparsable text is cut at the first `?` or `#`.
+pub(crate) fn redact_str(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(u) => redact_url(&u),
+        Err(_) => url.split(['?', '#']).next().unwrap_or("").to_string(),
+    }
+}
+
 impl Downloader {
     /// Endpoint from `HF_ENDPOINT` (default `https://huggingface.co`), token from
     /// `HF_TOKEN` or `<HF_HOME or ~/.cache/huggingface>/token`.
@@ -120,13 +154,13 @@ impl Downloader {
 
     /// Send, mapping transport failures to `Network` and non-2xx to `Http`.
     pub(crate) fn send(&self, req: RequestBuilder) -> Result<Response, FetchError> {
-        let resp = req.send().map_err(net)?;
+        let resp = req.send().map_err(net_req)?;
         if resp.status().is_success() {
             Ok(resp)
         } else {
             Err(FetchError::Http {
                 status: resp.status().as_u16(),
-                url: resp.url().to_string(),
+                url: redact_url(resp.url()),
             })
         }
     }
@@ -174,7 +208,7 @@ impl Downloader {
             if part_len > 0 {
                 req = req.header("Range", format!("bytes={part_len}-"));
             }
-            let resp = req.send().map_err(net)?;
+            let resp = req.send().map_err(net_req)?;
             let status = resp.status().as_u16();
             let resume = match (part_len > 0, status) {
                 (true, 206) => true,
@@ -182,7 +216,7 @@ impl Downloader {
                 _ => {
                     return Err(FetchError::Http {
                         status,
-                        url: resp.url().to_string(),
+                        url: redact_url(resp.url()),
                     });
                 }
             };
@@ -218,7 +252,7 @@ impl Downloader {
                             break Ok(());
                         }
                     }
-                    Err(e) => break Err(net(e)),
+                    Err(e) => break Err(FetchError::Network(scrub_urls(&e.to_string()))),
                 }
             };
             // Keep whatever arrived, even on failure, so the next run resumes.

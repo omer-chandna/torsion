@@ -382,3 +382,53 @@ fn part_is_hashed_before_the_resume_request_is_sent() {
         .download(&hf_file(&data), tmp.path(), &mut |_| {})
         .expect("hash must cover the part as it was before the request");
 }
+
+fn redirecting_endpoint(target: String) -> Server {
+    Server::start(move |req, _| respond_redirect(req, &target))
+}
+
+#[test]
+fn signed_query_strings_never_appear_in_http_errors() {
+    let b = Server::start(|req, _| {
+        let _ = req.respond(tiny_http::Response::from_string("gone").with_status_code(404));
+    });
+    let a = redirecting_endpoint(format!("{}/blob?X-Amz-Signature=secret#frag", b.url()));
+    let tmp = tempfile::tempdir().unwrap();
+    let data = pattern(1024);
+    let err = dl(&a.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap_err();
+    assert!(
+        matches!(err, FetchError::Http { status: 404, .. }),
+        "{err:?}"
+    );
+    let text = format!("{err} {err:?}");
+    assert!(!text.contains("secret"), "{text}");
+    assert!(!text.contains("X-Amz"), "{text}");
+    assert!(text.contains("/blob"), "{text}");
+}
+
+#[test]
+fn signed_query_strings_never_appear_in_network_errors() {
+    // Nothing listens on port 1: the redirect target refuses the connection.
+    let a = redirecting_endpoint("http://127.0.0.1:1/blob?X-Amz-Signature=secret".into());
+    let tmp = tempfile::tempdir().unwrap();
+    let data = pattern(1024);
+    let err = dl(&a.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap_err();
+    assert!(matches!(err, FetchError::Network(_)), "{err:?}");
+    let text = format!("{err} {err:?}");
+    assert!(!text.contains("secret"), "{text}");
+}
+
+#[test]
+fn signed_query_strings_never_appear_in_hf_tree_errors() {
+    let b = Server::start(|req, _| {
+        let _ = req.respond(tiny_http::Response::from_string("gone").with_status_code(404));
+    });
+    let a = redirecting_endpoint(format!("{}/blob?X-Amz-Signature=secret", b.url()));
+    let err = dl(&a.url()).hf_tree("acme/m", "r", "").unwrap_err();
+    let text = format!("{err} {err:?}");
+    assert!(!text.contains("secret"), "{text}");
+}

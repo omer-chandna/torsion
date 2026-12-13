@@ -51,9 +51,12 @@ impl Downloader {
             self.endpoint()
         );
         let resp = self.send(self.get(&url))?;
-        let entries: Vec<TreeEntry> = resp
-            .json()
-            .map_err(|e| FetchError::Network(format!("bad tree response from {url}: {e}")))?;
+        let entries: Vec<TreeEntry> = resp.json().map_err(|e| {
+            FetchError::Network(format!(
+                "bad tree response from {}: {e}",
+                crate::download::redact_str(&url)
+            ))
+        })?;
         Ok(entries
             .into_iter()
             .filter_map(|e| {

@@ -21,7 +21,12 @@ pub fn read_remote_header(dl: &Downloader, url: &str) -> Result<GgufFile, FetchE
         } else {
             resp.content_length()
         }
-        .ok_or_else(|| FetchError::Network(format!("no total length from {url}")))?;
+        .ok_or_else(|| {
+            FetchError::Network(format!(
+                "no total length from {}",
+                crate::download::redact_str(url)
+            ))
+        })?;
 
         let mut buf = Vec::new();
         resp.take(n)

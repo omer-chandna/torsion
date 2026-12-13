@@ -182,6 +182,7 @@ fn skips_junk_and_partial_files_with_warnings() {
     write(&tmp.path().join("half.gguf.part"), &good);
     let (models, warnings) = run(&roots(tmp.path()));
     assert!(models.is_empty(), "{models:?}");
+    // junk.gguf and trunc.gguf warn; the `.part` file is not a `.gguf` and is ignored.
     assert_eq!(warnings.len(), 2, "{warnings:?}");
     assert!(warnings.iter().any(|w| w.contains("junk.gguf")));
     assert!(warnings.iter().any(|w| w.contains("trunc.gguf")));
@@ -400,4 +401,143 @@ fn split_model_with_mismatched_shard_is_incomplete_with_one_warning() {
         );
         assert!(warnings[0].contains(what), "{warnings:?}");
     }
+}
+
+#[test]
+fn env_precedence() {
+    let home = PathBuf::from("/h");
+    let mk = |pairs: &[(&str, &str)]| {
+        let m: std::collections::HashMap<String, PathBuf> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), PathBuf::from(v)))
+            .collect();
+        move |k: &str| m.get(k).cloned()
+    };
+    let t = Path::new("/t");
+
+    let r = DiscoveryRoots::from_env(
+        t,
+        Some(&home),
+        &mk(&[
+            ("HF_HUB_CACHE", "/hub"),
+            ("HF_HOME", "/hfhome"),
+            ("OLLAMA_MODELS", "/oll"),
+            ("LLAMA_CACHE", "/lc"),
+        ]),
+    );
+    assert_eq!(r.hf_hub, Some(PathBuf::from("/hub")));
+    assert_eq!(r.ollama, Some(PathBuf::from("/oll")));
+    assert_eq!(r.llama_cpp, Some(PathBuf::from("/lc")));
+
+    let r = DiscoveryRoots::from_env(t, Some(&home), &mk(&[("HF_HOME", "/hfhome")]));
+    assert_eq!(r.hf_hub, Some(PathBuf::from("/hfhome").join("hub")));
+
+    let r = DiscoveryRoots::from_env(t, Some(&home), &mk(&[]));
+    assert_eq!(r.hf_hub, Some(home.join(".cache/huggingface/hub")));
+    assert_eq!(r.ollama, Some(home.join(".ollama/models")));
+    assert!(r.llama_cpp.unwrap().ends_with("llama.cpp"));
+    assert_eq!(r.torsion_models, PathBuf::from("/t"));
+
+    let r = DiscoveryRoots::from_env(t, None, &mk(&[]));
+    assert!(r.hf_hub.is_none() && r.ollama.is_none() && r.lmstudio.is_empty());
+}
+
+#[test]
+fn ollama_hostile_digest_is_skipped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ollama = tmp.path().join("ollama");
+    // A real model outside blobs/ that the traversal digest would reach.
+    write(&ollama.join("x"), &model_bytes("llama", "X", Some(15)));
+    write(
+        &ollama.join("manifests/registry.ollama.ai/library/evil/latest"),
+        ollama_manifest("../../x").as_bytes(),
+    );
+    let mut r = roots(&tmp.path().join("none"));
+    r.ollama = Some(ollama);
+    let (models, warnings) = run(&r);
+    assert!(models.is_empty(), "{models:?}");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("bad digest"), "{warnings:?}");
+}
+
+#[test]
+fn ollama_manifest_without_model_layer_is_skipped_silently() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ollama = tmp.path().join("ollama");
+    write(
+        &ollama.join("manifests/registry.ollama.ai/library/nolayer/latest"),
+        br#"{"layers":[{"mediaType":"application/vnd.ollama.image.license","digest":"sha256:ab","size":1}]}"#,
+    );
+    let mut r = roots(&tmp.path().join("none"));
+    r.ollama = Some(ollama);
+    let (models, warnings) = run(&r);
+    assert!(models.is_empty());
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn ollama_wrong_depth_manifest_is_skipped_silently() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ollama = tmp.path().join("ollama");
+    let hex = "56".repeat(32);
+    write(
+        &ollama.join(format!("blobs/sha256-{hex}")),
+        &model_bytes("llama", "X", Some(15)),
+    );
+    for rel in ["a/b/c", "x/y/z/w/v"] {
+        write(
+            &ollama.join("manifests").join(rel),
+            ollama_manifest(&hex).as_bytes(),
+        );
+    }
+    let mut r = roots(&tmp.path().join("none"));
+    r.ollama = Some(ollama);
+    let (models, warnings) = run(&r);
+    assert!(models.is_empty(), "{models:?}");
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_loop_does_not_hang() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("d");
+    fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(tmp.path(), dir.join("up")).unwrap();
+    write(
+        &tmp.path().join("m.gguf"),
+        &model_bytes("llama", "L", Some(15)),
+    );
+    let (models, _warnings) = run(&roots(tmp.path()));
+    assert_eq!(models.len(), 1, "{models:?}");
+}
+
+#[test]
+fn single_shard_split_name_is_complete() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(
+        &tmp.path().join("m-00001-of-00001.gguf"),
+        &model_bytes("llama", "S", Some(15)),
+    );
+    let (models, warnings) = run(&roots(tmp.path()));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(models.len(), 1, "{models:?}");
+    assert!(models[0].complete);
+    assert_eq!(models[0].shard_count, 1);
+}
+
+#[test]
+fn plain_name_with_split_count_is_incomplete() {
+    let tmp = tempfile::tempdir().unwrap();
+    let b = GgufBuilder::new()
+        .kv("general.architecture", Value::String("llama".into()))
+        .split(0, 2, 2)
+        .tensor("t", &[32], GgmlType::F32)
+        .build();
+    write(&tmp.path().join("m.gguf"), &b);
+    let (models, warnings) = run(&roots(tmp.path()));
+    assert_eq!(models.len(), 1, "{models:?}");
+    assert!(!models[0].complete);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("m.gguf"), "{warnings:?}");
 }

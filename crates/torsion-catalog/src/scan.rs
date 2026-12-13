@@ -30,11 +30,14 @@ pub fn scan_hf(
             .iter()
             .find(|f| f.path == *path)
             .ok_or_else(|| CatalogError::MissingFile(path.clone()))?;
+        if hf.sha256.is_empty() {
+            return Err(CatalogError::MissingHash(path.clone()));
+        }
         let header = read_remote_header(dl, &hf.url(dl.endpoint()))?;
         let b = breakdown(&header.tensors);
-        total.dense_bytes += b.dense_bytes;
-        total.expert_bytes += b.expert_bytes;
-        total.table_bytes += b.table_bytes;
+        total.dense_bytes = total.dense_bytes.saturating_add(b.dense_bytes);
+        total.expert_bytes = total.expert_bytes.saturating_add(b.expert_bytes);
+        total.table_bytes = total.table_bytes.saturating_add(b.table_bytes);
         out_files.push(CatalogFile {
             path: hf.path.clone(),
             size: hf.size,
@@ -52,17 +55,58 @@ pub fn scan_hf(
     })
 }
 
+/// Drop a trailing `-NNNNN-of-MMMMM` shard suffix, if the stem has one.
+fn strip_shard_suffix(stem: &str) -> &str {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    stem.rsplit_once("-of-")
+        .filter(|(_, total)| digits(total))
+        .and_then(|(head, _)| head.rsplit_once('-'))
+        .filter(|(_, no)| digits(no))
+        .map_or(stem, |(base, _)| base)
+}
+
 /// `dir/Model-UD-Q6_K-00001-of-00002.gguf` -> (`Q6_K`, `UD-Q6_K`).
 fn names_from(path: &str) -> (String, String) {
     let file = path.rsplit('/').next().unwrap_or(path);
     let stem = file.strip_suffix(".gguf").unwrap_or(file);
-    let stem = match stem.rfind("-of-") {
-        Some(i) if i >= 6 => &stem[..i - 6],
-        _ => stem,
-    };
+    let stem = strip_shard_suffix(stem);
     let label = stem.rsplit_once("-UD-").map_or_else(
         || stem.rsplit('-').next().unwrap_or(stem).to_string(),
         |(_, q)| format!("UD-{q}"),
     );
     (crate::normalize_quant(&label), label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_from;
+
+    fn n(p: &str) -> (String, String) {
+        names_from(p)
+    }
+
+    #[test]
+    fn names_from_shards_and_plain_files() {
+        assert_eq!(
+            n("dir/Model-UD-Q6_K-00001-of-00002.gguf"),
+            ("Q6_K".to_string(), "UD-Q6_K".to_string())
+        );
+        assert_eq!(
+            n("Model-Q4_K_M.gguf"),
+            ("Q4_K_M".to_string(), "Q4_K_M".to_string())
+        );
+    }
+
+    #[test]
+    fn names_from_never_panics() {
+        for p in [
+            "x-of-y.gguf",
+            "ab-of-00002.gguf",
+            "\u{e9}-of-1.gguf",
+            "-of-.gguf",
+            "",
+        ] {
+            let _ = n(p);
+        }
+    }
 }

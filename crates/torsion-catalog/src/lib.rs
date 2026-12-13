@@ -27,4 +27,6 @@ pub enum CatalogError {
     Gguf(#[from] torsion_gguf::GgufError),
     #[error("file not found in the repository tree: {0}")]
     MissingFile(String),
+    #[error("no sha256 in the repository tree for: {0}")]
+    MissingHash(String),
 }

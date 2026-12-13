@@ -36,6 +36,10 @@ fn version_string() -> String {
 }
 
 fn main() {
+    if let Err(e) = torsion_sys::check_abi(torsion_sys::abi_version()) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
     let matches = Cli::command()
         .version(&*version_string().leak())
         .get_matches();

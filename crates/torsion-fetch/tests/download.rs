@@ -586,3 +586,75 @@ fn stalled_server_times_out_and_keeps_the_part() {
     assert!(took < Duration::from_secs(4), "took {took:?}");
     assert_eq!(fs::metadata(part_of(tmp.path())).unwrap().len(), 1024);
 }
+
+/// Answers a Range request with 206 and the whole file under the given
+/// `Content-Range`; answers a plain GET with 200 and the whole file.
+fn lying_range_server(data: Vec<u8>, content_range: String) -> Server {
+    Server::start(move |req, logged| {
+        let body = data.clone();
+        let len = body.len();
+        let (status, headers) = if logged.range.is_some() {
+            (206, vec![ranged_hdr("Content-Range", &content_range)])
+        } else {
+            (200, vec![])
+        };
+        let _ = req.respond(
+            tiny_http::Response::new(
+                tiny_http::StatusCode(status),
+                headers,
+                io::Cursor::new(body),
+                Some(len),
+                None,
+            )
+            .with_chunked_threshold(usize::MAX),
+        );
+    })
+}
+
+fn seed_part(dir: &Path, bytes: &[u8]) {
+    fs::create_dir_all(part_of(dir).parent().unwrap()).unwrap();
+    fs::write(part_of(dir), bytes).unwrap();
+}
+
+#[test]
+fn resume_with_wrong_content_range_restarts() {
+    let data = pattern(MIB);
+    let n = data.len();
+    let server = lying_range_server(data.clone(), format!("bytes 0-{}/{n}", n - 1));
+    let tmp = tempfile::tempdir().unwrap();
+    seed_part(tmp.path(), &data[..1000]);
+    let out = dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap();
+    assert_eq!(fs::read(out).unwrap(), data);
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 2, "{reqs:?}");
+    assert!(reqs[0].range.is_some() && reqs[1].range.is_none());
+}
+
+#[test]
+fn malformed_content_range_restarts() {
+    let data = pattern(MIB);
+    let server = lying_range_server(data.clone(), "garbage".into());
+    let tmp = tempfile::tempdir().unwrap();
+    seed_part(tmp.path(), &data[..1000]);
+    let out = dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap();
+    assert_eq!(fs::read(out).unwrap(), data);
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[test]
+fn wrong_total_in_content_range_restarts() {
+    let data = pattern(MIB);
+    let n = data.len();
+    let server = lying_range_server(data.clone(), format!("bytes 1000-{}/{}", n - 1, n + 5));
+    let tmp = tempfile::tempdir().unwrap();
+    seed_part(tmp.path(), &data[..1000]);
+    let out = dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap();
+    assert_eq!(fs::read(out).unwrap(), data);
+    assert_eq!(server.requests().len(), 2);
+}

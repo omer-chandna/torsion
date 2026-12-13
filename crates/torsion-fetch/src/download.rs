@@ -282,20 +282,36 @@ impl Downloader {
                 hash_file(&part, &mut hasher)?;
             }
             let url = file.url(&self.endpoint);
-            let mut req = self.get(&url);
-            if part_len > 0 {
-                req = req.header("Range", format!("bytes={part_len}-"));
-            }
-            let resp = req.send().map_err(net_req)?;
-            let status = resp.status().as_u16();
-            let resume = match (part_len > 0, status) {
-                (true, 206) => true,
-                (_, 200) => false,
-                _ => {
-                    return Err(FetchError::Http {
-                        status,
-                        url: redact_url(resp.url()),
-                    });
+            let mut resume_from = part_len;
+            let (resp, resume) = loop {
+                let mut req = self.get(&url);
+                if resume_from > 0 {
+                    req = req.header("Range", format!("bytes={resume_from}-"));
+                }
+                let resp = req.send().map_err(net_req)?;
+                let status = resp.status().as_u16();
+                match (resume_from > 0, status) {
+                    (true, 206) => {
+                        let range = resp
+                            .headers()
+                            .get(reqwest::header::CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(parse_content_range);
+                        if range.is_some_and(|(s, t)| s == resume_from && t == file.size) {
+                            break (resp, true);
+                        }
+                        // The bytes are not the ones asked for: start over with a plain GET.
+                        File::create(&part)?;
+                        hasher = Sha256::new();
+                        resume_from = 0;
+                    }
+                    (_, 200) => break (resp, false),
+                    _ => {
+                        return Err(FetchError::Http {
+                            status,
+                            url: redact_url(resp.url()),
+                        });
+                    }
                 }
             };
             let f = if resume {
@@ -373,6 +389,14 @@ impl Downloader {
         on(Progress::Done);
         Ok(dest)
     }
+}
+
+/// `bytes S-E/T` -> `(S, T)`; `None` when malformed (including an unknown total).
+fn parse_content_range(v: &str) -> Option<(u64, u64)> {
+    let (range, total) = v.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let (start, end): (u64, u64) = (start.trim().parse().ok()?, end.trim().parse().ok()?);
+    (start <= end).then_some((start, total.trim().parse().ok()?))
 }
 
 fn hash_file(path: &Path, hasher: &mut Sha256) -> io::Result<()> {

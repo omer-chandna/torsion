@@ -77,6 +77,15 @@ pub fn run(args: Args) -> Result<()> {
     let budget = Budget::from_profile(&profile, disk_free, cfg.ram_safety_bytes());
     let rows = recommend(&catalog, &budget, &filters);
 
+    const NO_GPU: &str =
+        "No NVIDIA GPU detected (see `torsion hw`); v1 engines need an NVIDIA GPU.";
+    if profile.gpus.is_empty() {
+        if args.json {
+            eprintln!("{NO_GPU}");
+        } else {
+            println!("{NO_GPU}");
+        }
+    }
     if args.json {
         println!("{}", serde_json::to_string_pretty(&rows)?);
         return Ok(());

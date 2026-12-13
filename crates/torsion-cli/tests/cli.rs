@@ -155,7 +155,38 @@ fn recommend_with_no_gpu_says_nothing_matches() {
         .arg("recommend")
         .assert()
         .success()
+        .stdout(predicate::str::contains(
+            "No NVIDIA GPU detected (see `torsion hw`); v1 engines need an NVIDIA GPU.",
+        ))
         .stdout(predicate::str::contains("No models match"));
+}
+
+#[test]
+fn recommend_json_without_gpu_notes_on_stderr_and_keeps_stdout_clean() {
+    let e = Env::new();
+    let out = e
+        .cmd()
+        .env("TORSION_HW_PROFILE", fixture("no_gpu.json"))
+        .args(["recommend", "--json"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("No NVIDIA GPU detected"))
+        .get_output()
+        .stdout
+        .clone();
+    serde_json::from_slice::<serde_json::Value>(&out).unwrap();
+}
+
+#[test]
+fn recommend_with_a_gpu_prints_no_gpu_note() {
+    let e = Env::new();
+    e.cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+        .arg("recommend")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No NVIDIA GPU").not())
+        .stderr(predicate::str::contains("No NVIDIA GPU").not());
 }
 
 #[test]

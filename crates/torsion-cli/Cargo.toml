@@ -11,6 +11,7 @@ name = "torsion"
 path = "src/main.rs"
 
 [dependencies]
+torsion-sys = { path = "../torsion-sys" }
 clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]

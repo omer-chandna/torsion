@@ -1,0 +1,24 @@
+fn main() {
+    let dst = cmake::Config::new("../../native")
+        .define("TORSION_VERSION", env!("CARGO_PKG_VERSION"))
+        .define("TORSION_CUDA", "OFF")
+        // Rust always links the release CRT on MSVC; a Debug native build would mix in MSVCRTD.
+        .profile("Release")
+        .build();
+
+    println!(
+        "cargo:rustc-link-search=native={}",
+        dst.join("lib").display()
+    );
+    println!("cargo:rustc-link-lib=static=torsion_native");
+
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    match (target_os.as_str(), target_env.as_str()) {
+        (_, "msvc") => {}
+        ("macos", _) | ("ios", _) => println!("cargo:rustc-link-lib=c++"),
+        _ => println!("cargo:rustc-link-lib=stdc++"),
+    }
+
+    println!("cargo:rerun-if-changed=../../native");
+}

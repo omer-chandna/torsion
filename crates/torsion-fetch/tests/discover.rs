@@ -130,7 +130,7 @@ fn finds_split_model_once_and_marks_incomplete_when_shard_missing() {
         let b = GgufBuilder::new()
             .kv("general.architecture", Value::String("llama".into()))
             .split(no - 1, 2, 2)
-            .tensor("t", &[32], GgmlType::F32)
+            .tensor(&format!("t{no}"), &[32], GgmlType::F32)
             .build();
         write(&dir.join(format!("ok-{no:05}-of-00002.gguf")), &b);
     }

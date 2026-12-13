@@ -166,6 +166,11 @@ pub fn unknown_keys(text: &str) -> Vec<String> {
     out
 }
 
+/// `p` made absolute against the current directory, without touching the file system.
+fn absolute(p: &str) -> Result<PathBuf> {
+    std::path::absolute(p).with_context(|| format!("making '{p}' absolute"))
+}
+
 impl Config {
     /// A missing file gives the defaults.
     pub fn load(path: &Path) -> Result<Config> {
@@ -200,7 +205,13 @@ impl Config {
         let value = value.trim();
         let none = value.eq_ignore_ascii_case("none");
         let opt = |v: &str| (!none).then(|| v.to_string());
-        let opt_path = |v: &str| (!none).then(|| PathBuf::from(v));
+        let opt_path = |v: &str| -> Result<Option<PathBuf>> {
+            if none {
+                Ok(None)
+            } else {
+                absolute(v).map(Some)
+            }
+        };
         match key {
             "recommend.quant" => {
                 if none {
@@ -241,10 +252,10 @@ impl Config {
                 }
                 self.recommend.min_ctx = opt(value);
             }
-            "paths.models_dir" => self.paths.models_dir = opt_path(value),
-            "paths.ollama_dir" => self.paths.ollama_dir = opt_path(value),
-            "paths.hf_hub_dir" => self.paths.hf_hub_dir = opt_path(value),
-            "paths.llama_cpp_dir" => self.paths.llama_cpp_dir = opt_path(value),
+            "paths.models_dir" => self.paths.models_dir = opt_path(value)?,
+            "paths.ollama_dir" => self.paths.ollama_dir = opt_path(value)?,
+            "paths.hf_hub_dir" => self.paths.hf_hub_dir = opt_path(value)?,
+            "paths.llama_cpp_dir" => self.paths.llama_cpp_dir = opt_path(value)?,
             "paths.lmstudio_dirs" => {
                 self.paths.lmstudio_dirs = if none {
                     Vec::new()
@@ -253,8 +264,8 @@ impl Config {
                         .split(',')
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(PathBuf::from)
-                        .collect()
+                        .map(absolute)
+                        .collect::<Result<_>>()?
                 };
             }
             "memory.ram_safety_gb" => {

@@ -679,3 +679,56 @@ fn config_save_is_atomic() {
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
+
+#[test]
+fn config_set_stores_absolute_paths() {
+    let e = Env::new();
+    let cwd = e.empty_dir("cwd");
+    e.cmd()
+        .current_dir(&cwd)
+        .args(["config", "set", "paths.models_dir", "rel/dir"])
+        .assert()
+        .success();
+    let out = e
+        .cmd()
+        .args(["config", "get", "paths.models_dir"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let got = String::from_utf8(out).unwrap();
+    let got = got.trim();
+    assert!(Path::new(got).is_absolute(), "{got}");
+    assert!(
+        got.ends_with("rel/dir") || got.ends_with("rel\\dir"),
+        "{got}"
+    );
+
+    // Every entry of a list is made absolute, and `none` still clears.
+    e.cmd()
+        .current_dir(&cwd)
+        .args(["config", "set", "paths.lmstudio_dirs", "a, b/c"])
+        .assert()
+        .success();
+    let out = e
+        .cmd()
+        .args(["config", "get", "paths.lmstudio_dirs"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let got = String::from_utf8(out).unwrap();
+    for p in got.trim().split(',') {
+        assert!(Path::new(p).is_absolute(), "{p}");
+    }
+    e.cmd()
+        .args(["config", "set", "paths.lmstudio_dirs", "none"])
+        .assert()
+        .success();
+    e.cmd()
+        .args(["config", "get", "paths.lmstudio_dirs"])
+        .assert()
+        .stdout("none\n");
+}

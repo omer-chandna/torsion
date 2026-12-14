@@ -288,7 +288,8 @@ pub trait Engine {
         snaps: &[Snap],
         want_logits: bool,
     ) -> Result<Prefill, EngineError>;
-    /// Plain greedy over `tokens` at `pos..`: the argmax per column (reference only).
+    /// Plain greedy over `tokens` at `pos..`: the argmax per column (reference only). `pos` must be
+    /// the committed end; going back means `restore`.
     fn forward(&mut self, tokens: &[i32], pos: usize) -> Result<Vec<i32>, EngineError>;
     fn round(&mut self, r: &RoundIn) -> Result<RoundOut, EngineError>;
     /// `n` = accepted drafts + 1; required after every `round`.

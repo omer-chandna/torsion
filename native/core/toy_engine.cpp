@@ -5,7 +5,7 @@
 //   (tokens before position 0 count as 0).
 //   Its "MTP head" predicts that token, except when p % 5 == 4, where it predicts one more
 //   (mod 64): partial acceptance, deterministically.
-//   Fixed timings: first 3 ms, chain step 2 ms, verify 20 + k ms.
+//   Fixed timings: first 3 ms (every round kind), chain step 2 ms, verify 20 + k ms.
 //   State is the token history, so a snapshot copies the history up to pos.
 #include <array>
 #include <cstring>
@@ -104,9 +104,12 @@ torsion_status toy_prefill(torsion_engine *e, const int32_t *tokens, int32_t n, 
             if (!token_ok(tokens[i])) return torsion_fail(TORSION_ERR_INVALID, "prefill: token %d at %d outside the vocabulary", tokens[i], i);
         for (int32_t i = 0; i < n_snaps; ++i) {
             if (torsion_status s = check_slot(snaps[i].slot)) return s;
-            if (snaps[i].pos <= start || snaps[i].pos > n)
-                return torsion_fail(TORSION_ERR_INVALID, "prefill: snapshot pos %d (slot %d) outside (%d, %d]",
+            if (snaps[i].pos <= start || snaps[i].pos >= n)
+                return torsion_fail(TORSION_ERR_INVALID, "prefill: snapshot pos %d (slot %d) outside (%d, %d)",
                                     snaps[i].pos, snaps[i].slot, start, n);
+            if (i > 0 && snaps[i].pos <= snaps[i - 1].pos)
+                return torsion_fail(TORSION_ERR_INVALID, "prefill: snapshot pos %d (slot %d) is not after pos %d",
+                                    snaps[i].pos, snaps[i].slot, snaps[i - 1].pos);
         }
         e->hist.assign(tokens, tokens + n);
         e->pending = 0;
@@ -130,12 +133,12 @@ torsion_status toy_forward(torsion_engine *e, const int32_t *tokens, int32_t n, 
         if (e->pending != 0)
             return torsion_fail(TORSION_ERR_INVALID, "forward: the previous round has not been committed (call commit)");
         if (n < 1 || n > kMaxCols) return torsion_fail(TORSION_ERR_INVALID, "forward: n %d outside 1..%d", n, kMaxCols);
-        if (pos < 0 || pos > static_cast<int32_t>(e->hist.size()))
-            return torsion_fail(TORSION_ERR_INVALID, "forward: pos %d outside 0..%zu", pos, e->hist.size());
+        if (pos != static_cast<int32_t>(e->hist.size()))
+            return torsion_fail(TORSION_ERR_INVALID, "forward: pos %d is not the committed end %zu (restore a slot to go back)",
+                                pos, e->hist.size());
         if (pos + n > e->max_seq) return torsion_fail(TORSION_ERR_INVALID, "forward: pos %d + n %d exceeds max_seq %d", pos, n, e->max_seq);
         for (int32_t i = 0; i < n; ++i)
             if (!token_ok(tokens[i])) return torsion_fail(TORSION_ERR_INVALID, "forward: token %d outside the vocabulary", tokens[i]);
-        e->hist.resize(static_cast<size_t>(pos));
         for (int32_t i = 0; i < n; ++i) {
             e->hist.push_back(tokens[i]);
             argmax[i] = next_token(e->hist);
@@ -156,6 +159,9 @@ torsion_status toy_round(torsion_engine *e, const torsion_round_in *in, torsion_
             return torsion_fail(TORSION_ERR_INVALID, "round: k %d / k_mtp %d outside 0..%d", in->k, in->k_mtp, kMaxCols - 1);
         if (!token_ok(in->g)) return torsion_fail(TORSION_ERR_INVALID, "round: g %d outside the vocabulary", in->g);
         const bool uses_lookup = in->kind != TORSION_ROUND_MTP;
+        if (in->kind == TORSION_ROUND_LOOKUP_GATED && (in->k <= 0 || in->k_mtp <= 0))
+            return torsion_fail(TORSION_ERR_INVALID, "round: LOOKUP_GATED needs k > 0 and k_mtp > 0 (got k %d, k_mtp %d); use LOOKUP",
+                                in->k, in->k_mtp);
         if (uses_lookup && in->k > 0) {
             if (in->lookup == nullptr) return torsion_fail(TORSION_ERR_INVALID, "round: lookup is NULL with k %d", in->k);
             for (int32_t i = 0; i < in->k; ++i)
@@ -168,11 +174,10 @@ torsion_status toy_round(torsion_engine *e, const torsion_round_in *in, torsion_
         // Draft: from lookup, or a chain from the MTP head.
         int32_t k = 0;
         int32_t gate_rejected = 0;
-        bool mtp_used = in->kind != TORSION_ROUND_LOOKUP;
         std::vector<int32_t> drafts;
         bool from_lookup = in->kind == TORSION_ROUND_LOOKUP;
         if (in->kind == TORSION_ROUND_LOOKUP_GATED) {
-            if (in->k > 0 && mtp_token(h) == in->lookup[0]) {
+            if (mtp_token(h) == in->lookup[0]) {
                 from_lookup = true;
             } else {
                 gate_rejected = 1;
@@ -203,7 +208,7 @@ torsion_status toy_round(torsion_engine *e, const torsion_round_in *in, torsion_
             if (i > 0) h.push_back(out->draft[i]);
             out->target[i] = next_token(h);
         }
-        out->first_ms = mtp_used ? 3.0f : 0.0f;
+        out->first_ms = 3.0f;  // the MTP fill pass runs on every round
         const int32_t chain = (!from_lookup && in->k_mtp > 1) ? in->k_mtp - 1 : 0;
         out->chain_ms = 2.0f * static_cast<float>(chain);
         out->verify_ms = 20.0f + static_cast<float>(k);
@@ -213,7 +218,7 @@ torsion_status toy_round(torsion_engine *e, const torsion_round_in *in, torsion_
         e->prof_ms[0] += out->first_ms;
         e->prof_ms[1] += out->chain_ms;
         e->prof_ms[2] += out->verify_ms;
-        e->prof_n[0] += mtp_used ? 1 : 0;
+        e->prof_n[0] += 1;
         e->prof_n[1] += chain;
         e->prof_n[2] += 1;
         return TORSION_OK;

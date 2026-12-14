@@ -76,7 +76,9 @@ fn toy_forward_is_deterministic() {
     let t: Vec<i32> = p.iter().copied().chain([pa.first]).collect();
     let q = t.len();
     let want = (31 * t[q - 1] + 7 * t[q - 2] + t[q - 3] + q as i32) % VOCAB;
-    assert_eq!(a.forward(&[pa.first], p.len()).unwrap(), vec![want]);
+    let mut c = toy();
+    c.prefill(&p, 0, &[], false).unwrap();
+    assert_eq!(c.forward(&[pa.first], p.len()).unwrap(), vec![want]);
 }
 
 #[test]
@@ -94,28 +96,32 @@ fn toy_round_target_equals_forward() {
         (out.first_ms, out.chain_ms, out.verify_ms),
         (3.0, 8.0, 25.0)
     );
-    e.commit(out.k + 1).unwrap();
-    // Same columns through forward (rewinding to the prompt end).
-    let fwd = e.forward(&out.draft, p.len()).unwrap();
-    assert_eq!(fwd, out.target);
+    // The same columns through forward on a second fresh engine.
+    let mut other = toy();
+    other.prefill(&p, 0, &[], false).unwrap();
+    assert_eq!(other.forward(&out.draft, p.len()).unwrap(), out.target);
 }
 
 #[test]
 fn toy_snapshot_restore_roundtrip() {
     let mut e = toy();
     let p = prompt();
-    let snaps = [Snap { pos: 4, slot: 2 }, Snap { pos: 10, slot: 3 }];
+    let snaps = [Snap { pos: 4, slot: 2 }, Snap { pos: 7, slot: 3 }];
     let first = e.prefill(&p, 0, &snaps, false).unwrap().first;
     let cols = [first, 17, 23];
     let want = e.forward(&cols, p.len()).unwrap();
 
-    // Restore the slot taken inside the pass at pos 4, then finish the prompt.
-    e.restore(2).unwrap();
-    let again = e.prefill(&p, 4, &[], false).unwrap();
-    assert_eq!(again.first, first);
-    assert_eq!(e.forward(&cols, p.len()).unwrap(), want);
+    // Restore a slot taken inside the pass, then finish the prompt.
+    for (slot, start) in [(2, 4), (3, 7)] {
+        e.restore(slot).unwrap();
+        let again = e.prefill(&p, start, &[], false).unwrap();
+        assert_eq!(again.first, first);
+        assert_eq!(e.forward(&cols, p.len()).unwrap(), want);
+    }
 
     // An explicit snapshot at the committed end round-trips too.
+    e.restore(3).unwrap();
+    e.prefill(&p, 7, &[], false).unwrap();
     e.snapshot(0).unwrap();
     let out = e.round(&mtp_round(first, 3)).unwrap();
     e.commit(out.k + 1).unwrap();
@@ -123,6 +129,151 @@ fn toy_snapshot_restore_roundtrip() {
     assert_eq!(e.forward(&cols, p.len()).unwrap(), want);
     e.drop_slot(0).unwrap();
     assert_eq!(e.restore(0).unwrap_err().status, Status::Invalid);
+}
+
+#[test]
+fn forward_only_at_committed_end() {
+    let mut e = toy();
+    let p = prompt();
+    e.prefill(&p, 0, &[], false).unwrap();
+    for pos in [p.len() - 1, p.len() + 1, 0] {
+        let err = e.forward(&[1], pos).unwrap_err();
+        assert_eq!(err.status, Status::Invalid);
+        let want = format!("pos {pos} is not the committed end {}", p.len());
+        assert!(err.message.contains(&want), "message: {}", err.message);
+    }
+    e.forward(&[1], p.len()).unwrap();
+    // The committed end moved: the old pos is now behind it.
+    assert_eq!(
+        e.forward(&[1], p.len()).unwrap_err().status,
+        Status::Invalid
+    );
+}
+
+fn gated(g: i32, k: usize, k_mtp: usize, lookup: Vec<i32>) -> RoundIn {
+    RoundIn {
+        g,
+        kind: RoundKind::LookupGated,
+        k,
+        k_mtp,
+        lookup,
+    }
+}
+
+#[test]
+fn gated_round_preconditions_and_gate() {
+    let p = prompt();
+    let fresh = || {
+        let mut e = toy();
+        let g = e.prefill(&p, 0, &[], false).unwrap().first;
+        (e, g)
+    };
+    let (mut e, g) = fresh();
+    for (k, k_mtp) in [(2, 0), (0, 3)] {
+        let err = e.round(&gated(g, k, k_mtp, vec![1, 2])).unwrap_err();
+        assert_eq!(err.status, Status::Invalid, "k {k} k_mtp {k_mtp}");
+    }
+    // What the MTP head proposes for this state.
+    let mtp = e.round(&mtp_round(g, 3)).unwrap();
+    assert_eq!(mtp.k, 3);
+
+    // Agreeing lookup: the gate opens, k lookup drafts are used.
+    let (mut e, g) = fresh();
+    let agree = vec![mtp.draft[1], 40];
+    let out = e.round(&gated(g, 2, 3, agree.clone())).unwrap();
+    assert!(!out.gate_rejected);
+    assert_eq!(out.k, 2);
+    assert_eq!(&out.draft[1..], &agree[..]);
+
+    // Disagreeing lookup: rejected, k_mtp MTP drafts instead.
+    let (mut e, g) = fresh();
+    let out = e
+        .round(&gated(g, 2, 3, vec![(mtp.draft[1] + 1) % VOCAB, 40]))
+        .unwrap();
+    assert!(out.gate_rejected);
+    assert_eq!(out.k, 3);
+    assert_eq!(out.draft, mtp.draft);
+}
+
+#[test]
+fn lookup_round_reports_first_ms() {
+    let mut e = toy();
+    let g = e.prefill(&prompt(), 0, &[], false).unwrap().first;
+    let out = e
+        .round(&RoundIn {
+            g,
+            kind: RoundKind::Lookup,
+            k: 2,
+            k_mtp: 0,
+            lookup: vec![1, 2],
+        })
+        .unwrap();
+    assert_eq!(out.k, 2);
+    assert!(!out.gate_rejected);
+    assert_eq!(
+        (out.first_ms, out.chain_ms, out.verify_ms),
+        (3.0, 0.0, 22.0)
+    );
+}
+
+#[test]
+fn partial_acceptance_then_commit_continues() {
+    let p = prompt();
+    let mut e = toy();
+    let g = e.prefill(&p, 0, &[], false).unwrap().first;
+    let out = e.round(&mtp_round(g, 5)).unwrap();
+    // The head is wrong where position % 5 == 4 (position 14 here).
+    let accepted = (0..out.k)
+        .take_while(|&i| out.draft[i + 1] == out.target[i])
+        .count();
+    assert!(accepted < out.k, "accepted {accepted} of {}", out.k);
+    assert_eq!(accepted, 3);
+    e.commit(accepted + 1).unwrap();
+
+    let g2 = out.target[accepted];
+    let next = e.round(&mtp_round(g2, 2)).unwrap();
+    // A fresh engine fed the committed columns agrees on what follows.
+    let mut other = toy();
+    other.prefill(&p, 0, &[], false).unwrap();
+    let mut cols = out.draft[..=accepted].to_vec();
+    cols.push(g2);
+    let fwd = other.forward(&cols, p.len()).unwrap();
+    assert_eq!(fwd[accepted + 1], next.target[0]);
+}
+
+#[test]
+fn commit_out_of_range_is_invalid() {
+    let mut e = toy();
+    let g = e.prefill(&prompt(), 0, &[], false).unwrap().first;
+    assert_eq!(e.commit(1).unwrap_err().status, Status::Invalid, "no round");
+    e.round(&mtp_round(g, 2)).unwrap();
+    assert_eq!(e.commit(0).unwrap_err().status, Status::Invalid);
+    assert_eq!(e.commit(4).unwrap_err().status, Status::Invalid);
+    e.commit(3).unwrap();
+    assert_eq!(e.commit(1).unwrap_err().status, Status::Invalid, "twice");
+}
+
+#[test]
+fn bad_snapshot_positions_are_invalid() {
+    let mut e = toy();
+    let p = prompt();
+    let snap = |pos, slot| Snap { pos, slot };
+    let n = p.len();
+    for snaps in [
+        vec![snap(n, 0)],
+        vec![snap(0, 0)],
+        vec![snap(7, 0), snap(4, 1)],
+        vec![snap(4, 0), snap(4, 1)],
+    ] {
+        let err = e.prefill(&p, 0, &snaps, false).unwrap_err();
+        assert_eq!(err.status, Status::Invalid, "{snaps:?}");
+    }
+    // With a restored prefix, pos <= start is refused too.
+    e.prefill(&p, 0, &[snap(4, 2)], false).unwrap();
+    e.restore(2).unwrap();
+    let err = e.prefill(&p, 4, &[snap(4, 0)], false).unwrap_err();
+    assert_eq!(err.status, Status::Invalid);
+    e.prefill(&p, 4, &[snap(5, 0)], false).unwrap();
 }
 
 #[test]
@@ -148,7 +299,7 @@ fn round_without_commit_is_invalid() {
     assert_eq!(err.status, Status::Invalid);
     assert!(err.message.contains("commit"), "message: {}", err.message);
     assert_eq!(
-        e.forward(&[1], 3).unwrap_err().status,
+        e.forward(&[1], 13).unwrap_err().status,
         Status::Invalid,
         "forward also needs the round committed"
     );

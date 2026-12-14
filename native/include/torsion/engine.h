@@ -46,14 +46,20 @@ typedef struct {
 
 enum { TORSION_ROUND_MTP = 0, TORSION_ROUND_LOOKUP = 1, TORSION_ROUND_LOOKUP_GATED = 2 };
 
-/* One speculative round.
+/* Threads: engines have no thread affinity. Every entry point may be called from any thread, one
+ * thread at a time per engine instance. Descriptor functions (vram_bytes, create) may be called
+ * from any thread. A CUDA engine must make its device current at the start of each call. */
+
+/* One speculative round. It runs at the committed end of the sequence (there is no pos: going
+ * back means restore).
  *   g       the last token chosen, not yet fed to the engine (column 0).
  *   kind    where the drafts come from:
  *             MTP           k_mtp drafts from the engine's own MTP head (k is ignored);
  *             LOOKUP        k drafts taken from `lookup` (k_mtp is ignored);
- *             LOOKUP_GATED  the MTP head proposes the first draft; if it equals lookup[0] the
+ *             LOOKUP_GATED  requires k > 0 and k_mtp > 0 (else TORSION_ERR_INVALID; send LOOKUP).
+ *                           The MTP head proposes the first draft; if it equals lookup[0] the
  *                           k lookup drafts are used, otherwise the round falls back to k_mtp
- *                           MTP drafts and reports gate_rejected.
+ *                           MTP drafts and sets gate_rejected.
  *   lookup  k tokens (NULL when unused).
  * Each draft count is 0..15, so a round has at most 16 columns. */
 typedef struct {
@@ -61,7 +67,8 @@ typedef struct {
     const int32_t *lookup;
 } torsion_round_in;
 
-/* k is the number of drafts used. target[i] is the argmax of column i (0..k); draft[i] is the token
+/* k is the number of drafts used. first_ms is the time of the MTP fill / first-draft pass, reported
+ * on every round kind. gate_rejected is set only by a gate that ran. target[i] is the argmax of column i (0..k); draft[i] is the token
  * fed at column i (draft[0] = g). */
 typedef struct {
     int32_t k, gate_rejected;
@@ -85,14 +92,16 @@ typedef struct torsion_engine_desc {
     void (*destroy)(torsion_engine *);
     /* tokens[0, n) is the WHOLE sequence; the engine computes columns [start, n).
      * start == 0 resets the engine. start > 0: the caller has just restored a slot holding
-     * [0, start). Snapshot positions lie in (start, n]; each is taken inside the pass when the
-     * pass reaches pos. `first` is the argmax after the last column. last_logits (vocab floats)
+     * [0, start). Snapshot positions lie strictly inside (start, n) and strictly
+     * increase (else TORSION_ERR_INVALID); each is taken inside the pass when the pass reaches pos.
+     * A snapshot at n is a snapshot() call after prefill. `first` is the argmax after the last column. last_logits (vocab floats)
      * may be NULL. */
     torsion_status (*prefill)(torsion_engine *, const int32_t *tokens, int32_t n, int32_t start,
                               const torsion_snap *snaps, int32_t n_snaps, int32_t *first,
                               float *last_logits);
-    /* Runs n columns at pos..pos+n and writes the argmax of each. Plain greedy, reference only;
-     * pos may rewind into the committed sequence. */
+    /* Runs n columns at pos..pos+n and writes the argmax of each. Plain greedy, reference only.
+     * pos must equal the committed end, else TORSION_ERR_INVALID (the message names both
+     * positions); going back means restore. */
     torsion_status (*forward)(torsion_engine *, const int32_t *tokens, int32_t n, int32_t pos,
                               int32_t *argmax);
     torsion_status (*round)(torsion_engine *, const torsion_round_in *, torsion_round_out *);

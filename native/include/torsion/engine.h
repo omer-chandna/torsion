@@ -123,6 +123,9 @@ typedef struct torsion_engine_desc {
      * + 1, before the next round or forward. */
     torsion_status (*commit)(torsion_engine *, int32_t n_accepted);
     torsion_status (*snapshot)(torsion_engine *, int32_t slot);
+    /* Brings back the state a slot saved, at the slot's position. The next pass must be prefill
+     * (start = that position) or forward; a round before either is TORSION_ERR_INVALID, since an
+     * engine may need a target pass to rebuild its draft state. */
     torsion_status (*restore)(torsion_engine *, int32_t slot);
     torsion_status (*drop_slot)(torsion_engine *, int32_t slot);
     /* Fills ms_by_kind / count_by_kind for the first n_kinds kinds (unused kinds read 0). */

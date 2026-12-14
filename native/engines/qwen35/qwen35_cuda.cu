@@ -3323,9 +3323,9 @@ torsion_status q_round(torsion_engine* e, const torsion_round_in* in, torsion_ro
             return torsion_fail(TORSION_ERR_INVALID,
                                 "round: the model has no MTP head (send LOOKUP, or MTP with k_mtp 0)");
         }
-        if (has_mtp && e->n_acc == 0) {
+        if (e->n_acc == 0) {  // only after restore (engine.h): the MTP head has no hidden state to start from
             return torsion_fail(TORSION_ERR_INVALID,
-                                "round: the MTP head has no hidden state after a restore (call forward or prefill)");
+                                "round: the engine was just restored; call prefill (start = %d) or forward first", e->p);
         }
         int k = from_lookup ? in->k : in->k_mtp;
         const int k_mtp = gate ? in->k_mtp : 0;

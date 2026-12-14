@@ -307,6 +307,43 @@ fn round_without_commit_is_invalid() {
     e.round(&mtp_round(out.target[0], 2)).unwrap();
 }
 
+/// After restore, the next pass must be prefill (from the restored position) or forward: a round
+/// first is refused, whatever the engine (engine.h, restore).
+#[test]
+fn round_after_restore_needs_prefill_or_forward() {
+    let mut e = toy();
+    let p = prompt();
+    let first = e
+        .prefill(&p, 0, &[Snap { pos: 4, slot: 1 }], false)
+        .unwrap()
+        .first;
+    e.snapshot(0).unwrap();
+
+    e.restore(0).unwrap();
+    let err = e.round(&mtp_round(first, 2)).unwrap_err();
+    assert_eq!(err.status, Status::Invalid);
+    assert!(err.message.contains("restore"), "message: {}", err.message);
+    // A failed forward does not lift the rule; a forward that runs does.
+    assert!(e.forward(&[first], p.len() + 1).is_err());
+    assert_eq!(
+        e.round(&mtp_round(first, 2)).unwrap_err().status,
+        Status::Invalid
+    );
+    let next = e.forward(&[first], p.len()).unwrap()[0];
+    let out = e.round(&mtp_round(next, 2)).unwrap();
+    e.commit(out.k + 1).unwrap();
+
+    // So does a prefill from the restored position.
+    e.restore(1).unwrap();
+    assert_eq!(
+        e.round(&mtp_round(first, 2)).unwrap_err().status,
+        Status::Invalid
+    );
+    let again = e.prefill(&p, 4, &[], false).unwrap().first;
+    assert_eq!(again, first);
+    e.round(&mtp_round(again, 2)).unwrap();
+}
+
 /// A tunables slice must hold one value per tunable (or none, for the defaults): the engine reads
 /// as many values as it declares.
 #[test]

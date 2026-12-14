@@ -26,6 +26,7 @@ struct torsion_engine {
     int32_t max_seq = 0;
     std::vector<int32_t> hist;  // committed tokens, positions [0, hist.size())
     int32_t pending = 0;        // columns written by `round` and not yet committed
+    bool restored = false;      // restore ran; prefill or forward must come before a round
     std::array<std::vector<int32_t>, kSlots> slots;
     std::array<bool, kSlots> used{};
     std::array<float, kProfileKinds> prof_ms{};
@@ -113,6 +114,7 @@ torsion_status toy_prefill(torsion_engine *e, const int32_t *tokens, int32_t n, 
         }
         e->hist.assign(tokens, tokens + n);
         e->pending = 0;
+        e->restored = false;
         for (int32_t i = 0; i < n_snaps; ++i) {
             e->slots[snaps[i].slot].assign(tokens, tokens + snaps[i].pos);
             e->used[snaps[i].slot] = true;
@@ -143,6 +145,7 @@ torsion_status toy_forward(torsion_engine *e, const int32_t *tokens, int32_t n, 
             e->hist.push_back(tokens[i]);
             argmax[i] = next_token(e->hist);
         }
+        e->restored = false;
         return TORSION_OK;
     });
 }
@@ -153,6 +156,10 @@ torsion_status toy_round(torsion_engine *e, const torsion_round_in *in, torsion_
         if (e->pending != 0)
             return torsion_fail(TORSION_ERR_INVALID, "round: the previous round has not been committed (call commit)");
         if (e->hist.empty()) return torsion_fail(TORSION_ERR_INVALID, "round: no prefill yet");
+        if (e->restored)
+            return torsion_fail(TORSION_ERR_INVALID,
+                                "round: the engine was just restored; call prefill (start = %zu) or forward first",
+                                e->hist.size());
         if (in->kind < TORSION_ROUND_MTP || in->kind > TORSION_ROUND_LOOKUP_GATED)
             return torsion_fail(TORSION_ERR_INVALID, "round: unknown kind %d", in->kind);
         if (in->k < 0 || in->k >= kMaxCols || in->k_mtp < 0 || in->k_mtp >= kMaxCols)
@@ -252,6 +259,7 @@ torsion_status toy_restore(torsion_engine *e, int32_t slot) {
         if (!e->used[slot]) return torsion_fail(TORSION_ERR_INVALID, "restore: slot %d is empty", slot);
         e->hist = e->slots[slot];
         e->pending = 0;
+        e->restored = true;
         return TORSION_OK;
     });
 }

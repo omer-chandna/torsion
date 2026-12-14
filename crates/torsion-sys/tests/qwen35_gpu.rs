@@ -430,6 +430,17 @@ fn rounds_and_commits_reproduce_greedy() {
             e.restore(1).expect("restore");
             got.truncate(len);
             let g = *got.last().unwrap();
+            // engine.h: after restore, prefill or forward must run before a round.
+            let early = RoundIn {
+                g,
+                kind: RoundKind::Lookup,
+                k: 0,
+                k_mtp: 0,
+                lookup: Vec::new(),
+            };
+            let err = e.round(&early).unwrap_err();
+            assert_eq!(err.status, Status::Invalid, "{err}");
+            assert!(err.message.contains("restore"), "{err}");
             let after = e.forward(&[g], pos).expect("forward after restore")[0];
             got.push(after);
             restored = true;

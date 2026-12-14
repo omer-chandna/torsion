@@ -295,6 +295,8 @@ pub trait Engine {
     /// `n` = accepted drafts + 1; required after every `round`.
     fn commit(&mut self, n: usize) -> Result<(), EngineError>;
     fn snapshot(&mut self, slot: usize) -> Result<(), EngineError>;
+    /// The next pass must be `prefill` (start = the slot's position) or `forward`; a `round`
+    /// before either is `Status::Invalid`.
     fn restore(&mut self, slot: usize) -> Result<(), EngineError>;
     fn drop_slot(&mut self, slot: usize) -> Result<(), EngineError>;
     /// `(total ms, count)` per profile kind ([`PROFILE_KINDS`] entries).

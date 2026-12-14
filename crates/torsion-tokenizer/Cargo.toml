@@ -1,0 +1,29 @@
+[package]
+name = "torsion-tokenizer"
+description = "Byte-level BPE tokenizer and chat template for Qwen GGUF models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+torsion-gguf = { path = "../torsion-gguf" }
+fancy-regex = "0.14"
+# `preserve_order` keeps JSON object keys in insertion order, as Python dicts do. The chat
+# template renders tool schemas and call arguments in that order. `json` and `loader` stay off:
+# `tojson` is our own (Python's separators, no HTML escaping) and templates come from the GGUF.
+minijinja = { version = "2", default-features = false, features = [
+    "builtins",
+    "macros",
+    "multi_template",
+    "adjacent_loop_items",
+    "preserve_order",
+    "serde",
+    "std_collections",
+] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde = "1"
+thiserror = "2"
+
+[dev-dependencies]
+torsion-gguf = { path = "../torsion-gguf", features = ["testutil"] }

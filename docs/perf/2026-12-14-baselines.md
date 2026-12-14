@@ -4,12 +4,19 @@ Before Torsion generates a token, these are the numbers it is measured against:
 
 - **Qwen3.8 9B (`qwen35`):** qwen-coder-kernel's numbers, which the M2 port must match within 3%.
 - **Qwen4 35B-A3B at Q6_K:** llama.cpp's best configuration, which v1.0 must beat (spec §2).
+- **Qwen4 35B-A3B at Q4_K_M:** the same model at the 9B's quantization level, for comparison.
 
 **Machine:**
-- NVIDIA GeForce RTX 4060 8 GB, driver 621.40. NVML reports a PCIe 3.0 x8 link; `torsion hw --measure` measures
-  3.3 GB/s pinned host→GPU and 251 GB/s device→device.
+- NVIDIA GeForce RTX 4060 8 GB, driver 621.40, on an ASRock A620I Lightning WiFi (BIOS 1.28).
+  - `torsion hw --measure` measures 3.3 GB/s pinned host→GPU and 251 GB/s device→device.
+  - The card supports PCIe 4.0 x8, but its link runs at **PCIe 3.0 x4**: NVML reports the host side's maximum as
+    gen 3 and the current width as 4. 3.3 GB/s is what a 3.0 x4 link delivers.
 - Ryzen 5 7600X (AVX-512 VNNI).
-- 32 GB DDR5 (31.1 GB visible). About 10-12 GB was free during the runs; the rest was taken by other programs.
+- 2 × 16 GB DDR5 (31.1 GB visible).
+  - The modules are rated DDR5-6000 (part number UD5-6000) but run at **4800 MT/s**: the memory profile is not
+    enabled.
+  - About 15 GB was available during the runs: programs held about 9.5 GB, and the kernel's non-paged pool held
+    5.6 GB, several times its usual size.
 - Samsung 980 PRO, measured at 6.4 GB/s sequential and 6.6 GB/s random direct reads.
 - Windows 11.
 
@@ -121,8 +128,30 @@ Prompt reading is where llama.cpp suffers most:
 |---|---:|---:|---:|---:|
 | `--n-cpu-moe 35` | 32 tok/s, **83 s** wall | 71 tok/s, 25 s | 69 tok/s, 25 s | 87 tok/s, 21 s |
 
-Each prompt chunk touches nearly every expert, so each 512-token batch pages most of the 25 GB of CPU-side experts
-through the page cache. At that rate the spec's agent turn (a 6K-token first prompt in at most 6 s) would take 1-3 minutes.
+At that rate the spec's agent turn (a 6K-token first prompt in at most 6 s) would take 1-3 minutes. Two costs
+compound:
+- **PCIe copies.** For each batch of 32 or more tokens, llama.cpp copies the CPU-side experts to the GPU and computes
+  them there ("op offload"). Each 512-token batch therefore moves about 22 GB over the 3.3 GB/s link.
+- **SSD reads.** The experts the copies read are not all in RAM, so part of each pass comes from the SSD.
+
+`llama-bench`, `--n-cpu-moe 37`, 2048-token prompt, with the experts already in RAM:
+
+| Prompt batch (`-ub`) | 512 | 1024 | 2048 | 512, op offload off (`-nopo 1`) |
+|---|---:|---:|---:|---:|
+| Prompt tok/s | 116 | 173 | 352 | 153 |
+
+- Fewer, larger batches cut the copies: 3× faster at `-ub 2048`. A 4096-token batch (`--n-cpu-moe 38`) gave 333.
+- With op offload off, the CPU computes the experts itself and beats copying them at 512-token batches.
+- End to end, `-ub 2048` did not help: the benchmark at `--n-cpu-moe 36` and `37` decoded at 25.5 and 23.6 tok/s, and
+  read prompts no faster. The experts did not fit in free RAM, so SSD reads dominated.
+- Decode also varies from run to run with free RAM: `--n-cpu-moe 37` gave 26.0 tok/s at night and 23.6 at noon.
+
+Decode, sampled every second (`llama-bench -n 512`, `--n-cpu-moe 35`, after other offload settings had evicted part
+of the page cache):
+- SSD reads start at about 0.9 GB/s and fall to about 0.1 GB/s as the page cache fills.
+- CPU load rises from 25% to 75-85% of all 12 threads.
+- Decode is therefore bound by CPU expert compute once the experts are in RAM, and by SSD reads until then. This
+  run, warming from partly cold, averaged 20.3 tok/s.
 
 ### llama.cpp's own speculative decoding, thinking on
 
@@ -175,12 +204,56 @@ Takeaways:
    - speculative verify that fetches each expert once for all columns (spec §6.5);
    - an expert-aware draft policy.
 3. **Prompt reading is llama.cpp's weakest point.** It is 30-90 tok/s against the agent-turn criterion's ~1000+
-   tok/s. Each 512-token batch re-pages the CPU-side experts. Streaming each layer's experts once per much larger
-   chunk (spec §6.5, "Prefill") is the planned answer.
-4. **PCIe matters less than assumed for decode.** llama.cpp computes CPU-side experts on the CPU and never copies
-   them over the 3.3 GB/s link. For Torsion's GPU-side expert path, the link limits a cold expert (~2.4 MB) to about
-   0.7 ms. That makes the VRAM cache's hit rate and the CPU compute path (M5) decisive. The M3/M4 plans should be
-   built from these measurements, as the earlier hardware finding already said.
+   tok/s. Each 512-token batch copies the CPU-side experts over PCIe again. Streaming each layer's experts once per
+   much larger chunk (spec §6.5, "Prefill") is the planned answer.
+   - At 3.3 GB/s a single pass over the experts takes about 7 s, so the ≤ 6 s agent-turn criterion cannot be met on
+     this link at all.
+   - At PCIe 4.0 x8 (about 13 GB/s) a pass takes about 2 s.
+4. **PCIe matters for prompts, not for decode.** At decode llama.cpp computes CPU-side experts on the CPU and never
+   copies them. For Torsion's GPU-side expert path, the link limits a cold expert (~2.4 MB) to about 0.7 ms. That
+   makes the VRAM cache's hit rate and the CPU compute path (M5) decisive. The M3/M4 plans should be built from these
+   measurements, as the earlier hardware finding already said.
+5. **Three things on this machine hold back every engine,** and none needs code:
+   - the PCIe 3.0 x4 link (4× below the card's 4.0 x8);
+   - RAM at 4800 instead of its rated 6000 MT/s;
+   - the 5.6 GB non-paged pool, which with the open programs leaves the 26 GB of Q6 experts about 15 GB of RAM.
+
+## Qwen4 35B-A3B UD-Q4_K_M: the same quantization level as the 9B
+
+Same benchmark and llama.cpp build (b13259), on `qwen4-35b-a3b:q4_k_m` from the catalog: 35.2 GB in two shards.
+- **Size:** 2.6 GB dense weights, 20.7 GB of experts (26.1 GB at Q6) and an 11.9 GB n-gram table (22.2 GB at Q6).
+  Unsloth's dynamic quantization keeps some experts above 4 bits, so the experts shrink by only 21%.
+- **Download:** Hugging Face served about 2 MB/s per connection that day, so `torsion pull` alone would have taken
+  about 5 hours. The shards were fetched with 16 parallel range requests (29 MB/s, 20 minutes), and `torsion pull`
+  then verified both against the catalog's SHA-256.
+
+| Configuration | write tests | refactor | explain | add comments | implement | to python | **geomean** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| greedy, `--n-cpu-moe 36` | 30.4 | 29.1 | 31.5 | 30.9 | 30.9 | 31.7 | 30.8 |
+| **greedy, `--n-cpu-moe 35`** | 30.6 | 32.1 | 32.0 | 31.1 | 31.4 | 32.1 | **31.5** |
+| greedy, auto-fit | 29.5 | 31.3 | 30.3 | 31.7 | 31.6 | 31.0 | 30.9 |
+| MTP, `--n-cpu-moe 36` | 28.5 | 29.0 | 30.4 | 29.2 | 26.5 | 28.3 | 28.6 |
+| MTP + n-gram, `--n-cpu-moe 36` | 29.9 | 30.6 | 31.1 | 29.6 | 26.2 | 25.8 | 28.8 |
+| thinking off, greedy, `--n-cpu-moe 35` | 31.4 | 32.5 | 29.8 | 32.1 | 32.3 | 30.9 | 31.5 |
+| thinking off, MTP + n-gram, `--n-cpu-moe 36` | 34.9 | 25.9 | 33.1 | 19.7 | 26.8 | 32.2 | 28.2 |
+
+- `--n-cpu-moe 34` would hold 7.6 GB of VRAM once loaded, the level at which Q6 spilled into shared memory, so it
+  was not run. Q4 fits the same number of expert layers on the GPU as Q6 (5 of 40).
+- Q4 decodes 13% faster than Q6 (31.5 against 27.9) and reads prompts about 40% faster: for example "refactor" at
+  99 tok/s against 71, and "write tests" in 65 s against 83 s.
+- Speculative decoding still costs speed, by less than on Q6: 28.6-28.8 tok/s against 31.5.
+
+### Against the 9B at the same quantization level
+
+| Decode, geomean tok/s | Qwen3.8 9B Q4_K_M | Qwen4 35B-A3B UD-Q4_K_M |
+|---|---:|---:|
+| llama.cpp, greedy | 44.8 (5d4c8ee, `llama-completion`) | 31.5 (b13259, `llama-server`) |
+| llama.cpp, best speculative | 80.6 (MTP + n-gram) | 28.8 (MTP + n-gram) |
+| qwen-coder-kernel / Torsion target | 146.0 (M2 must match) | ≥ 75 (spec §2, set for Q6_K) |
+
+Qwen4 reads 3B active parameters per token against the 9B's 9B, so with every weight in VRAM it would be the faster
+model. On this card, 35 of its 40 expert layers sit in RAM, so llama.cpp runs it at 70% of the 9B's greedy speed.
+Speculation, which nearly doubles the 9B, does not help Qwen4 at all.
 
 ## Commands
 

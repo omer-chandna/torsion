@@ -17,7 +17,8 @@ use crate::policy::{K_MAX_COLS, Plan, Policy};
 pub struct Reuse {
     /// Slot to restore before the prefill; it must hold `prompt[0, start)`.
     pub restore: Option<usize>,
-    /// First prompt position the prefill computes (0 without a restore).
+    /// First prompt position the prefill computes: the restored slot's position, or 0 without a
+    /// restore.
     pub start: usize,
     /// Snapshots the prefill takes, strictly inside `(start, prompt.len())`, increasing.
     pub snaps: Vec<Snap>,
@@ -101,14 +102,21 @@ fn check(info: &torsion_sys::engine::ModelInfo, req: &GenRequest) -> Result<(), 
             max_seq: info.max_seq,
         });
     }
-    if let Some(r) = &req.reuse
-        && r.start >= req.prompt.len()
-    {
-        return Err(RuntimeError::Invalid(format!(
-            "reuse starts at {} but the prompt has {} tokens",
-            r.start,
-            req.prompt.len()
-        )));
+    if let Some(r) = &req.reuse {
+        if r.start >= req.prompt.len() {
+            return Err(RuntimeError::Invalid(format!(
+                "reuse starts at {} but the prompt has {} tokens",
+                r.start,
+                req.prompt.len()
+            )));
+        }
+        // engine.h: a prefill from start > 0 continues a slot the caller has just restored.
+        if r.start > 0 && r.restore.is_none() {
+            return Err(RuntimeError::Invalid(format!(
+                "reuse starts at {} without a slot to restore",
+                r.start
+            )));
+        }
     }
     if !info.has_mtp {
         return Err(RuntimeError::NoMtpHead);

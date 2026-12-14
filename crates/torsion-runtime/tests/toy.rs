@@ -541,18 +541,25 @@ fn refuses_requests_that_cannot_run() {
         matches!(err, Err(RuntimeError::ContextLength { .. })),
         "{err:?}"
     );
-    let req = GenRequest {
-        prompt: &p,
-        max_new: 5,
-        stop: &[],
-        reuse: Some(Reuse {
-            restore: None,
-            start: p.len(),
-            snaps: Vec::new(),
-        }),
-    };
-    let err = generate(&mut e, &req, &mut |_| ControlFlow::Continue(()));
-    assert!(matches!(err, Err(RuntimeError::Invalid(_))), "{err:?}");
+    // A reuse start at or past the prompt's end, or one with no slot to restore (engine.h: a
+    // prefill from start > 0 continues a slot just restored).
+    for (restore, start) in [(None, p.len()), (Some(1), p.len()), (None, 5)] {
+        let req = GenRequest {
+            prompt: &p,
+            max_new: 5,
+            stop: &[],
+            reuse: Some(Reuse {
+                restore,
+                start,
+                snaps: Vec::new(),
+            }),
+        };
+        let err = generate(&mut e, &req, &mut |_| ControlFlow::Continue(()));
+        assert!(
+            matches!(err, Err(RuntimeError::Invalid(_))),
+            "restore {restore:?} start {start}: {err:?}"
+        );
+    }
     assert!(e.calls.is_empty(), "{:?}", e.calls);
 
     // The context check is exact: prompt plus max_new may fill it.

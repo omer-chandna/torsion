@@ -202,6 +202,14 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "needs an NVIDIA GPU"]
+    fn plugin_engine_list_is_empty_until_qwen35_lands() {
+        let plugin = CudaPlugin::load().expect("torsion_cuda plugin loads");
+        assert!(plugin.engines().is_empty());
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs an NVIDIA GPU"]
     fn plugin_selftest_adds_vectors() {
         let plugin = CudaPlugin::load().expect("torsion_cuda plugin loads");
         let n = 1000;

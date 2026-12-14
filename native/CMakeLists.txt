@@ -32,11 +32,15 @@ if(TORSION_CUDA)
   enable_language(CUDA)
   find_package(CUDAToolkit 12.8 REQUIRED)
 
-  add_library(torsion_cuda SHARED cuda/plugin.cu)
+  # core/error.cpp gives the plugin its own torsion_last_error (exported: TORSION_BUILDING_PLUGIN).
+  add_library(torsion_cuda SHARED cuda/plugin.cu core/error.cpp)
   target_include_directories(torsion_cuda PRIVATE include)
+  target_compile_definitions(torsion_cuda PRIVATE TORSION_BUILDING_PLUGIN)
   target_compile_options(torsion_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
   target_link_libraries(torsion_cuda PRIVATE CUDA::cudart_static CUDA::cublas)
-  set_target_properties(torsion_cuda PROPERTIES CUDA_VISIBILITY_PRESET hidden)
+  set_target_properties(torsion_cuda PROPERTIES
+    CUDA_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden)
 
   install(TARGETS torsion_cuda RUNTIME DESTINATION bin LIBRARY DESTINATION lib)
 endif()

@@ -1,20 +1,15 @@
 // CUDA plugin entry points. The selftest export is temporary: it proves the
 // plugin builds, loads and runs a kernel until the engine ABI replaces it.
 //
-// The plugin exports engine.h's torsion_plugin_engines: the header takes the export attribute
-// from this macro, so the declaration and the definition below agree.
-#if defined(_WIN32)
-#define TORSION_PLUGIN_EXPORT __declspec(dllexport)
-#else
-#define TORSION_PLUGIN_EXPORT __attribute__((visibility("default")))
-#endif
-#define TORSION_PLUGIN_API extern "C" TORSION_PLUGIN_EXPORT
-
+// The target is compiled with TORSION_BUILDING_PLUGIN, so engine.h marks torsion_plugin_engines and
+// torsion_last_error (core/error.cpp, linked into the plugin) for export.
 #include <cuda_runtime.h>
 
 #include <cstdint>
 
 #include "torsion/engine.h"
+
+#define TORSION_PLUGIN_API extern "C" TORSION_PLUGIN_EXPORT
 
 namespace {
 

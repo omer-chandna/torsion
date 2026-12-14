@@ -3,6 +3,18 @@
 
 #include <stdint.h>
 
+/* The torsion_cuda plugin is compiled with TORSION_BUILDING_PLUGIN and exports the functions marked
+ * TORSION_PLUGIN_EXPORT; everywhere else the macro is empty. */
+#ifndef TORSION_PLUGIN_EXPORT
+#if defined(TORSION_BUILDING_PLUGIN) && defined(_WIN32)
+#define TORSION_PLUGIN_EXPORT __declspec(dllexport)
+#elif defined(TORSION_BUILDING_PLUGIN)
+#define TORSION_PLUGIN_EXPORT __attribute__((visibility("default")))
+#else
+#define TORSION_PLUGIN_EXPORT
+#endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -24,8 +36,9 @@ typedef enum {
     TORSION_ERR_UNSUPPORTED
 } torsion_status;
 
-/* Message for the last failed call on this thread; valid until the next call into the library. */
-const char *torsion_last_error(void);
+/* Message for the last failed call on this thread; valid until the next call into the library.
+ * The plugin exports its own copy, covering calls into the plugin. */
+TORSION_PLUGIN_EXPORT const char *torsion_last_error(void);
 
 typedef struct {
     const char *name;
@@ -118,10 +131,7 @@ typedef struct torsion_engine_desc {
 
 /* Engines built into the static library: the CPU toy engine. */
 const torsion_engine_desc *torsion_builtin_engines(int32_t *n);
-/* Exported by the torsion_cuda plugin (which defines TORSION_PLUGIN_EXPORT to export it). */
-#ifndef TORSION_PLUGIN_EXPORT
-#define TORSION_PLUGIN_EXPORT
-#endif
+/* Exported by the torsion_cuda plugin. */
 TORSION_PLUGIN_EXPORT const torsion_engine_desc *torsion_plugin_engines(int32_t *n);
 
 #ifdef __cplusplus

@@ -435,7 +435,10 @@ fn refuses_model_that_does_not_fit() {
             let p = dir.path().join("huge-qwen35.gguf");
             write_header(
                 &p,
-                &[("general.architecture", Meta::Str("qwen35"))],
+                &[
+                    ("general.architecture", Meta::Str("qwen35")),
+                    ("qwen35.block_count", Meta::U32(1)),
+                ],
                 &[
                     ("token_embd.weight", &[4096, 1024], GGML_Q4_K),
                     ("output_norm.weight", &[4096], GGML_F32),

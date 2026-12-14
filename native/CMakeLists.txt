@@ -16,10 +16,27 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(TORSION_CUDA "Build the CUDA backend" OFF) # unused until M2
+option(TORSION_CUDA "Build the CUDA plugin (torsion_cuda shared library)" OFF)
+set(TORSION_CUDA_ARCHS "native" CACHE STRING "CUDA architectures for torsion_cuda (CMake syntax)")
 
 add_library(torsion_native STATIC core/version.cpp)
 target_include_directories(torsion_native PUBLIC include)
 target_compile_definitions(torsion_native PRIVATE TORSION_VERSION_STRING="${TORSION_VERSION_FULL}")
 
 install(TARGETS torsion_native ARCHIVE DESTINATION lib)
+
+if(TORSION_CUDA)
+  set(CMAKE_CUDA_STANDARD 17)
+  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+  set(CMAKE_CUDA_ARCHITECTURES ${TORSION_CUDA_ARCHS})
+  enable_language(CUDA)
+  find_package(CUDAToolkit 12.8 REQUIRED)
+
+  add_library(torsion_cuda SHARED cuda/plugin.cu)
+  target_include_directories(torsion_cuda PRIVATE include)
+  target_compile_options(torsion_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
+  target_link_libraries(torsion_cuda PRIVATE CUDA::cudart_static CUDA::cublas)
+  set_target_properties(torsion_cuda PROPERTIES CUDA_VISIBILITY_PRESET hidden)
+
+  install(TARGETS torsion_cuda RUNTIME DESTINATION bin LIBRARY DESTINATION lib)
+endif()

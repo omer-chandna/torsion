@@ -10,6 +10,9 @@ repository.workspace = true
 name = "torsion"
 path = "src/main.rs"
 
+[features]
+cuda = ["torsion-sys/cuda"]
+
 [dependencies]
 torsion-sys = { path = "../torsion-sys" }
 torsion-hw = { path = "../torsion-hw" }

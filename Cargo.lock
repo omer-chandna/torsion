@@ -1608,7 +1608,10 @@ dependencies = [
 name = "torsion-sys"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "cmake",
+ "libloading",
+ "tempfile",
 ]
 
 [[package]]

@@ -1,5 +1,7 @@
 //! Raw bindings to the Torsion native library (C ABI).
 
+pub mod plugin;
+
 use std::ffi::{CStr, c_char};
 
 unsafe extern "C" {

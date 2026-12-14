@@ -46,3 +46,5 @@ jobs:
         run: |
           rustup show active-toolchain || rustup toolchain install
           cargo build --workspace --features cuda
+      - name: Compile CUDA-gated tests
+        run: cargo test --workspace --features cuda --no-run

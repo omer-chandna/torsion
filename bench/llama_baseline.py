@@ -1,14 +1,16 @@
 """llama.cpp baseline on the coding decode benchmark (bench/data/coding_prompts.json).
 
     python bench/llama_baseline.py --bin <llama.cpp build/bin> --model <gguf> [--ctx 32768] [--reps 2]
-        [--path-add <dir>] [--server] [--output out.json] [-- <extra llama args, e.g. --n-cpu-moe 20>]
+        [--path-add <dir>] [--server [--fresh-server]] [--auto-fit] [--chat-kwargs JSON] [--output out.json]
+        [-- <extra llama args, e.g. --n-cpu-moe 20>]
 
-Each of the six chat requests is rendered with the GGUF's own chat template (jinja2, the template's default thinking
-mode, generation prompt appended) and run through llama-completion as a raw prompt (-no-cnv), greedy, exactly --n-gen
-generated tokens (--ignore-eos), all layers on the GPU (-ngl 99) unless --auto-fit is given or the extra arguments say otherwise. (Single-turn chat
-mode with a system prompt crashes llama.cpp 5d4c8ee on Windows, so the template is applied here instead.) The decode and prompt speeds are llama.cpp's own
-timing lines. Per task the best of --reps runs is kept; the summary is the geometric mean of decode tok/s over the
-six tasks, the same aggregate as the spec's speed criterion.
+Each of the six chat requests is rendered with the GGUF's own chat template (jinja2, generation prompt appended, the
+template's default thinking mode unless --chat-kwargs says otherwise) and run through llama-completion as a raw
+prompt (-no-cnv), greedy, exactly --n-gen generated tokens (--ignore-eos), all layers on the GPU (-ngl 99) unless
+--auto-fit is given or the extra arguments say otherwise. (Single-turn chat mode with a system prompt crashes
+llama.cpp 5d4c8ee on Windows, so the template is applied here instead.) The decode and prompt speeds are llama.cpp's
+own timing lines. Per task the best of --reps runs is kept; the summary is the geometric mean of decode tok/s over
+the six tasks, the same aggregate as the spec's speed criterion.
 
 --server loads the model once in llama-server and sends each prompt to /completion (cache_prompt off, so every
 run reads its whole prompt). That is the only way to measure llama.cpp's own speculative decoding (for example
@@ -78,17 +80,29 @@ def chat_template(path: str) -> str:
     sys.exit(f"{path}: no tokenizer.chat_template")
 
 
-def render(template: str, messages: list[dict]) -> str:
+def render(template: str, messages: list[dict], **kwargs) -> str:
+    from jinja2 import nodes
+    from jinja2.ext import Extension
     from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+    class Generation(Extension):
+        """Hugging Face's {% generation %} ... {% endgeneration %} (marks assistant text): rendered as its body."""
+
+        tags = {"generation"}
+
+        def parse(self, parser):
+            lineno = next(parser.stream).lineno
+            body = parser.parse_statements(("name:endgeneration",), drop_needle=True)
+            return nodes.Scope(body, lineno=lineno)
 
     def raise_exception(msg):
         raise ValueError(msg)
 
-    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=[Generation])
     env.filters["tojson"] = lambda x, **kw: json.dumps(x, ensure_ascii=False, **kw)
     env.globals["raise_exception"] = raise_exception
     env.globals["strftime_now"] = lambda fmt: time.strftime(fmt)
-    return env.from_string(template).render(messages=messages, tools=None, add_generation_prompt=True)
+    return env.from_string(template).render(messages=messages, tools=None, add_generation_prompt=True, **kwargs)
 
 
 def run_task(exe: Path, model: str, prompt: str, args, extra: list[str], env) -> dict:
@@ -189,6 +203,8 @@ def main() -> None:
     ap.add_argument("--server", action="store_true", help="load once in llama-server and use /completion")
     ap.add_argument("--fresh-server", action="store_true",
                     help="with --server: a new llama-server for every run, so no state (n-gram tables) carries over")
+    ap.add_argument("--chat-kwargs", default="{}",
+                    help='JSON passed to the chat template, e.g. {"enable_thinking": false}; default: template defaults')
     ap.add_argument("--label", default="")
     ap.add_argument("--output")
     ap.add_argument("extra", nargs=argparse.REMAINDER, help="after --: extra llama-completion / llama-server arguments")
@@ -201,8 +217,10 @@ def main() -> None:
         env["PATH"] = os.pathsep.join(args.path_add + [env.get("PATH", "")])
     data = json.loads(PROMPTS.read_text(encoding="utf-8"))
     template = chat_template(args.model)
+    chat_kwargs = json.loads(args.chat_kwargs)
     res = {"label": args.label, "model": args.model, "ctx": args.ctx, "n_gen": args.n_gen, "extra": extra,
-           "auto_fit": args.auto_fit, "server": args.server, "fresh_server": args.fresh_server, "tasks": {}}
+           "auto_fit": args.auto_fit, "server": args.server, "fresh_server": args.fresh_server,
+           "chat_kwargs": chat_kwargs, "tasks": {}}
     server_exe = Path(args.bin) / f"llama-server{suffix}"
     server = LlamaServer(server_exe, args, extra, env) if args.server and not args.fresh_server else None
 
@@ -212,7 +230,7 @@ def main() -> None:
 
     try:
         for task in data["tasks"]:
-            prompt = render(template, task["messages"])
+            prompt = render(template, task["messages"], **chat_kwargs)
             if args.fresh_server:
                 runs = [fresh_run(prompt) for _ in range(args.reps)]
             elif server:

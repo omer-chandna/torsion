@@ -534,6 +534,13 @@ fn refuses_requests_that_cannot_run() {
             max_seq: MAX_SEQ
         })
     );
+    let err = generate(&mut e, &request(&p, usize::MAX), &mut |_| {
+        ControlFlow::Continue(())
+    });
+    assert!(
+        matches!(err, Err(RuntimeError::ContextLength { .. })),
+        "{err:?}"
+    );
     let req = GenRequest {
         prompt: &p,
         max_new: 5,

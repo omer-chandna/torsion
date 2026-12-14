@@ -94,7 +94,7 @@ fn check(info: &torsion_sys::engine::ModelInfo, req: &GenRequest) -> Result<(), 
     if req.max_new == 0 {
         return Err(RuntimeError::Invalid("max_new must be at least 1".into()));
     }
-    if req.prompt.len() + req.max_new > info.max_seq {
+    if req.prompt.len().saturating_add(req.max_new) > info.max_seq {
         return Err(RuntimeError::ContextLength {
             prompt: req.prompt.len(),
             max_new: req.max_new,

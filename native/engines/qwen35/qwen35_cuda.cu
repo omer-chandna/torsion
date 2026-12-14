@@ -36,7 +36,8 @@
 // engine ABI (torsion/engine.h). The kernels, their launch configurations and the passes (emit_target, emit_mtp,
 // prefill) are unchanged. What changed, all host side: the C API (ak_q35_*) became the ABI functions at the end
 // of this file; the speculative loop's policy (spec_run) moved out to the caller, which drives one round per
-// `round` call; the AK_Q35_* environment knobs became tunables; load checks VRAM before it allocates.
+// `round` call; the AK_Q35_* environment knobs became tunables; load checks VRAM before it allocates. The docs/
+// files the comments cite are qwen-coder-kernel's.
 
 #include "dequant.cuh"
 #include "qgemm.cuh"
@@ -96,7 +97,7 @@ __host__ __device__ inline int split_count(int seq) {  // slices covering keys [
 }
 constexpr int kMaxCols = 12;     // widest decode / verify pass: 1 + 11 drafts
 constexpr int kSub = 8;          // delta-rule columns staged in shared memory at a time
-constexpr int kPfCols = 1024;    // default prefill chunk (AK_Q35_PF_COLS overrides); 512 -> 1024 cut TTFT 14-22% on coding prompts
+constexpr int kPfCols = 1024;    // default prefill chunk (tunable pf_cols); 512 -> 1024 cut TTFT 14-22% on coding prompts
 constexpr int kPfMin = 9;        // ranges of <= 9 tokens go through the GEMV path (measured crossover: GEMV 9 / 10 / 12
                                  // columns 36 / 38 / 45 ms, a 13-token GEMM chunk 38 ms; it was 24, so 13-24 tokens took two
                                  // GEMV passes, >= 67 ms)
@@ -296,7 +297,7 @@ ak_status ck(cudaError_t e) {
     return AK_OK;
 }
 
-// Profile buckets (ak_q35_profile).
+// Profile buckets (Prof / mark; the source's ak_q35_profile timed passes by kind).
 enum Kind {
     kKEmbed, kKNorm, kKGemvQkv, kKGemvAb, kKConv, kKGdn, kKGatedNorm, kKGemvOut, kKGemvAttnIn, kKAttnPrep,
     kKAttnPart, kKAttnCombine, kKGemvAttnOut, kKGemvGateUp, kKSilu, kKGemvDown, kKGemvLogits, kKArgmax, kKCount
@@ -1323,7 +1324,7 @@ __device__ __forceinline__ void attn_tile_async(__half* dst, const __half* src, 
 }
 
 // ------------------------------------------------------------------------------------------------
-// 8-bit KV cache (AK_Q35_KV8, docs/KV8_PLAN.md). Each 256-dim K or V head vector is stored as int8 plus one fp16
+// 8-bit KV cache (tunable kv8, docs/KV8_PLAN.md). Each 256-dim K or V head vector is stored as int8 plus one fp16
 // scale per 32 dims (Q8_0-style): kq [max_seq][Hkv][256] int8, ks [max_seq][Hkv][8] fp16, 272 bytes instead of 512.
 // Values are quantized once when written (kv8_store) and every reader dequantizes the same way (half(q) * scale in
 // fp16), so prefill, decode and verify all see identical keys and speculative output still equals greedy.
@@ -1767,7 +1768,7 @@ void mmq_launch(const QMat& W, const int8_t* xq, const float* xd, const float* x
     }
 }
 
-// Configurations (AK_Q35_MMQ_SHORT for chunks <= 64 tokens, default 0; AK_Q35_MMQ_LONG above, default 2):
+// Configurations (tunable mmq_short for chunks <= 64 tokens, default 0; mmq_long above, default 2):
 //   0: BN 64, 3 stages, 1 block / SM     1: BN 64, 2 stages, 2 blocks / SM     2: BN 128, 2 stages, 1 block / SM
 // RTX 4060 GEMM ms per chunk (T = 64 / 128 / 256 / 512 / 1024):
 //   0: 49.1 / 77.6 / 149.7 / 288.6 / 560.7   1: 54.8 / 83.9 / 155.0 / 296.4 / 572.4   2: 70.2 / 66.1 / 119.1 / 234.1 / 440.7
@@ -1840,7 +1841,7 @@ ak_status mm(ak_q35_model* m, const Bufs& b, const QMat& A, const QMat* B, Act a
                 kern<<<dim3((T + bn - 1) / bn, (W.rows + bm - 1) / bm), NT, 0, s>>>(W.w, m->xq8, m->xd8, m->xsd8, yy,
                                                                                    W.rows, W.K, T, ystride, m->qdiag);
             };
-            if (m->qdiag != 2) {  // pipelined cp.async kernels (AK_Q35_QDIAG=2: the plain register-staged ones)
+            if (m->qdiag != 2) {  // pipelined cp.async kernels (qdiag 2: the plain register-staged ones)
                 const int cfg = T <= 64 ? m->mmq_short : m->mmq_long;
                 const int bn = cfg == 2 ? 128 : 64;
                 const int blocks = ((T + bn - 1) / bn) * ((W.rows + BM - 1) / BM);

@@ -1601,6 +1601,7 @@ name = "torsion-runtime"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "torsion-gguf",
  "torsion-sys",
 ]
 

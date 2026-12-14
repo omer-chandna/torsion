@@ -15,8 +15,10 @@ use torsion_sys::engine::EngineError;
 pub mod generate;
 pub mod lookup;
 pub mod policy;
+pub mod prefix;
 
 pub use generate::{Finish, GenOutput, GenRequest, Reuse, SpecStats, generate, greedy_reference};
+pub use prefix::{CachedGen, PrefixCache, snap_points};
 
 /// Why a generation could not run or did not finish.
 #[derive(Debug, Clone, PartialEq)]

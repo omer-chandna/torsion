@@ -1,18 +1,24 @@
 // CUDA plugin entry points. The selftest export is temporary: it proves the
 // plugin builds, loads and runs a kernel until the engine ABI replaces it.
+//
+// The plugin exports engine.h's torsion_plugin_engines: the header takes the export attribute
+// from this macro, so the declaration and the definition below agree.
+#if defined(_WIN32)
+#define TORSION_PLUGIN_EXPORT __declspec(dllexport)
+#else
+#define TORSION_PLUGIN_EXPORT __attribute__((visibility("default")))
+#endif
+#define TORSION_PLUGIN_API extern "C" TORSION_PLUGIN_EXPORT
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
 
-#if defined(_WIN32)
-#define TORSION_PLUGIN_API extern "C" __declspec(dllexport)
-#else
-#define TORSION_PLUGIN_API extern "C" __attribute__((visibility("default")))
-#endif
+#include "torsion/engine.h"
 
 namespace {
 
-constexpr uint32_t kPluginAbiVersion = 1;
+constexpr uint32_t kPluginAbiVersion = TORSION_ABI_VERSION;
 
 __global__ void add_vectors(const int* a, const int* b, int* out, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -22,6 +28,12 @@ __global__ void add_vectors(const int* a, const int* b, int* out, int n) {
 }  // namespace
 
 TORSION_PLUGIN_API uint32_t torsion_plugin_abi_version(void) { return kPluginAbiVersion; }
+
+// No engines yet: the qwen35 engine registers itself here.
+TORSION_PLUGIN_API const torsion_engine_desc* torsion_plugin_engines(int32_t* n) {
+  if (n != nullptr) *n = 0;
+  return nullptr;
+}
 
 // Adds two device vectors (i and 2*i) and copies the sums to `out`.
 // Returns 0 on success, otherwise the cudaError_t value (or -1 for bad arguments).

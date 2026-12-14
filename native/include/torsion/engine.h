@@ -7,13 +7,113 @@
 extern "C" {
 #endif
 
-#define TORSION_ABI_VERSION 1u
+#define TORSION_ABI_VERSION 2u
 
 /* ABI version of the native library; the host refuses to run on a mismatch. */
 uint32_t torsion_abi_version(void);
 
 /* Version of the native library (the version CMake received as TORSION_VERSION). */
 const char *torsion_native_version(void);
+
+typedef enum {
+    TORSION_OK = 0,
+    TORSION_ERR_INVALID,
+    TORSION_ERR_OOM,
+    TORSION_ERR_DEVICE,
+    TORSION_ERR_IO,
+    TORSION_ERR_UNSUPPORTED
+} torsion_status;
+
+/* Message for the last failed call on this thread; valid until the next call into the library. */
+const char *torsion_last_error(void);
+
+typedef struct {
+    const char *name;
+    int32_t kind; /* 0 int, 1 bool, 2 enum */
+    int32_t min, max, def;
+    const char *const *enum_names; /* kind 2 only: max + 1 names */
+} torsion_tunable;
+
+typedef struct {
+    int32_t vocab, n_layers, d_model, max_seq, has_mtp, max_cols, n_snapshot_slots;
+    uint64_t vram_bytes;
+} torsion_model_info;
+
+/* Take a snapshot of the sequence prefix [0, pos) into `slot`. */
+typedef struct {
+    int32_t pos, slot;
+} torsion_snap;
+
+enum { TORSION_ROUND_MTP = 0, TORSION_ROUND_LOOKUP = 1, TORSION_ROUND_LOOKUP_GATED = 2 };
+
+/* One speculative round.
+ *   g       the last token chosen, not yet fed to the engine (column 0).
+ *   kind    where the drafts come from:
+ *             MTP           k_mtp drafts from the engine's own MTP head (k is ignored);
+ *             LOOKUP        k drafts taken from `lookup` (k_mtp is ignored);
+ *             LOOKUP_GATED  the MTP head proposes the first draft; if it equals lookup[0] the
+ *                           k lookup drafts are used, otherwise the round falls back to k_mtp
+ *                           MTP drafts and reports gate_rejected.
+ *   lookup  k tokens (NULL when unused).
+ * Each draft count is 0..15, so a round has at most 16 columns. */
+typedef struct {
+    int32_t g, kind, k, k_mtp;
+    const int32_t *lookup;
+} torsion_round_in;
+
+/* k is the number of drafts used. target[i] is the argmax of column i (0..k); draft[i] is the token
+ * fed at column i (draft[0] = g). */
+typedef struct {
+    int32_t k, gate_rejected;
+    int32_t target[16], draft[16];
+    float first_ms, chain_ms, verify_ms;
+} torsion_round_out;
+
+typedef struct torsion_engine torsion_engine;
+
+typedef struct torsion_engine_desc {
+    const char *name;
+    const char *backend;
+    const char *const *architectures;
+    int32_t n_architectures;
+    int32_t min_compute;
+    const torsion_tunable *tunables;
+    int32_t n_tunables;
+    torsion_status (*vram_bytes)(const char *gguf, int32_t max_seq, const int32_t *tunables, uint64_t *out);
+    torsion_status (*create)(const char *gguf, int32_t max_seq, const int32_t *tunables,
+                             torsion_engine **out, torsion_model_info *info);
+    void (*destroy)(torsion_engine *);
+    /* tokens[0, n) is the WHOLE sequence; the engine computes columns [start, n).
+     * start == 0 resets the engine. start > 0: the caller has just restored a slot holding
+     * [0, start). Snapshot positions lie in (start, n]; each is taken inside the pass when the
+     * pass reaches pos. `first` is the argmax after the last column. last_logits (vocab floats)
+     * may be NULL. */
+    torsion_status (*prefill)(torsion_engine *, const int32_t *tokens, int32_t n, int32_t start,
+                              const torsion_snap *snaps, int32_t n_snaps, int32_t *first,
+                              float *last_logits);
+    /* Runs n columns at pos..pos+n and writes the argmax of each. Plain greedy, reference only;
+     * pos may rewind into the committed sequence. */
+    torsion_status (*forward)(torsion_engine *, const int32_t *tokens, int32_t n, int32_t pos,
+                              int32_t *argmax);
+    torsion_status (*round)(torsion_engine *, const torsion_round_in *, torsion_round_out *);
+    /* After a round, the caller counts accepted columns and calls commit(n), n = accepted drafts
+     * + 1, before the next round or forward. */
+    torsion_status (*commit)(torsion_engine *, int32_t n_accepted);
+    torsion_status (*snapshot)(torsion_engine *, int32_t slot);
+    torsion_status (*restore)(torsion_engine *, int32_t slot);
+    torsion_status (*drop_slot)(torsion_engine *, int32_t slot);
+    /* Fills ms_by_kind / count_by_kind for the first n_kinds kinds (unused kinds read 0). */
+    torsion_status (*profile)(torsion_engine *, float *ms_by_kind, int32_t *count_by_kind,
+                              int32_t n_kinds);
+} torsion_engine_desc;
+
+/* Engines built into the static library: the CPU toy engine. */
+const torsion_engine_desc *torsion_builtin_engines(int32_t *n);
+/* Exported by the torsion_cuda plugin (which defines TORSION_PLUGIN_EXPORT to export it). */
+#ifndef TORSION_PLUGIN_EXPORT
+#define TORSION_PLUGIN_EXPORT
+#endif
+TORSION_PLUGIN_EXPORT const torsion_engine_desc *torsion_plugin_engines(int32_t *n);
 
 #ifdef __cplusplus
 }

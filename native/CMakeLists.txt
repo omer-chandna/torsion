@@ -19,7 +19,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(TORSION_CUDA "Build the CUDA plugin (torsion_cuda shared library)" OFF)
 set(TORSION_CUDA_ARCHS "native" CACHE STRING "CUDA architectures for torsion_cuda (CMake syntax)")
 
-add_library(torsion_native STATIC core/version.cpp)
+add_library(torsion_native STATIC core/version.cpp core/error.cpp core/registry.cpp core/toy_engine.cpp)
 target_include_directories(torsion_native PUBLIC include)
 target_compile_definitions(torsion_native PRIVATE TORSION_VERSION_STRING="${TORSION_VERSION_FULL}")
 

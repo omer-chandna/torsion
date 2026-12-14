@@ -1611,6 +1611,8 @@ dependencies = [
  "cc",
  "cmake",
  "libloading",
+ "serde_json",
+ "sha2",
  "tempfile",
 ]
 

@@ -60,7 +60,6 @@ impl std::error::Error for PluginError {}
 /// must never be unloaded while such a thing is alive.
 #[derive(Debug, Clone)]
 pub struct CudaPlugin {
-    #[allow(dead_code)] // used by tests now, by engine descriptors from Task 2 on
     pub(crate) lib: Arc<Library>,
     path: PathBuf,
 }
@@ -122,6 +121,11 @@ impl CudaPlugin {
             lib: Arc::new(lib),
             path,
         })
+    }
+
+    /// The engines the plugin provides. Each descriptor keeps the plugin loaded.
+    pub fn engines(&self) -> Vec<crate::engine::EngineDesc> {
+        crate::engine::plugin_engines(&self.lib)
     }
 
     /// Absolute path the plugin was loaded from.

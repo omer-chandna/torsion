@@ -2609,10 +2609,6 @@ ak_status check_shape(const ak_q35_model* m, const Shape& sh) {
         ak_set_error("qwen35: unsupported shape (needs head 256, rope 64, ssm state 128, conv 4)");
         return AK_ERR_UNSUPPORTED;
     }
-    if (static_cast<int64_t>(m->max_seq) * std::max(m->hq, m->hkv) * kHd * 2 > INT32_MAX) {
-        (void)torsion_fail(TORSION_ERR_INVALID, "qwen35: max_seq %d is too long for 32-bit cache indexing", m->max_seq);
-        return AK_ERR_INVALID;
-    }
     return AK_OK;
 }
 

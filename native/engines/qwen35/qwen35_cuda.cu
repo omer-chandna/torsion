@@ -360,8 +360,10 @@ struct ak_q35_model {
     bool glu = true;                     // prefill FFN gate + up + SiLU fused into one int8 GEMM (tunable glu_fused;
                                          // was AK_Q35_GLU=0: off)
     SnapReq snapreq{};                   // snapshots the next target pass takes (n = 0: none)
-    int qdiag = 0;                       // tunable qdiag (was AK_Q35_QDIAG): 1 = the plain int8 kernel skips the math
-                                         // (timing only), 2 = Q4_K uses the plain int8 kernel instead of the pipelined one
+    int qdiag = 0;                       // the source's AK_Q35_QDIAG: 1 = the plain int8 kernel skips the math
+                                         // (timing only), 2 = Q4_K uses the plain int8 kernel instead of the pipelined
+                                         // one. Always 0 here: a diagnostic that changes the output is not a tunable,
+                                         // so no autotuner can pick it.
     int draft_vocab = 0;                 // rows of the LM head the MTP draft scores (a prefix of the vocab; tunable
                                          // draft_vocab, was spec_run's option and AK_Q35_DRAFT_VOCAB)
     __half* w16 = nullptr;               // one matrix expanded to fp16 (prefill)
@@ -2266,8 +2268,8 @@ ak_status ensure_pf(ak_q35_model* m) {
         cublasSetMathMode(m->blas, CUBLAS_DEFAULT_MATH);
     }
     m->w16_n = wmax;  // the fp16 scratch itself is allocated on the first cuBLAS chunk (pf_gemm)
-    // qgemm_max, int8_gemm, int8_max, qdiag, mmq_short, mmq_long, glu and splitk_max come from the tunables (the
-    // source read them from the environment here).
+    // qgemm_max, int8_gemm, int8_max, mmq_short, mmq_long, glu and splitk_max come from the tunables (the source
+    // read them, and qdiag, from the environment here).
     if (!m->plan_only) cudaDeviceGetAttribute(&m->n_sm, cudaDevAttrMultiProcessorCount, m->dev);
     {  // int8 activations: the widest K of any prefill matrix (FFN down: ff, MTP eh_proj: 2 d)
         const size_t kmax = std::max<size_t>(m->ff, 2 * static_cast<size_t>(m->d));
@@ -2844,7 +2846,6 @@ enum {
     kTPfCols,          // AK_Q35_PF_COLS
     kTMmqShort,        // AK_Q35_MMQ_SHORT
     kTMmqLong,         // AK_Q35_MMQ_LONG
-    kTQdiag,           // AK_Q35_QDIAG
     kTDraftVocab,      // AK_Q35_DRAFT_VOCAB / spec_run's draft_vocab
     kTCount
 };
@@ -2863,7 +2864,6 @@ const torsion_tunable kTunables[kTCount] = {
     {"pf_cols", 0, kPfMin + 1, 4096, kPfCols, nullptr},
     {"mmq_short", 0, 0, 2, 0, nullptr},
     {"mmq_long", 0, 0, 2, 2, nullptr},
-    {"qdiag", 0, 0, 2, 0, nullptr},
     {"draft_vocab", 0, 1, 1 << 30, 65536, nullptr},
 };
 
@@ -2897,7 +2897,6 @@ void apply_tunables(ak_q35_model* m, const std::array<int32_t, kTCount>& t) {
     m->pf_cols = t[kTPfCols];
     m->mmq_short = t[kTMmqShort];
     m->mmq_long = t[kTMmqLong];
-    m->qdiag = t[kTQdiag];
 }
 
 // ------------------------------------------------------------------------------------------------

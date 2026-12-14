@@ -202,32 +202,49 @@ fn descriptor_lists_qwen35_and_its_tunables() {
     assert_eq!(desc.backend(), "cuda");
     assert_eq!(desc.architectures(), vec!["qwen35".to_string()]);
     assert_eq!(desc.min_compute(), 80);
-    let t = desc.tunables();
-    let get = |name: &str| {
-        t.iter()
-            .find(|x| x.name == name)
-            .unwrap_or_else(|| panic!("no tunable {name}"))
-    };
-    for (name, default) in [
-        ("prefill_batched", 1),
-        ("int8", 1),
-        ("glu_fused", 1),
-        ("kv8", 0),
-    ] {
-        assert_eq!(get(name).kind, TunableKind::Bool, "{name}");
-        assert_eq!(get(name).default, default, "{name}");
-    }
-    let attn = get("attn");
+    // The exact list, in order: an autotuner may set any of these, so nothing that changes the output
+    // (the source's qdiag diagnostic) may appear here.
+    let tunables = desc.tunables();
+    let got: Vec<(&str, i32)> = tunables
+        .iter()
+        .map(|t| (t.name.as_str(), t.default))
+        .collect();
     assert_eq!(
-        attn.kind,
+        got,
+        [
+            ("prefill_batched", 1),
+            ("attn", 2),
+            ("qgemm_max_cols", 768),
+            ("int8", 1),
+            ("int8_max_cols", 1 << 30),
+            ("splitk_max", 4),
+            ("glu_fused", 1),
+            ("kv8", 0),
+            ("pf_cols", 1024),
+            ("mmq_short", 0),
+            ("mmq_long", 2),
+            ("draft_vocab", 65536),
+        ]
+    );
+    let kind = |name: &str| &tunables.iter().find(|x| x.name == name).unwrap().kind;
+    for name in ["prefill_batched", "int8", "glu_fused", "kv8"] {
+        assert_eq!(*kind(name), TunableKind::Bool, "{name}");
+    }
+    assert_eq!(
+        *kind("attn"),
         TunableKind::Enum(vec!["scalar".into(), "mma".into(), "mma2".into()])
     );
-    assert_eq!(attn.default, 2);
-    for name in ["qgemm_max_cols", "int8_max_cols", "splitk_max"] {
-        assert_eq!(get(name).kind, TunableKind::Int, "{name}");
+    for name in [
+        "qgemm_max_cols",
+        "int8_max_cols",
+        "splitk_max",
+        "pf_cols",
+        "mmq_short",
+        "mmq_long",
+        "draft_vocab",
+    ] {
+        assert_eq!(*kind(name), TunableKind::Int, "{name}");
     }
-    assert_eq!(get("qgemm_max_cols").default, 768);
-    assert_eq!(get("splitk_max").default, 4);
 }
 
 #[test]

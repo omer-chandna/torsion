@@ -2995,6 +2995,12 @@ struct torsion_engine {
 
 namespace {
 
+// Forget what slot `s` holds (its device memory stays allocated).
+void drop(torsion_engine* e, int s) {
+    e->slot[s].clear();
+    e->used[s] = false;
+}
+
 // A pass failed partway: the state no longer describes any sequence, and only a prefill from 0 starts over.
 torsion_status lost(torsion_engine* e, ak_status st) {
     e->ready = false;
@@ -3220,6 +3226,10 @@ torsion_status q_prefill(torsion_engine* e, const int32_t* tokens, int32_t n, in
             }
         }
         if (torsion_status s = use_device(e)) return s;
+        // The pass writes each target slot when it reaches the slot's position, so a failure later in the pass can
+        // leave a slot holding new state under its old record, which restore would then trust. Forget the targets
+        // now and record them only after the whole pass succeeds.
+        for (const auto& ps : sv) drop(e, ps.second);
         ak_status st = AK_OK;
         if (start == 0) {
             st = reset(m);
@@ -3455,6 +3465,7 @@ torsion_status q_snapshot(torsion_engine* e, int32_t slot) {
         if (torsion_status s = use_device(e)) return s;
         ak_status st = snap_ensure(e->m, slot);  // a failed allocation leaves the sequence intact
         if (st != AK_OK) return st;
+        drop(e, slot);  // a copy that fails partway leaves the slot half written: record it only once it succeeds
         st = flush(e);
         if (st == AK_OK) st = snap_copy(e->m, slot, true);
         if (st != AK_OK) return lost(e, st);
@@ -3493,8 +3504,7 @@ torsion_status q_restore(torsion_engine* e, int32_t slot) {
 torsion_status q_drop_slot(torsion_engine* e, int32_t slot) {
     if (!e) return torsion_fail(TORSION_ERR_INVALID, "drop_slot: NULL engine");
     if (torsion_status s = check_slot(slot, "drop_slot")) return s;
-    e->slot[slot].clear();
-    e->used[slot] = false;
+    drop(e, slot);
     return TORSION_OK;
 }
 

@@ -16,7 +16,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use sha2::{Digest, Sha256};
 use torsion_sys::engine::{
-    Engine, EngineDesc, NativeEngine, RoundIn, RoundKind, RoundOut, Status, TunableKind,
+    Engine, EngineDesc, NativeEngine, RoundIn, RoundKind, RoundOut, Snap, Status, TunableKind,
 };
 use torsion_sys::plugin::CudaPlugin;
 
@@ -346,6 +346,40 @@ fn greedy_matches_reference() {
             task.name
         );
     }
+}
+
+/// A snapshot taken inside a prefill pass restores to its prefix: prefilling the rest from there gives
+/// the reference's greedy tokens. (The slot is recorded only once the whole pass has succeeded.)
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN35_GGUF"]
+fn prefill_snapshot_restores_its_prefix() {
+    let _gpu = gpu();
+    let r = reference();
+    let task = r.task("refactor");
+    let desc = qwen35();
+    let mut e = create(&desc, &[]);
+    let n = task.prompt.len();
+    let half = n / 2;
+    let greedy_from = |e: &mut NativeEngine, first: i32| {
+        let mut got = vec![first];
+        for pos in n..n + 7 {
+            got.push(e.forward(&[*got.last().unwrap()], pos).expect("forward")[0]);
+        }
+        got
+    };
+    let pf = e
+        .prefill(&task.prompt, 0, &[Snap { pos: half, slot: 2 }], false)
+        .expect("prefill with an in-pass snapshot");
+    assert_eq!(greedy_from(&mut e, pf.first), task.greedy[..8]);
+    // A prefill refused before it runs leaves the slot it targets as it was.
+    let bad = [Snap { pos: half, slot: 2 }, Snap { pos: half, slot: 3 }];
+    let err = e.prefill(&task.prompt, 0, &bad, false).unwrap_err();
+    assert_eq!(err.status, Status::Invalid, "{err}");
+    e.restore(2).expect("restore the in-pass snapshot");
+    let again = e
+        .prefill(&task.prompt, half, &[], false)
+        .expect("prefill the rest from the snapshot");
+    assert_eq!(greedy_from(&mut e, again.first), task.greedy[..8]);
 }
 
 /// One instance (two 9B instances do not fit in 8 GB): a round's targets must equal a plain forward over

@@ -130,6 +130,7 @@ struct File {
 
 struct Rd {
     std::ifstream in;
+    int depth = 0;  // array nesting (bounded, so a crafted header cannot exhaust the stack)
     template <class T>
     T get() {
         T v{};
@@ -163,7 +164,9 @@ struct Rd {
                 const uint64_t n = get<uint64_t>();
                 double dd;
                 std::string ss;
+                if (++depth > 4) in.setstate(std::ios::failbit);
                 for (uint64_t i = 0; i < n && in; ++i) value(et, &dd, &ss);
+                --depth;
                 return 0;
             }
             case 10: *d = static_cast<double>(get<uint64_t>()); return 1;
@@ -2566,14 +2569,15 @@ void read_config(ak_q35_model* m, const File& f, int max_seq, Shape* sh) {
         auto it = f.num.find(arch + "." + key);
         return it == f.num.end() ? fb : it->second;
     };
-    // integers out of range read as -1 (the source cast the double directly)
+    // Sizes outside 0..2^20 read as -1, which the shape check refuses (the source cast the double directly, so a
+    // corrupt header could overflow the int products below).
     auto inum = [&](const char* key, double fb) {
         const double v = num(key, fb);
-        return v >= -1e9 && v <= 1e9 ? static_cast<int>(v) : -1;
+        return v >= 0 && v <= (1 << 20) ? static_cast<int>(v) : -1;
     };
     const int blocks = inum("block_count", 0);
     const int nextn = inum("nextn_predict_layers", 0);
-    m->n_layers = blocks - nextn;
+    m->n_layers = blocks >= 0 && nextn >= 0 ? blocks - nextn : -1;
     m->d = inum("embedding_length", 0);
     m->ff = inum("feed_forward_length", 0);
     m->hq = inum("attention.head_count", 0);
@@ -2589,7 +2593,8 @@ void read_config(ak_q35_model* m, const File& f, int max_seq, Shape* sh) {
     m->d_inner = inum("ssm.inner_size", 0);
     sh->conv_k = inum("ssm.conv_kernel", 0);
     sh->interval = inum("full_attention_interval", 4);
-    m->conv_ch = 2 * m->hk * sh->d_state + m->d_inner;
+    const int64_t conv_ch = 2 * static_cast<int64_t>(m->hk) * sh->d_state + m->d_inner;
+    m->conv_ch = conv_ch <= (1 << 24) ? static_cast<int>(conv_ch) : -1;
     m->max_seq = max_seq;
     m->n_split = split_count(m->max_seq);
     auto te = f.tensors.find("token_embd.weight");

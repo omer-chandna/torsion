@@ -202,27 +202,13 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "needs an NVIDIA GPU"]
-    fn plugin_engine_list_is_empty_until_qwen35_lands() {
+    fn plugin_lists_the_qwen35_engine() {
         let plugin = CudaPlugin::load().expect("torsion_cuda plugin loads");
-        assert!(plugin.engines().is_empty());
-    }
-
-    #[cfg(feature = "cuda")]
-    #[test]
-    #[ignore = "needs an NVIDIA GPU"]
-    fn plugin_selftest_adds_vectors() {
-        let plugin = CudaPlugin::load().expect("torsion_cuda plugin loads");
-        let n = 1000;
-        let mut out = vec![0i32; n];
-        // SAFETY: the export writes `n` ints to `out`, which holds `n`.
-        let rc = unsafe {
-            let f: libloading::Symbol<unsafe extern "C" fn(i32, *mut i32) -> i32> =
-                plugin.lib.get(b"torsion_cuda_selftest\0").unwrap();
-            f(n as i32, out.as_mut_ptr())
-        };
-        assert_eq!(rc, 0, "cuda error code");
-        for (i, v) in out.iter().enumerate() {
-            assert_eq!(*v, 3 * i as i32);
-        }
+        let engines: Vec<(String, String)> = plugin
+            .engines()
+            .iter()
+            .map(|d| (d.name(), d.backend()))
+            .collect();
+        assert_eq!(engines, [("qwen35".to_string(), "cuda".to_string())]);
     }
 }

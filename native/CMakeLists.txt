@@ -33,14 +33,22 @@ if(TORSION_CUDA)
   find_package(CUDAToolkit 12.8 REQUIRED)
 
   # core/error.cpp gives the plugin its own torsion_last_error (exported: TORSION_BUILDING_PLUGIN).
-  add_library(torsion_cuda SHARED cuda/plugin.cu core/error.cpp)
-  target_include_directories(torsion_cuda PRIVATE include)
+  add_library(torsion_cuda SHARED cuda/plugin.cu engines/qwen35/qwen35_cuda.cu core/error.cpp)
+  target_include_directories(torsion_cuda PRIVATE include cuda)
   target_compile_definitions(torsion_cuda PRIVATE TORSION_BUILDING_PLUGIN)
-  target_compile_options(torsion_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
+  # nvcc flags of the port source (qwen-coder-kernel 8461273, CMakeLists.txt): the CMake defaults of its Release
+  # build (MSVC: -Xcompiler="-O2 -Ob2" -DNDEBUG; nvcc optimizes device code at -O3 by default) plus
+  #   --generate-line-info -Xcompiler=/EHsc
+  # and no separable compilation. Cargo's debug builds use RelWithDebInfo, which changes only host flags
+  # (-Zi -O2 -Ob1 / -O2 -g), so device code is the same in both profiles.
+  target_compile_options(torsion_cuda PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--generate-line-info>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/EHsc>)
   target_link_libraries(torsion_cuda PRIVATE CUDA::cudart_static CUDA::cublas)
   set_target_properties(torsion_cuda PROPERTIES
     CUDA_VISIBILITY_PRESET hidden
-    CXX_VISIBILITY_PRESET hidden)
+    CXX_VISIBILITY_PRESET hidden
+    CUDA_SEPARABLE_COMPILATION OFF)
 
   install(TARGETS torsion_cuda RUNTIME DESTINATION bin LIBRARY DESTINATION lib)
 endif()

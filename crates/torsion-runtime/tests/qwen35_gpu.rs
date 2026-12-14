@@ -380,18 +380,15 @@ fn first_diff<T: PartialEq>(a: &[T], b: &[T]) -> Option<usize> {
 }
 
 /// A restored prefix plus the suffix prefill gives the same bits as one pass over the whole
-/// prompt, which Ruling P22 names as a risk: the batched prefill chooses its GEMM kernels by chunk
-/// length. The fresh run takes the snapshots the cached run's two turns took, so the chunks split
-/// at the same places. Compares the first-token logits bitwise and the tokens.
+/// prompt, which the batched prefill puts at risk: it chooses its GEMM kernels by chunk length. The
+/// baseline is truly fresh: a new engine and a new cache fed only turn 2's ids, so it splits at
+/// turn 2's own snapshot points, not at the ones turn 1 added. Compares the first-token logits bitwise and the tokens.
 #[test]
 #[ignore = "needs an NVIDIA GPU and TORSION_QWEN35_GGUF"]
 fn prefix_restore_equals_fresh() {
     let _gpu = gpu();
     let c = chat();
     let (p1, p2) = (points(&c, &c.turn1), points(&c, &c.turn2));
-    let mut union: Vec<usize> = p1.iter().chain(&p2).copied().collect();
-    union.sort_unstable();
-    union.dedup();
     let n = 128;
     let reused = {
         let mut e = create();
@@ -399,7 +396,7 @@ fn prefix_restore_equals_fresh() {
     };
     let fresh = {
         let mut e = create();
-        two_turns(&mut e, &c, &union, false, n)
+        two_turns(&mut e, &c, &p2, false, n)
     };
     println!(
         "turn 1 {} ids, turn 2 {} ids; points {:?} then {:?}; restored at {}",

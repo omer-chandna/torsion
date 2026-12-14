@@ -195,6 +195,7 @@ fn write_header(path: &Path, meta: &[(&str, Meta)], tensors: &[(&str, &[u64], u3
 }
 
 const GGML_F32: u32 = 0;
+const GGML_Q8_0: u32 = 8;
 const GGML_Q4_K: u32 = 12;
 
 type TensorSpec<'a> = (&'a str, &'a [u64], u32);
@@ -639,4 +640,58 @@ fn rejects_bad_alignment() {
     }
     desc.vram_bytes(&good, MAX_SEQ, &[])
         .expect("the plugin still works afterwards");
+}
+
+/// The embedding table's row width must be embedding_length: k_embed addresses rows by it, so a
+/// narrower table would read past the host buffer.
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn rejects_embedding_shape_mismatch() {
+    let _gpu = gpu();
+    let desc = qwen35();
+    let dir = tempfile::tempdir().unwrap();
+    let cases: [(&str, TensorSpec); 2] = [
+        ("narrow", ("token_embd.weight", &[128, 1024], GGML_Q8_0)),
+        ("wide", ("token_embd.weight", &[512, 1024], GGML_Q4_K)),
+    ];
+    for (name, table) in cases {
+        let path = dir.path().join(format!("embd-{name}.gguf"));
+        write_tiny_qwen35(&path, &[], &[table]);
+        let errs = [
+            desc.vram_bytes(&path, MAX_SEQ, &[]).unwrap_err(),
+            desc.create(&path, MAX_SEQ, &[]).unwrap_err(),
+        ];
+        for err in errs {
+            assert_eq!(err.status, Status::Invalid, "{name}: {err}");
+            assert!(err.message.contains("token_embd"), "{name}: {err}");
+        }
+    }
+    // The fixture with a matching table plans, and create gets as far as the (absent) tensor data:
+    // the plugin still works afterwards.
+    let good = dir.path().join("embd-256.gguf");
+    write_tiny_qwen35(&good, &[], &[]);
+    desc.vram_bytes(&good, MAX_SEQ, &[])
+        .expect("the matching fixture plans");
+    let err = desc.create(&good, MAX_SEQ, &[]).unwrap_err();
+    assert_eq!(err.status, Status::Io, "{err}");
+}
+
+/// A matrix whose width differs from the header's by a multiple of 2^32 is refused, not taken for
+/// the expected shape.
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn rejects_matrix_shape_mismatch() {
+    let _gpu = gpu();
+    let desc = qwen35();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ffn-up-wrapped.gguf");
+    let wide = 256 + (1u64 << 32);
+    write_tiny_qwen35(
+        &path,
+        &[],
+        &[("blk.0.ffn_up.weight", &[wide, 256], GGML_Q4_K)],
+    );
+    let err = desc.vram_bytes(&path, MAX_SEQ, &[]).unwrap_err();
+    assert_eq!(err.status, Status::Invalid, "{err}");
+    assert!(err.message.contains("ffn_up"), "{err}");
 }

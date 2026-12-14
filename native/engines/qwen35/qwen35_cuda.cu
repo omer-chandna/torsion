@@ -2398,7 +2398,10 @@ struct Loader {
             ak_set_error(("qwen35: missing tensor " + name).c_str());
             return AK_ERR_INVALID;
         }
-        if (t->dims.size() != 2 || static_cast<int>(t->dims[0]) != K || static_cast<int>(t->dims[1]) != rows) {
+        // Compared as 64-bit: the source cast the dims to int, so a width off by a multiple of 2^32 passed.
+        const bool same = t->dims.size() == 2 && t->dims[0] == static_cast<uint64_t>(K) &&
+                          t->dims[1] == static_cast<uint64_t>(rows);
+        if (!same) {
             ak_set_error(("qwen35: unexpected shape for " + name).c_str());
             return AK_ERR_INVALID;
         }
@@ -2644,6 +2647,12 @@ ak_status load(ak_q35_model* m, const char* path, const File& f, int interval) {
 
     // Embedding table: pinned host memory mapped into the device address space.
     const Tensor* te = &f.tensors.at("token_embd.weight");
+    if (st == AK_OK && (te->dims.size() != 2 || te->dims[0] != static_cast<uint64_t>(m->d))) {
+        // k_embed addresses rows by d: a narrower table would read past the host buffer.
+        st = torsion_fail(TORSION_ERR_INVALID,
+                          "qwen35: token_embd.weight rows are %llu wide, but embedding_length is %d",
+                          static_cast<unsigned long long>(te->dims.empty() ? 0 : te->dims[0]), m->d);
+    }
     if (st == AK_OK) {
         m->embd_type = qcode(te->type);
         const size_t eb = tensor_bytes(*te);

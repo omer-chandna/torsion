@@ -42,38 +42,40 @@ the model or datacenter GPUs.
 
 Measured on the author's machine (RTX 4060 8 GB on PCIe 4.0 x8, Ryzen 5 7600X, 32 GB DDR5, Samsung 980 PRO NVMe):
 
-- **Qwen4 35B-A3B at Q6_K: ≥ 75 tok/s** decode on the coding decode benchmark (the six prompts of
+- **Qwen4 35B-A3B at Q4_K_M: ≥ 75 tok/s** decode on the coding decode benchmark (the six prompts of
   qwen-coder-kernel's `benchmarks/decode_bench.py`, 256 tokens each) with speculative decoding, output
   token-identical to Torsion's own greedy decode. Measured as the geometric mean over the six prompts (the
   aggregate qwen-coder-kernel's draft-policy work used), per-prompt numbers reported, at `--ctx 32768` with the fp16
   KV cache, using the chat template's default mode (thinking on or off as the template defaults; if the template
-  has a toggle, both are reported and the default-mode number is the gate). Model file: Unsloth `UD-Q6_K` (6.11).
+  has a toggle, both are reported and the default-mode number is the gate). Model file: Unsloth `UD-Q4_K_M` (6.11).
 - **Faster than everything else on the same machine and model file** (author's goal: "blow everything else out of
   the water"): decode tok/s on the coding benchmark and agent-turn latency both beat llama.cpp's best configuration
   (sweeps of `--n-cpu-moe N` / `-ot` expert offload, with its own MTP / speculative decoding enabled where
   supported) and Magnitude (if it runs this model on Windows or Linux with NVIDIA).
-- **Agent turns, Qwen4 35B-A3B at Q6_K** (agent-session replay, 32K context): first turn with a 6K-token prompt
+- **Agent turns, Qwen4 35B-A3B at Q4_K_M** (agent-session replay, 32K context): first turn with a 6K-token prompt
   ≤ 6 s; follow-up turns ≤ 0.5 s for ≤ 150 new tokens and ≤ 1 s for ≤ 750. Floor: follow-ups touch nearly every
-  expert, so the SSD-resident share (~2 GB, ~0.3 s at 6.5 GB/s) is read each turn, overlapped with CPU compute of
-  RAM-resident experts (~0.35 s).
+  expert. The 20.7 GB of Q4 experts fit in VRAM + RAM once ~18 GB of RAM is free for them; any SSD-resident share
+  is read each turn (~0.15 s per GB at 6.5 GB/s), overlapped with CPU compute of RAM-resident experts.
 - **v1.0 ships only when every criterion here is met.** If measurements show a gap, more optimization work is
   pulled in (see M6) rather than lowering the bar.
 - **`qwen35` engine within 3% of qwen-coder-kernel** on its own benchmarks, same logits hash for the same build
   flags.
 - **Greedy output matches llama.cpp** for the first 64 tokens on 6 of 6 benchmark prompts, both engines (same check
   as `benchmarks/llama_match.py`).
-- **Context, Qwen4 35B-A3B at Q6_K** (my proposal): ≥ 256K usable context on the author's machine, with decode at
+- **Context, Qwen4 35B-A3B at Q4_K_M** (my proposal): ≥ 256K usable context on the author's machine, with decode at
   256K no more than 15% slower than at 32K, and the KV quality suite (§7) passing in the default KV mode.
 - OpenCode completes a multi-step agent task against `torsion serve` with tool calls.
 
-Q6_K is the target every criterion is judged on (author's decision). The same benchmark suites also run on
-Unsloth `UD-Q5_K_M` and `UD-Q4_K_M` and are reported next to Q6_K (not gated), so `recommend` and the docs show the
+Q4_K_M is the target every criterion is judged on (author's decision, 2026-12-14: it was Q6_K, and was moved to
+the quantization level of the 9B the M2 port is measured on). The same benchmark suites also run on Unsloth
+`UD-Q6_K` and `UD-Q5_K_M` and are reported next to Q4_K_M (not gated), so `recommend` and the docs show the
 measured speed / latency / fit trade-off between quants on the author's machine.
 
 Back-of-envelope behind the 75 tok/s target (to be replaced by measurement): per token Qwen4 reads ~2.3 GB of
-non-expert weights (mostly Q8_0 in the Unsloth file; VRAM, ~10 ms) plus 8 routed experts × 40 layers × ~2.4 MB ≈
-0.8 GB of expert weights (25.3 GB of experts in total), of which only ~3 GB (~12% of all experts) can be cached in
-VRAM. Plain greedy is therefore expected to top out at
+non-expert weights (mostly Q8_0 in the Unsloth file; VRAM, ~10 ms) plus 8 routed experts × 40 layers × ~2 MB ≈
+0.65 GB of expert weights (20.7 GB of experts in total at `UD-Q4_K_M`, which keeps some experts above 4 bits), of
+which only ~3 GB (~15% of all experts) can be cached in VRAM. llama.cpp's best on this file is 31.5 tok/s
+(`docs/perf/2026-12-14-baselines.md`; 27.9 at Q6_K). Plain greedy is therefore expected to top out at
 ~35-50 tok/s; reaching 75 requires speculative decoding amortizing the non-expert read across verified columns and
 code-heavy prompts reusing experts across columns.
 
@@ -281,7 +283,8 @@ Rules:
 4. Remaining RAM holds the next most-used experts (pinned, so copies are DMA). The rest stay on SSD.
    **Tiers are exclusive** (my call): an expert cached in VRAM does not also occupy RAM. Promoting an expert to VRAM
    swaps the evicted one back into the freed RAM slot (a device→host copy, never an SSD write). On the author's
-   machine this keeps ~23 of 25.3 GB of Q6 experts in VRAM + RAM, leaving ~2 GB on SSD.
+   machine this keeps all 20.7 GB of Q4 experts in VRAM + RAM once ~18 GB of RAM is free for them (about 15 GB was
+   on 2026-12-14); Q6's 26.1 GB always leaves several GB on SSD.
    Risk for the builder to measure early: very large pinned allocations on Windows (WDDM); fall back to a pinned
    staging ring + pageable RAM tier if pinning 20 GB fails or slows the system.
 5. Usage profile: recorded during autotune by running a calibration set (the coding suite + a prose set) and
@@ -473,6 +476,9 @@ header (2026-12-12):
   (8 per token) + 1 shared, expert FFN 512, vocab 248,320, max positions 1M, partial RoPE (64 of 256 dims,
   M-RoPE sections [11, 11, 10]).
 - Kernels needed: Q5_K, Q6_K, Q8_0, BF16 and F32 weights (the qwen35 engine has Q4_K / Q6_K / Q8_0).
+- The gated file is now `UD-Q4_K_M` (35.2 GB in two shards: 2.6 GB dense weights, 20.7 GB of experts, the n-gram
+  table at 11.9 GB). Its per-layer expert tensor types are read from its header at the start of M3 and added to the
+  kernel list; the engine must run both files.
 
 New relative to qwen35, each needing a reference implementation + parity tests:
 
@@ -528,7 +534,7 @@ catalog uses Unsloth's files by default and lists `ggml-org/Qwen4-35B-A3B-GGUF` 
 | M1 | Hardware + catalog | `torsion hw`, `recommend` (with estimator), `pull`, local GGUF discovery, GGUF parser + tests |
 | M2 | Engine ABI + `qwen35/cuda` + server | port lands; numbers within 3% of qwen-coder-kernel; OpenCode works against `torsion serve` |
 | M3 | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers | greedy matches llama.cpp 64 tokens on 6/6; GPU-only expert streaming from pinned RAM |
-| M4 | SSD tier + 2-layer lookahead | Q6_K runs on the 8 GB card; per-layer hit rates reported; fitted correction evaluated |
+| M4 | SSD tier + 2-layer lookahead | Q4_K_M and Q6_K run on the 8 GB card; per-layer hit rates reported; fitted correction evaluated |
 | M5 | Hybrid CPU expert compute + autotuner | AVX-512/AVX2 expert kernels bit-identical to GPU; autotuner chooses compute location |
 | M6 | Speculative decoding, prefix cache, compressed + tiered KV (6.8) on qwen4exp, then the performance push | every success criterion in §2 met; **v1.0 release** |
 

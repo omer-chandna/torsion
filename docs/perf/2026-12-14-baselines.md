@@ -3,8 +3,9 @@
 Before Torsion generates a token, these are the numbers it is measured against:
 
 - **Qwen3.8 9B (`qwen35`):** qwen-coder-kernel's numbers, which the M2 port must match within 3%.
-- **Qwen4 35B-A3B at Q6_K:** llama.cpp's best configuration, which v1.0 must beat (spec §2).
-- **Qwen4 35B-A3B at Q4_K_M:** the same model at the 9B's quantization level, for comparison.
+- **Qwen4 35B-A3B at Q4_K_M:** llama.cpp's best configuration, which v1.0 must beat (spec §2). The target was
+  Q6_K when these runs began and moved to Q4_K_M the same day, to match the 9B's quantization level.
+- **Qwen4 35B-A3B at Q6_K:** reported next to Q4_K_M, not gated.
 
 **Machine:**
 - NVIDIA GeForce RTX 4060 8 GB, driver 621.40, on an ASRock A620I Lightning WiFi (BIOS 1.28).
@@ -187,7 +188,7 @@ of the page cache):
 
 ### Summary: the bar for Torsion on this machine
 
-| | llama.cpp b13259, best configuration | Torsion v1.0 target (spec §2) |
+| | llama.cpp b13259, best configuration | Torsion v1.0 target (spec §2, now judged at Q4_K_M) |
 |---|---:|---:|
 | Decode, coding benchmark, geomean (thinking on) | **27.9 tok/s** (greedy, `--n-cpu-moe 35`) | ≥ 75 tok/s |
 | Decode, thinking off | 27.6 tok/s | reported |
@@ -249,7 +250,7 @@ Same benchmark and llama.cpp build (b13259), on `qwen4-35b-a3b:q4_k_m` from the 
 |---|---:|---:|
 | llama.cpp, greedy | 44.8 (5d4c8ee, `llama-completion`) | 31.5 (b13259, `llama-server`) |
 | llama.cpp, best speculative | 80.6 (MTP + n-gram) | 28.8 (MTP + n-gram) |
-| qwen-coder-kernel / Torsion target | 146.0 (M2 must match) | ≥ 75 (spec §2, set for Q6_K) |
+| qwen-coder-kernel / Torsion target | 146.0 (M2 must match) | ≥ 75 (spec §2) |
 
 Qwen4 reads 3B active parameters per token against the 9B's 9B, so with every weight in VRAM it would be the faster
 model. On this card, 35 of its 40 expert layers sit in RAM, so llama.cpp runs it at 70% of the 9B's greedy speed.

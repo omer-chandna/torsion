@@ -99,6 +99,7 @@ typedef struct torsion_engine_desc {
     int32_t min_compute;
     const torsion_tunable *tunables;
     int32_t n_tunables;
+    /* tunables: one value per entry of `tunables` above, or NULL for the defaults. */
     torsion_status (*vram_bytes)(const char *gguf, int32_t max_seq, const int32_t *tunables, uint64_t *out);
     torsion_status (*create)(const char *gguf, int32_t max_seq, const int32_t *tunables,
                              torsion_engine **out, torsion_model_info *info);

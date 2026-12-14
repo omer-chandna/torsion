@@ -306,3 +306,20 @@ fn round_without_commit_is_invalid() {
     e.commit(1).unwrap();
     e.round(&mtp_round(out.target[0], 2)).unwrap();
 }
+
+/// A tunables slice must hold one value per tunable (or none, for the defaults): the engine reads
+/// as many values as it declares.
+#[test]
+fn tunables_of_the_wrong_length_are_refused() {
+    let desc = toy_desc();
+    assert!(desc.tunables().is_empty());
+    let Err(err) = desc.create(Path::new("toy.gguf"), 256, &[1]) else {
+        panic!("one value for no tunables is refused");
+    };
+    assert_eq!(err.status, Status::Invalid);
+    assert!(err.message.contains("tunable"), "{err}");
+    let err = desc
+        .vram_bytes(Path::new("toy.gguf"), 256, &[1, 2])
+        .unwrap_err();
+    assert_eq!(err.status, Status::Invalid);
+}

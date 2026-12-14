@@ -418,7 +418,25 @@ impl EngineDesc {
         }
     }
 
-    /// VRAM the engine would need for this model and context length.
+    /// `tunables` as the engine reads them: NULL (empty: the defaults) or one value per
+    /// tunable. Any other length is refused here, because the engine would read past it.
+    fn tunables_ptr(&self, tunables: &[i32]) -> Result<*const i32, EngineError> {
+        let n = self.d().n_tunables.max(0) as usize;
+        if !tunables.is_empty() && tunables.len() != n {
+            return Err(EngineError::host(
+                Status::Invalid,
+                format!(
+                    "{} tunable values for engine {}, which has {n} tunables",
+                    tunables.len(),
+                    self.name()
+                ),
+            ));
+        }
+        Ok(slice_ptr(tunables))
+    }
+
+    /// VRAM the engine would need for this model and context length. `tunables` holds one
+    /// value per [`EngineDesc::tunables`] entry, or nothing for the defaults.
     pub fn vram_bytes(
         &self,
         gguf: &Path,
@@ -427,16 +445,17 @@ impl EngineDesc {
     ) -> Result<u64, EngineError> {
         let path = c_path(gguf)?;
         let max_seq = to_i32(max_seq, "max_seq")?;
+        let tunables = self.tunables_ptr(tunables)?;
         let mut out = 0u64;
-        // SAFETY: `path` is NUL-terminated, `tunables` is a valid slice (or empty, passed as
-        // NULL) and `out` is a valid u64.
-        let st =
-            unsafe { (self.d().vram_bytes)(path.as_ptr(), max_seq, slice_ptr(tunables), &mut out) };
+        // SAFETY: `path` is NUL-terminated, `tunables` is NULL or holds one value per tunable
+        // (`tunables_ptr`) and `out` is a valid u64.
+        let st = unsafe { (self.d().vram_bytes)(path.as_ptr(), max_seq, tunables, &mut out) };
         self.check(st)?;
         Ok(out)
     }
 
-    /// Loads `gguf` and creates an engine with room for `max_seq` positions.
+    /// Loads `gguf` and creates an engine with room for `max_seq` positions. `tunables` as in
+    /// [`EngineDesc::vram_bytes`].
     pub fn create(
         &self,
         gguf: &Path,
@@ -445,18 +464,12 @@ impl EngineDesc {
     ) -> Result<NativeEngine, EngineError> {
         let path = c_path(gguf)?;
         let max_seq = to_i32(max_seq, "max_seq")?;
+        let tunables = self.tunables_ptr(tunables)?;
         let mut raw: *mut RawEngine = ptr::null_mut();
         let mut info = RawModelInfo::default();
         // SAFETY: arguments as in `vram_bytes`; `raw` and `info` are valid out-parameters.
-        let st = unsafe {
-            (self.d().create)(
-                path.as_ptr(),
-                max_seq,
-                slice_ptr(tunables),
-                &mut raw,
-                &mut info,
-            )
-        };
+        let st =
+            unsafe { (self.d().create)(path.as_ptr(), max_seq, tunables, &mut raw, &mut info) };
         self.check(st)?;
         if raw.is_null() {
             return Err(EngineError::host(

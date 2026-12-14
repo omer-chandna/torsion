@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use torsion_runtime::policy::DRAFT_VOCAB;
-use torsion_runtime::{Finish, GenOutput, GenRequest, generate};
+use torsion_runtime::{Finish, GenOutput, GenRequest, RuntimeError, generate};
 use torsion_sys::engine::{EngineDesc, NativeEngine};
 use torsion_sys::plugin::CudaPlugin;
 
@@ -59,6 +59,10 @@ fn qwen35() -> EngineDesc {
 
 /// An engine with the default tunables, as qwen-coder-kernel's benchmark ran.
 fn create() -> NativeEngine {
+    create_with(MAX_SEQ)
+}
+
+fn create_with(max_seq: usize) -> NativeEngine {
     let desc = qwen35();
     let draft_vocab = desc
         .tunables()
@@ -66,7 +70,7 @@ fn create() -> NativeEngine {
         .find(|t| t.name == "draft_vocab")
         .expect("qwen35 has a draft_vocab tunable");
     assert_eq!(draft_vocab.default, DRAFT_VOCAB, "the policy's draft vocab");
-    desc.create(&model_path(), MAX_SEQ, &[])
+    desc.create(&model_path(), max_seq, &[])
         .expect("qwen35 engine creates")
 }
 
@@ -141,6 +145,41 @@ fn spec_matches_reference_tokens() {
         assert_eq!(out.tokens.len(), task.greedy.len(), "task {}", task.name);
         println!("{:12} {:?}", task.name, out.stats);
     }
+}
+
+/// The prompt plus `max_new` may fill the context exactly (the last token is never fed back), and
+/// one more token is refused before the engine runs. qwen-coder-kernel kept 12 positions spare;
+/// the runtime clamps every round to the tokens left, so the engine's own round bound holds.
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN35_GGUF"]
+fn fills_the_context_exactly() {
+    let _gpu = gpu();
+    let tasks = tasks();
+    let task = tasks
+        .iter()
+        .find(|t| t.name == "refactor")
+        .expect("task refactor");
+    let max_new = 100;
+    let max_seq = task.prompt.len() + max_new;
+    let mut e = create_with(max_seq);
+    let out = run(&mut e, &task.prompt, max_new);
+    assert_eq!(out.finish, Finish::Length);
+    assert_eq!(out.tokens, task.greedy[..max_new]);
+    let req = GenRequest {
+        prompt: &task.prompt,
+        max_new: max_new + 1,
+        stop: &[],
+        reuse: None,
+    };
+    let err = generate(&mut e, &req, &mut |_| ControlFlow::Continue(()));
+    assert_eq!(
+        err,
+        Err(RuntimeError::ContextLength {
+            prompt: task.prompt.len(),
+            max_new: max_new + 1,
+            max_seq
+        })
+    );
 }
 
 /// Mirrors `decode_bench.py`: per task a warm-up on the first 64 prompt tokens, then the best of two

@@ -197,6 +197,7 @@ const GGML_Q4_K: u32 = 12;
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn descriptor_lists_qwen35_and_its_tunables() {
+    let _gpu = gpu();
     let desc = qwen35();
     assert_eq!(desc.backend(), "cuda");
     assert_eq!(desc.architectures(), vec!["qwen35".to_string()]);
@@ -456,6 +457,7 @@ fn refuses_model_that_does_not_fit() {
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn rejects_foreign_architecture() {
+    let _gpu = gpu();
     let desc = qwen35();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("llama.gguf");
@@ -478,6 +480,7 @@ fn rejects_foreign_architecture() {
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn plugin_error_message_reaches_caller() {
+    let _gpu = gpu();
     let desc = qwen35();
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("no-such-model.gguf");

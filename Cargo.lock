@@ -1597,6 +1597,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "torsion-runtime"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "torsion-sys",
+]
+
+[[package]]
 name = "torsion-stream"
 version = "0.1.0"
 dependencies = [

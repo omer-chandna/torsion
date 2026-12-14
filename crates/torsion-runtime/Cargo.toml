@@ -1,0 +1,17 @@
+[package]
+name = "torsion-runtime"
+description = "Generation loop, speculative rounds and draft policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Builds the torsion_cuda plugin, so the GPU tests can load it (see torsion-sys).
+cuda = ["torsion-sys/cuda"]
+
+[dependencies]
+torsion-sys = { path = "../torsion-sys" }
+
+[dev-dependencies]
+serde_json = "1"

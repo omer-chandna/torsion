@@ -23,6 +23,22 @@ cargo test --workspace
 
 Tests never touch the real network.
 
+## Building with CUDA
+
+The CUDA backend is a separate plugin (`torsion_cuda.dll` / `libtorsion_cuda.so`) that the
+main binary loads at run time, so Torsion still works without CUDA. It is off by default.
+Enable it with the `cuda` cargo feature (`cargo build --features cuda`); it needs:
+
+- a CUDA toolkit 12.8 or newer with `nvcc`, CMake 3.24+ and Ninja (on Windows also the MSVC build tools);
+- `TORSION_CUDA_PATH`, the toolkit folder. Without it `CUDA_PATH` is used. The build refuses an
+  `nvcc` older than 12.8 and names the path and version it found;
+- optionally `TORSION_CUDA_ARCHS`, in CMake syntax (default `native`, the GPU in this machine).
+  CI and releases use `80-real;86-real;89-real;90-real;120-real;120-virtual`. Pre-Ampere GPUs
+  (sm_75 and older) are not built.
+
+The plugin is copied next to the `torsion` binary in `target/<profile>/`. GPU tests are `#[ignore]`d;
+run them with `cargo test --features cuda -- --ignored`. CI has a compile-only CUDA job (no GPU).
+
 ## Test hooks
 
 These environment variables exist so tests and developers can control the environment:

@@ -13,9 +13,14 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
+mod common;
+
+use common::Vocab;
 use torsion_runtime::policy::DRAFT_VOCAB;
-use torsion_runtime::{Finish, GenOutput, GenRequest, RuntimeError, generate};
-use torsion_sys::engine::{EngineDesc, NativeEngine};
+use torsion_runtime::{
+    Finish, GenOutput, GenRequest, PrefixCache, RuntimeError, generate, snap_points,
+};
+use torsion_sys::engine::{Engine, EngineDesc, NativeEngine, Prefill};
 use torsion_sys::plugin::CudaPlugin;
 
 /// The context qwen-coder-kernel's speed baseline ran at (`decode_bench.py --ctx 32768`).
@@ -242,4 +247,191 @@ fn decode_speed_close_to_qck() {
         geomean >= floor,
         "decode geomean {geomean:.1} tok/s is below {floor:.1} ({SPEED_FLOOR} x {QCK_GEOMEAN_TPS})"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prefix cache
+
+/// A two-turn chat built from ids, as the chat template renders it: task `refactor`'s prompt, the
+/// reference reply to it, and a short follow-up. The reply is rendered without its (empty) think
+/// block, as the template does once a user message follows it.
+struct Chat {
+    im_start: i32,
+    user: Vec<i32>,
+    tool_user: Vec<i32>,
+    turn1: Vec<i32>,
+    turn2: Vec<i32>,
+}
+
+fn chat() -> Chat {
+    let tasks = tasks();
+    let task = tasks
+        .iter()
+        .find(|t| t.name == "refactor")
+        .expect("task refactor");
+    let v = Vocab::load();
+    let (im_start, im_end, nl) = (v.id("<|im_start|>"), v.id("<|im_end|>"), v.id("Ċ"));
+    let (think, unthink, blank) = (v.id("<think>"), v.id("</think>"), v.id("ĊĊ"));
+    let (user, assistant) = (v.id("user"), v.id("assistant"));
+    let gen_prompt = [im_start, assistant, nl, think, blank, unthink, blank];
+    let turn1 = task.prompt.clone();
+    assert!(
+        turn1.ends_with(&gen_prompt),
+        "the prompt ends with the generation prompt"
+    );
+    let mut turn2 = turn1[..turn1.len() - 4].to_vec(); // up to `<|im_start|>assistant\n`
+    turn2.extend(&task.greedy);
+    turn2.extend([im_end, nl, im_start, user, nl]);
+    turn2.extend(v.words("Thanks now add a test"));
+    turn2.extend([im_end, nl]);
+    turn2.extend(gen_prompt);
+    Chat {
+        im_start,
+        user: vec![user],
+        tool_user: vec![user, nl, v.id("<tool_response>")],
+        turn1,
+        turn2,
+    }
+}
+
+fn points(c: &Chat, ids: &[i32]) -> Vec<usize> {
+    snap_points(ids, c.im_start, &c.user, &c.tool_user)
+}
+
+/// Plans, restores and prefills `ids` by hand (what `generate` does up to the first token), with
+/// the logits.
+fn prefill_cached(
+    e: &mut NativeEngine,
+    cache: &mut PrefixCache,
+    ids: &[i32],
+    pts: &[usize],
+) -> (usize, Prefill) {
+    let reuse = cache.plan(ids, pts);
+    if let Some(slot) = reuse.restore {
+        e.restore(slot).expect("restore");
+    }
+    let p = e
+        .prefill(ids, reuse.start, &reuse.snaps, true)
+        .expect("prefill");
+    cache.committed(ids, &reuse);
+    (reuse.start, p)
+}
+
+/// What the two-turn chat produces on one engine: the second turn's first-token logits and its
+/// tokens, through the cache and from the start.
+struct Turn2 {
+    start: usize,
+    logits: Vec<f32>,
+    first: i32,
+    tokens: Vec<i32>,
+}
+
+/// `with_cache`: turn 1 runs first and the second turn restores its snapshot. Without it the
+/// second turn runs on an empty cache, taking snapshots at `pts` (so the prefill splits at the same
+/// places as the first run's two turns did).
+fn two_turns(e: &mut NativeEngine, c: &Chat, pts: &[usize], with_cache: bool, n: usize) -> Turn2 {
+    let slots = e.info().n_snapshot_slots;
+    // A cache holding turn 1's snapshots (or nothing), on an engine that just ran turn 1.
+    let primed = |e: &mut NativeEngine| {
+        let mut cache = PrefixCache::new(slots);
+        if with_cache {
+            let r = cache
+                .generate(e, &req(&c.turn1, 8), &points(c, &c.turn1), &mut |_| {
+                    ControlFlow::Continue(())
+                })
+                .expect("turn 1");
+            assert_eq!(r.cached_tokens, 0);
+        }
+        cache
+    };
+    let mut cache = primed(e);
+    let (start, p) = prefill_cached(e, &mut cache, &c.turn2, pts);
+    // The tokens: the same two turns again, through `generate`.
+    let mut cache = primed(e);
+    let r = cache
+        .generate(
+            e,
+            &req(&c.turn2, n),
+            pts,
+            &mut |_| ControlFlow::Continue(()),
+        )
+        .expect("turn 2");
+    assert_eq!(r.cached_tokens, start);
+    assert_eq!(r.out.tokens[0], p.first);
+    Turn2 {
+        start,
+        logits: p.logits.expect("logits"),
+        first: p.first,
+        tokens: r.out.tokens,
+    }
+}
+
+fn req(prompt: &[i32], max_new: usize) -> GenRequest<'_> {
+    GenRequest {
+        prompt,
+        max_new,
+        stop: &[],
+        reuse: None,
+    }
+}
+
+fn first_diff<T: PartialEq>(a: &[T], b: &[T]) -> Option<usize> {
+    a.iter().zip(b).position(|(x, y)| x != y)
+}
+
+/// A restored prefix plus the suffix prefill gives the same bits as one pass over the whole
+/// prompt, which Ruling P22 names as a risk: the batched prefill chooses its GEMM kernels by chunk
+/// length. The fresh run takes the snapshots the cached run's two turns took, so the chunks split
+/// at the same places. Compares the first-token logits bitwise and the tokens.
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN35_GGUF"]
+fn prefix_restore_equals_fresh() {
+    let _gpu = gpu();
+    let c = chat();
+    let (p1, p2) = (points(&c, &c.turn1), points(&c, &c.turn2));
+    let mut union: Vec<usize> = p1.iter().chain(&p2).copied().collect();
+    union.sort_unstable();
+    union.dedup();
+    let n = 128;
+    let reused = {
+        let mut e = create();
+        two_turns(&mut e, &c, &p2, true, n)
+    };
+    let fresh = {
+        let mut e = create();
+        two_turns(&mut e, &c, &union, false, n)
+    };
+    println!(
+        "turn 1 {} ids, turn 2 {} ids; points {:?} then {:?}; restored at {}",
+        c.turn1.len(),
+        c.turn2.len(),
+        p1,
+        p2,
+        reused.start
+    );
+    assert!(reused.start > 0, "the follow-up restored a slot");
+    assert_eq!(fresh.start, 0);
+    let logit_diff = first_diff(
+        &reused
+            .logits
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        &fresh.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+    );
+    let max_abs = reused
+        .logits
+        .iter()
+        .zip(&fresh.logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    println!(
+        "first token {} vs {}; first differing logit {:?}, max |diff| {}",
+        reused.first, fresh.first, logit_diff, max_abs
+    );
+    let tok_diff = first_diff(&reused.tokens, &fresh.tokens);
+    println!("first differing token {tok_diff:?} of {}", n);
+    assert_eq!(logit_diff, None, "first-token logits differ bitwise");
+    assert_eq!(tok_diff, None, "the second turn's tokens differ");
+    assert_eq!(reused.tokens.len(), fresh.tokens.len());
 }

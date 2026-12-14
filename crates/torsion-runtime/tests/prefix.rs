@@ -10,7 +10,8 @@ use torsion_sys::engine::{Engine, NativeEngine, Snap, builtin_engines};
 
 mod common;
 
-use common::Vocab;
+use common::{ModelText, read_json};
+use serde_json::{Value, json};
 
 const MAX_SEQ: usize = 4096;
 
@@ -382,57 +383,45 @@ fn snap_points_pick_system_end_last_user_reply_and_generation_prompt() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The Qwen3.8 vocabulary
+// The Qwen3.8 tokenizer and chat template
 
-enum Msg {
-    User(&'static str),
-    Assistant(&'static str),
-    /// A tool result, which the template renders as a user message.
-    Tool(&'static str),
+fn tools() -> Vec<Value> {
+    vec![
+        json!({"type": "function", "function": {
+            "name": "read", "description": "Read a file",
+            "parameters": {"type": "object", "properties": {
+                "filePath": {"type": "string"}, "offset": {"type": "number"}, "limit": {"type": "integer"}},
+                "required": ["filePath"]}}}),
+        json!({"type": "function", "function": {
+            "name": "edit", "description": "Edit a file",
+            "parameters": {"type": "object", "properties": {
+                "filePath": {"type": "string"}, "oldString": {"type": "string"},
+                "newString": {"type": "string"}, "replaceAll": {"type": "boolean"}}}}}),
+        json!({"type": "function", "function": {
+            "name": "todowrite", "description": "Write todos",
+            "parameters": {"type": "object", "properties": {
+                "todos": {"type": "array", "items": {"type": "object"}}}}}}),
+    ]
 }
 
-/// Renders a chat the way the Qwen3.8 template does, as ids: assistant replies after the last user
-/// message keep their (empty) think block, earlier ones lose it, and the generation prompt closes
-/// the prompt.
-fn render(v: &Vocab, system: &str, msgs: &[Msg]) -> Vec<i32> {
-    let (im_start, im_end) = (v.id("<|im_start|>"), v.id("<|im_end|>"));
-    let nl = v.id("Ċ");
-    let (think, unthink, blank) = (v.id("<think>"), v.id("</think>"), v.id("ĊĊ"));
-    let mut out = vec![im_start, v.id("system"), nl];
-    out.extend(v.words(system));
-    out.extend([im_end, nl]);
-    let last_user = msgs.iter().rposition(|m| matches!(m, Msg::User(_)));
-    for (i, m) in msgs.iter().enumerate() {
-        match m {
-            Msg::User(t) => {
-                out.extend([im_start, v.id("user"), nl]);
-                out.extend(v.words(t));
-            }
-            Msg::Tool(t) => {
-                out.extend([im_start, v.id("user"), nl, v.id("<tool_response>"), nl]);
-                out.extend(v.words(t));
-                out.extend([nl, v.id("</tool_response>")]);
-            }
-            Msg::Assistant(t) => {
-                out.extend([im_start, v.id("assistant"), nl]);
-                if last_user.is_none_or(|l| i > l) {
-                    out.extend([think, blank, unthink, blank]);
-                }
-                out.extend(v.words(t));
-            }
-        }
-        out.extend([im_end, nl]);
-    }
-    out.extend([
-        im_start,
-        v.id("assistant"),
-        nl,
-        think,
-        blank,
-        unthink,
-        blank,
-    ]);
-    out
+/// The agent session of `test_serve.py`'s `_conv()`.
+fn conversation() -> Vec<Value> {
+    vec![
+        json!({"role": "system", "content": "You are opencode, a coding agent."}),
+        json!({"role": "system", "content": "Working directory: C:/proj"}),
+        json!({"role": "user", "content": [{"type": "text", "text": "Fix the bug in main.py"}]}),
+        json!({"role": "assistant", "content": "Let me look.", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "read",
+                "arguments": json!({"filePath": "main.py"}).to_string()}}]}),
+        json!({"role": "tool", "tool_call_id": "c1", "content": "print('hi'\n"}),
+        json!({"role": "assistant", "content": null, "tool_calls": [
+            {"id": "c2", "type": "function", "function": {"name": "edit",
+                "arguments": json!({"filePath": "main.py", "oldString": "print('hi'",
+                    "newString": "print('hi')"}).to_string()}}]}),
+        json!({"role": "tool", "tool_call_id": "c2", "content": "ok"}),
+        json!({"role": "assistant", "content": "Fixed the missing parenthesis."}),
+        json!({"role": "user", "content": "Thanks, now add a test."}),
+    ]
 }
 
 fn common_prefix(a: &[i32], b: &[i32]) -> usize {
@@ -441,36 +430,24 @@ fn common_prefix(a: &[i32], b: &[i32]) -> usize {
 
 /// Port of `test_prefix_cache_points_survive_followups`: every turn of an agent session must share,
 /// with the next turn's prompt, at least the snapshot points the server takes, or the cache cannot
-/// help. The prompts are built from vocabulary ids (see [`render`]) because the tokenizer and chat
-/// template are not part of this crate yet.
+/// help. The prompts are rendered by the model's chat template, with a TOOLS block in the system
+/// prompt.
 #[test]
-#[ignore = "needs TORSION_QWEN35_GGUF (reads only its vocabulary)"]
+#[ignore = "needs TORSION_QWEN35_GGUF"]
 fn prefix_cache_points_survive_followups() {
-    let v = Vocab::load();
-    let im_start = v.id("<|im_start|>");
-    let user = [v.id("user")];
-    let tool_user = [v.id("user"), v.id("Ċ"), v.id("<tool_response>")];
-    let system = "You are a coding agent";
-    let msgs = [
-        Msg::User("Fix the bug in the file"),
-        Msg::Assistant("Let me look"),
-        Msg::Tool("print the file"),
-        Msg::Assistant("Let me change the line"),
-        Msg::Tool("the line is changed"),
-        Msg::Assistant("Fixed the missing line"),
-        Msg::User("Thanks now add a test"),
-    ];
-    let ids: Vec<Vec<i32>> = [1, 3, 5, 7]
+    let m = ModelText::load();
+    let tools = tools();
+    let conv = conversation();
+    // The system messages plus the first 1, 3, 5 and 7 chat messages.
+    let ids: Vec<Vec<i32>> = [3, 5, 7, 9]
         .iter()
-        .map(|&n| render(&v, system, &msgs[..n]))
+        .map(|&n| m.render(&conv[..n], Some(&tools)))
         .collect();
+    let im_start = m.im_start;
     for a in &ids {
         assert_eq!(a[0], im_start);
     }
-    let pts: Vec<Vec<usize>> = ids
-        .iter()
-        .map(|a| snap_points(a, im_start, &user, &tool_user))
-        .collect();
+    let pts: Vec<Vec<usize>> = ids.iter().map(|a| m.points(a)).collect();
     for ((a, b), p) in ids.iter().zip(ids.iter().skip(1)).zip(&pts) {
         let common = common_prefix(a, b);
         assert!(
@@ -508,4 +485,57 @@ fn prefix_cache_points_survive_followups() {
         cache.committed(a, &reuse);
     }
     assert!(held(&cache).iter().all(|&l| l > 0));
+}
+
+/// `snap_points` matches ids where `serve.py` decodes text. They must pick the same points on
+/// rendered chats, including tool-response turns, so check them against each other and against
+/// the points Python computed (frozen in the tokenizer crate's `qwen35_render.json`).
+#[test]
+#[ignore = "needs TORSION_QWEN35_GGUF"]
+fn snap_points_by_ids_equal_snap_points_by_text() {
+    let m = ModelText::load();
+    // The standalone encodings match the tokens inside a rendered prompt.
+    let tools = tools();
+    let ids = m.render(&conversation()[..5], Some(&tools));
+    let starts: Vec<usize> = (0..ids.len()).filter(|&i| ids[i] == m.im_start).collect();
+    let after = |j: usize| &ids[starts[j] + 1..];
+    assert!(
+        after(1).starts_with(&m.user),
+        "the user message starts with the `user` ids"
+    );
+    assert!(
+        after(3).starts_with(&m.tool_user),
+        "the tool response turn starts with the `user\n<tool_response>` ids: {:?} vs {:?}",
+        &after(3)[..m.tool_user.len()],
+        m.tool_user
+    );
+    println!("user = {:?}, tool_user = {:?}", m.user, m.tool_user);
+
+    let mut checked = 0;
+    let frozen = read_json("../torsion-tokenizer/tests/data/qwen35_render.json");
+    for case in frozen["cases"].as_array().unwrap() {
+        let messages = case["messages"].as_array().unwrap();
+        let tools = case["tools"].as_array();
+        let ids = m.render(messages, tools.map(Vec::as_slice));
+        let want: Vec<usize> = case["snap_points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_u64().unwrap() as usize)
+            .collect();
+        let name = case["name"].as_str().unwrap();
+        assert_eq!(m.points_by_text(&ids), want, "text rule on {name}");
+        assert_eq!(m.points(&ids), want, "id rule on {name}");
+        checked += 1;
+    }
+    // The agent session at every length, with and without tools.
+    let conv = conversation();
+    for n in 3..=conv.len() {
+        for t in [None, Some(&tools[..])] {
+            let ids = m.render(&conv[..n], t);
+            assert_eq!(m.points(&ids), m.points_by_text(&ids), "{n} messages");
+            checked += 1;
+        }
+    }
+    println!("{checked} rendered chats agree");
 }

@@ -15,11 +15,10 @@ use std::sync::{Mutex, MutexGuard};
 
 mod common;
 
-use common::Vocab;
+use common::{ModelText, read_json};
+use serde_json::json;
 use torsion_runtime::policy::DRAFT_VOCAB;
-use torsion_runtime::{
-    Finish, GenOutput, GenRequest, PrefixCache, RuntimeError, generate, snap_points,
-};
+use torsion_runtime::{Finish, GenOutput, GenRequest, PrefixCache, RuntimeError, generate};
 use torsion_sys::engine::{Engine, EngineDesc, NativeEngine, Prefill};
 use torsion_sys::plugin::CudaPlugin;
 
@@ -252,13 +251,11 @@ fn decode_speed_close_to_qck() {
 // ---------------------------------------------------------------------------------------------
 // Prefix cache
 
-/// A two-turn chat built from ids, as the chat template renders it: task `refactor`'s prompt, the
-/// reference reply to it, and a short follow-up. The reply is rendered without its (empty) think
-/// block, as the template does once a user message follows it.
+/// A two-turn chat rendered by the model's chat template: task `refactor`'s prompt (which must equal
+/// the reference ids), the reference reply to it, and a short follow-up. The template renders the
+/// reply without its (empty) think block once a user message follows it.
 struct Chat {
-    im_start: i32,
-    user: Vec<i32>,
-    tool_user: Vec<i32>,
+    model: ModelText,
     turn1: Vec<i32>,
     turn2: Vec<i32>,
 }
@@ -269,33 +266,31 @@ fn chat() -> Chat {
         .iter()
         .find(|t| t.name == "refactor")
         .expect("task refactor");
-    let v = Vocab::load();
-    let (im_start, im_end, nl) = (v.id("<|im_start|>"), v.id("<|im_end|>"), v.id("Ċ"));
-    let (think, unthink, blank) = (v.id("<think>"), v.id("</think>"), v.id("ĊĊ"));
-    let (user, assistant) = (v.id("user"), v.id("assistant"));
-    let gen_prompt = [im_start, assistant, nl, think, blank, unthink, blank];
-    let turn1 = task.prompt.clone();
-    assert!(
-        turn1.ends_with(&gen_prompt),
-        "the prompt ends with the generation prompt"
-    );
-    let mut turn2 = turn1[..turn1.len() - 4].to_vec(); // up to `<|im_start|>assistant\n`
-    turn2.extend(&task.greedy);
-    turn2.extend([im_end, nl, im_start, user, nl]);
-    turn2.extend(v.words("Thanks now add a test"));
-    turn2.extend([im_end, nl]);
-    turn2.extend(gen_prompt);
+    let model = ModelText::load();
+    let prompts = read_json("../../bench/data/coding_prompts.json");
+    let mut messages = prompts["tasks"]
+        .as_array()
+        .expect("tasks")
+        .iter()
+        .find(|t| t["name"] == "refactor")
+        .expect("prompts for task refactor")["messages"]
+        .as_array()
+        .expect("messages")
+        .clone();
+    let turn1 = model.render(&messages, None);
+    assert_eq!(turn1, task.prompt, "the template renders the reference ids");
+    messages.push(json!({"role": "assistant", "content": model.tok.decode(&task.greedy)}));
+    messages.push(json!({"role": "user", "content": "Thanks, now add a test."}));
+    let turn2 = model.render(&messages, None);
     Chat {
-        im_start,
-        user: vec![user],
-        tool_user: vec![user, nl, v.id("<tool_response>")],
+        model,
         turn1,
         turn2,
     }
 }
 
 fn points(c: &Chat, ids: &[i32]) -> Vec<usize> {
-    snap_points(ids, c.im_start, &c.user, &c.tool_user)
+    c.model.points(ids)
 }
 
 /// Plans, restores and prefills `ids` by hand (what `generate` does up to the first token), with

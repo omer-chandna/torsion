@@ -16,3 +16,4 @@ torsion-sys = { path = "../torsion-sys" }
 [dev-dependencies]
 serde_json = "1"
 torsion-gguf = { path = "../torsion-gguf" }
+torsion-tokenizer = { path = "../torsion-tokenizer" }

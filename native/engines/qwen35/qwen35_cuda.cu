@@ -216,9 +216,19 @@ ak_status parse(const char* path, File* f) {
         ak_set_error("qwen35: truncated header");
         return AK_ERR_INVALID;
     }
+    // GGUF's default alignment is 32. A crafted value must not reach the division below (the source took any
+    // positive double, so 0.5 truncated to 0 and divided by zero).
     uint64_t align = 32;
     auto it = f->num.find("general.alignment");
-    if (it != f->num.end() && it->second > 0) align = static_cast<uint64_t>(it->second);
+    if (it != f->num.end()) {
+        const double a = it->second;
+        if (!(a >= 1 && a <= (1 << 20)) || a != static_cast<double>(static_cast<uint64_t>(a))) {
+            (void)torsion_fail(TORSION_ERR_INVALID, "qwen35: general.alignment %g is not an integer in 1..%d", a,
+                               1 << 20);
+            return AK_ERR_INVALID;
+        }
+        align = static_cast<uint64_t>(a);
+    }
     const uint64_t end = static_cast<uint64_t>(r.in.tellg());
     f->data_offset = (end + align - 1) / align * align;
     return AK_OK;

@@ -142,9 +142,11 @@ fn first_mismatch(got: &[i32], want: &[i32]) -> Option<usize> {
 // ---------------------------------------------------------------------------------------------
 // Synthetic GGUF headers
 
+#[derive(Clone, Copy)]
 enum Meta<'a> {
     Str(&'a str),
     U32(u32),
+    F32(f32),
 }
 
 /// A GGUF v3 file holding only a header: the tensor offsets point past its end, so an engine that reads
@@ -170,6 +172,10 @@ fn write_header(path: &Path, meta: &[(&str, Meta)], tensors: &[(&str, &[u64], u3
                 out.extend_from_slice(&4u32.to_le_bytes());
                 out.extend_from_slice(&x.to_le_bytes());
             }
+            Meta::F32(x) => {
+                out.extend_from_slice(&6u32.to_le_bytes());
+                out.extend_from_slice(&x.to_le_bytes());
+            }
         }
     }
     let mut offset = 0u64;
@@ -190,6 +196,59 @@ fn write_header(path: &Path, meta: &[(&str, Meta)], tensors: &[(&str, &[u64], u3
 
 const GGML_F32: u32 = 0;
 const GGML_Q4_K: u32 = 12;
+
+type TensorSpec<'a> = (&'a str, &'a [u64], u32);
+
+/// The header of a complete one-layer qwen35 model with d = 256 (one linear-attention layer, no MTP):
+/// it passes every check that needs only the header, so `vram_bytes` succeeds and `create` stops at
+/// the missing tensor data. `meta` adds keys; `replace` swaps tensors by name.
+fn write_tiny_qwen35(path: &Path, meta: &[(&str, Meta)], replace: &[TensorSpec]) {
+    let mut keys = vec![
+        ("general.architecture", Meta::Str("qwen35")),
+        ("qwen35.block_count", Meta::U32(1)),
+        ("qwen35.embedding_length", Meta::U32(256)),
+        ("qwen35.feed_forward_length", Meta::U32(256)),
+        ("qwen35.attention.head_count", Meta::U32(1)),
+        ("qwen35.attention.head_count_kv", Meta::U32(1)),
+        ("qwen35.attention.key_length", Meta::U32(256)),
+        ("qwen35.attention.value_length", Meta::U32(256)),
+        ("qwen35.rope.dimension_count", Meta::U32(64)),
+        ("qwen35.ssm.group_count", Meta::U32(1)),
+        ("qwen35.ssm.time_step_rank", Meta::U32(2)),
+        ("qwen35.ssm.state_size", Meta::U32(128)),
+        ("qwen35.ssm.inner_size", Meta::U32(256)),
+        ("qwen35.ssm.conv_kernel", Meta::U32(4)),
+    ];
+    keys.extend_from_slice(meta);
+    let (q, f) = (GGML_Q4_K, GGML_F32);
+    let mut tensors: Vec<TensorSpec> = vec![
+        ("token_embd.weight", &[256, 1024], q),
+        ("output_norm.weight", &[256], f),
+        ("output.weight", &[256, 1024], q),
+        ("blk.0.attn_norm.weight", &[256], f),
+        ("blk.0.post_attention_norm.weight", &[256], f),
+        ("blk.0.ffn_gate.weight", &[256, 256], q),
+        ("blk.0.ffn_up.weight", &[256, 256], q),
+        ("blk.0.ffn_down.weight", &[256, 256], q),
+        ("blk.0.attn_qkv.weight", &[256, 512], q),
+        ("blk.0.attn_gate.weight", &[256, 256], q),
+        ("blk.0.ssm_alpha.weight", &[256, 2], q),
+        ("blk.0.ssm_beta.weight", &[256, 2], q),
+        ("blk.0.ssm_out.weight", &[256, 256], q),
+        ("blk.0.ssm_conv1d.weight", &[4, 512], f),
+        ("blk.0.ssm_dt.bias", &[2], f),
+        ("blk.0.ssm_a", &[2], f),
+        ("blk.0.ssm_norm.weight", &[128], f),
+    ];
+    for r in replace {
+        let t = tensors
+            .iter_mut()
+            .find(|t| t.0 == r.0)
+            .unwrap_or_else(|| panic!("no tensor {}", r.0));
+        *t = *r;
+    }
+    write_header(path, &keys, &tensors);
+}
 
 // ---------------------------------------------------------------------------------------------
 // Tests
@@ -552,4 +611,32 @@ fn refuses_truncated_model() {
     let err = desc.create(&path, MAX_SEQ, &[]).unwrap_err();
     assert_eq!(err.status, Status::Io, "{err}");
     assert!(err.message.contains("truncated"), "{err}");
+}
+
+/// A crafted general.alignment is refused with a message; the source divided by it (0.5 truncated to
+/// 0 and crashed the process) and took 0 as "unset".
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn rejects_bad_alignment() {
+    let _gpu = gpu();
+    let desc = qwen35();
+    let dir = tempfile::tempdir().unwrap();
+    let good = dir.path().join("align-64.gguf");
+    write_tiny_qwen35(&good, &[("general.alignment", Meta::U32(64))], &[]);
+    desc.vram_bytes(&good, MAX_SEQ, &[])
+        .expect("the fixture with a sane alignment plans");
+    for (name, align) in [("half", Meta::F32(0.5)), ("zero", Meta::U32(0))] {
+        let path = dir.path().join(format!("align-{name}.gguf"));
+        write_tiny_qwen35(&path, &[("general.alignment", align)], &[]);
+        let errs = [
+            desc.vram_bytes(&path, MAX_SEQ, &[]).unwrap_err(),
+            desc.create(&path, MAX_SEQ, &[]).unwrap_err(),
+        ];
+        for err in errs {
+            assert_eq!(err.status, Status::Invalid, "{name}: {err}");
+            assert!(err.message.contains("alignment"), "{name}: {err}");
+        }
+    }
+    desc.vram_bytes(&good, MAX_SEQ, &[])
+        .expect("the plugin still works afterwards");
 }

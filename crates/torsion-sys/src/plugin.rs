@@ -6,6 +6,8 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::OnceLock;
 
 use libloading::Library;
 
@@ -77,9 +79,13 @@ impl CudaPlugin {
         })?;
         let dir = exe.parent().unwrap_or(Path::new("."));
         match Self::load_from(dir) {
-            Err(PluginError::NotFound(_)) => match BUILD_PLUGIN_DIR.map(Path::new) {
-                Some(build_dir) if exe.starts_with(build_dir) => Self::load_from(build_dir),
-                _ => Self::load_from(dir),
+            // A test binary lives below the profile folder, not beside the plugin copy.
+            // Never probe the same folder twice: otherwise report the first miss.
+            Err(PluginError::NotFound(first)) => match BUILD_PLUGIN_DIR.map(Path::new) {
+                Some(build_dir) if build_dir != dir && exe.starts_with(build_dir) => {
+                    Self::load_from(build_dir)
+                }
+                _ => Err(PluginError::NotFound(first)),
             },
             other => other,
         }
@@ -139,17 +145,23 @@ fn open(path: &Path) -> Result<Library, libloading::Error> {
         fn AddDllDirectory(new_directory: *const u16) -> *mut std::ffi::c_void;
     }
 
+    // The CUDA bin folder is registered once per process, not on every load.
+    static BIN_DIR_REGISTERED: OnceLock<bool> = OnceLock::new();
     let mut flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
-    if let Some(bin) = CUDA_BIN_DIR {
+    let registered = *BIN_DIR_REGISTERED.get_or_init(|| {
+        let Some(bin) = CUDA_BIN_DIR else {
+            return false;
+        };
         let wide: Vec<u16> = Path::new(bin)
             .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
         // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call.
-        if !unsafe { AddDllDirectory(wide.as_ptr()) }.is_null() {
-            flags |= LOAD_LIBRARY_SEARCH_USER_DIRS;
-        }
+        !unsafe { AddDllDirectory(wide.as_ptr()) }.is_null()
+    });
+    if registered {
+        flags |= LOAD_LIBRARY_SEARCH_USER_DIRS;
     }
     // SAFETY: loading the plugin runs its initialisers; it is our own build artifact.
     unsafe { WinLibrary::load_with_flags(path, flags) }.map(Library::from)

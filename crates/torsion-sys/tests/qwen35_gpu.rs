@@ -502,3 +502,23 @@ fn plugin_error_message_reaches_caller() {
     assert_eq!(err.status, Status::Invalid, "{err}");
     assert!(err.message.contains("kv8"), "{err}");
 }
+
+/// A truncated download is refused before anything is uploaded.
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN35_GGUF"]
+fn refuses_truncated_model() {
+    let _gpu = gpu();
+    let desc = qwen35();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("truncated.gguf");
+    let mut head = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(File::open(model_path()).unwrap(), 64 << 20),
+        &mut head,
+    )
+    .unwrap();
+    std::fs::write(&path, head).unwrap();
+    let err = desc.create(&path, MAX_SEQ, &[]).unwrap_err();
+    assert_eq!(err.status, Status::Io, "{err}");
+    assert!(err.message.contains("truncated"), "{err}");
+}

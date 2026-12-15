@@ -100,7 +100,10 @@ impl fmt::Display for ServeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Bind(m) | Self::Load(m) => f.write_str(m),
-            Self::UnknownModel(m) => write!(f, "unknown model `{m}`"),
+            Self::UnknownModel(m) => write!(
+                f,
+                "unknown model `{m}`; run `torsion models` to list the models on this machine"
+            ),
         }
     }
 }

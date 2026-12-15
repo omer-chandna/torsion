@@ -24,7 +24,7 @@ use torsion_tokenizer::{ChatTemplate, Tokenizer};
 use crate::openai::{
     ApiError, ChatRequest, Completion, chunk, new_id, now, tool_call_json, usage_chunk,
 };
-use crate::parse::{Delta, OutputParser, extract_tool_calls};
+use crate::parse::{Delta, OutputParser, extract_tool_calls, split_cut_off_call};
 
 // --------------------------------------------------------------------------------- public types
 
@@ -481,15 +481,29 @@ impl Worker {
             tail.reasoning.push_str(&d.reasoning);
         }
         let mut calls = Vec::new();
+        let mut cut_off = false;
         if parser.in_tools {
-            let parsed = extract_tool_calls(&parser.tool_text, &tools);
+            let tool_text = std::mem::take(&mut parser.tool_text);
+            let (whole, cut) = if gen_out.out.finish == Finish::Length {
+                split_cut_off_call(&tool_text)
+            } else {
+                (tool_text.as_str(), None)
+            };
+            let parsed = extract_tool_calls(whole, &tools);
             calls = parsed.calls;
-            // A malformed call comes back as plain content.
-            tail.content.push_str(&parsed.leftover);
-            parser.content.push_str(&parsed.leftover);
+            // A malformed call, or one the token limit cut off, comes back as plain content.
+            let mut text = parsed.leftover;
+            if let Some(cut) = cut {
+                text.push_str(cut);
+                cut_off = true;
+            }
+            tail.content.push_str(&text);
+            parser.content.push_str(&text);
         }
         send_delta(&tail);
-        let finish = if !calls.is_empty() {
+        let finish = if cut_off {
+            "length"
+        } else if !calls.is_empty() {
             "tool_calls"
         } else if stopped || gen_out.out.finish == Finish::Stop {
             "stop"

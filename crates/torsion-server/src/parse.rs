@@ -199,6 +199,16 @@ pub fn parse_tool_calls(text: &str, tools: &[Value]) -> Vec<ToolCall> {
     extract_tool_calls(text, tools).calls
 }
 
+/// Splits a tool-call section whose last `<tool_call>` block has no `</tool_call>`: the text
+/// before that block, and the block. A run that ended at its token limit there was cut off inside
+/// the call, which is then no call at all.
+pub fn split_cut_off_call(tool_text: &str) -> (&str, Option<&str>) {
+    match tool_text.rfind(TC_OPEN) {
+        Some(i) if !tool_text[i..].contains(TC_CLOSE) => (&tool_text[..i], Some(&tool_text[i..])),
+        _ => (tool_text, None),
+    }
+}
+
 /// Like [`parse_tool_calls`], and also returns the text of malformed blocks.
 pub fn extract_tool_calls(text: &str, tools: &[Value]) -> ParsedTools {
     let mut schemas: HashMap<&str, &Value> = HashMap::new();

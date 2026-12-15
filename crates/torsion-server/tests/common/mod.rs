@@ -18,6 +18,8 @@ use torsion_server::{AppState, Hook, ModelSource, ModelSpec, ServeError, ServerC
 use torsion_sys::engine::builtin_engines;
 
 pub const TOOL_CALL_TEXT: &str = "<tool_call>\n<function=read>\n<parameter=filePath>\nREADME.md\n</parameter>\n</function>\n</tool_call>";
+/// The start of a tool call, with no closing tags: what `max_tokens` leaves of one.
+pub const CUT_CALL_TEXT: &str = "<tool_call>\n<function=read>\n<parameter=filePath>\nREADME";
 
 fn byte_chars() -> Vec<char> {
     let mut bs: Vec<u32> = (b'!' as u32..=b'~' as u32)
@@ -49,6 +51,12 @@ fn strings(v: &[String]) -> Value {
 /// bytes of `a-z`, `0-9`, space, newline and some punctuation. `think` makes the template end the
 /// generation prompt with `<think>\n`.
 pub fn model_gguf(think: bool) -> Vec<u8> {
+    model_gguf_with(think, false)
+}
+
+/// As [`model_gguf`]; with `cut`, id 63 is a special token that spells [`CUT_CALL_TEXT`] (and
+/// `#`, which it displaces, is out of the toy's reach).
+pub fn model_gguf_with(think: bool, cut: bool) -> Vec<u8> {
     let table = byte_chars();
     let preferred = "abcdefghijklmnopqrstuvwxyz0123456789 \n<>/_=-.,:\"{}[]()|!?'*#";
     assert_eq!(preferred.len(), 60);
@@ -64,6 +72,10 @@ pub fn model_gguf(think: bool) -> Vec<u8> {
     for b in order {
         tokens.push(table[b as usize].to_string());
         types.push(1);
+    }
+    if cut {
+        tokens.insert(63, CUT_CALL_TEXT.into());
+        types.insert(63, 4);
     }
     let gen_prompt = if think {
         "assistant\n<think>\n"
@@ -90,7 +102,7 @@ pub fn model_gguf(think: bool) -> Vec<u8> {
         .build()
 }
 
-/// Models `toy-a` and `toy-b` (the same tokenizer in two files) and `toy-think`.
+/// Models `toy-a` and `toy-b` (the same tokenizer in two files), `toy-think` and `toy-cut`.
 pub struct TestSource {
     _dir: TempDir,
     files: Vec<(&'static str, PathBuf)>,
@@ -100,9 +112,14 @@ impl TestSource {
     pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut files = Vec::new();
-        for (name, think) in [("toy-a", false), ("toy-b", false), ("toy-think", true)] {
+        for (name, think, cut) in [
+            ("toy-a", false, false),
+            ("toy-b", false, false),
+            ("toy-think", true, false),
+            ("toy-cut", false, true),
+        ] {
             let path = dir.path().join(format!("{name}.gguf"));
-            std::fs::write(&path, model_gguf(think)).unwrap();
+            std::fs::write(&path, model_gguf_with(think, cut)).unwrap();
             files.push((name, path));
         }
         Self { _dir: dir, files }

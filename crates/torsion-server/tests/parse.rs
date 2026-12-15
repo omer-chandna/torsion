@@ -2,7 +2,9 @@
 //! qwen-coder-kernel `tests/test_serve.py`, plus split-tag, two-call and malformed-call cases.
 
 use serde_json::{Value, json};
-use torsion_server::parse::{OutputParser, extract_tool_calls, parse_tool_calls};
+use torsion_server::parse::{
+    OutputParser, extract_tool_calls, parse_tool_calls, split_cut_off_call,
+};
 
 fn tools() -> Vec<Value> {
     vec![
@@ -164,14 +166,34 @@ fn malformed_tool_call_is_plain_content_and_does_not_panic() {
     }
 }
 
+/// The parser alone still recovers an unclosed call as `serve.py` does (a model that ends its turn
+/// inside a call). A call that `max_tokens` cut off is split off first, by `split_cut_off_call`, and
+/// the server returns its text as content.
 #[test]
 fn unclosed_call_is_recovered_like_python() {
-    // generation cut off by max_tokens: no closing tags
     let calls = parse_tool_calls(
         "<tool_call>\n<function=read>\n<parameter=filePath>\nb.py\n",
         &tools(),
     );
     assert_eq!(calls[0].arguments, json!({"filePath": "b.py"}));
+}
+
+#[test]
+fn a_cut_off_call_is_split_from_the_whole_ones() {
+    let cut = "<tool_call>\n<function=read>\n<parameter=filePath>\nb.py\n";
+    assert_eq!(split_cut_off_call(cut), ("", Some(cut)));
+    let after = format!("{TWO_CALLS}\n{cut}");
+    let (whole, rest) = split_cut_off_call(&after);
+    assert_eq!(
+        (whole, rest),
+        (format!("{TWO_CALLS}\n").as_str(), Some(cut))
+    );
+    assert_eq!(extract_tool_calls(whole, &tools()).calls.len(), 2);
+    // Closed blocks, and text after the last one, are not cut off.
+    assert_eq!(split_cut_off_call(TWO_CALLS), (TWO_CALLS, None));
+    let trailing = format!("{TWO_CALLS}\nmore");
+    assert_eq!(split_cut_off_call(&trailing), (trailing.as_str(), None));
+    assert_eq!(split_cut_off_call(""), ("", None));
 }
 
 fn conv(ty: Option<Value>, v: &str) -> Value {

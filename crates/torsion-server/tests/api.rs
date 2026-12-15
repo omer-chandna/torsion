@@ -44,7 +44,7 @@ async fn models_lists_sources() {
         .iter()
         .map(|m| m["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, ["toy-a", "toy-b", "toy-think"]);
+    assert_eq!(ids, ["toy-a", "toy-b", "toy-think", "toy-cut"]);
     assert_eq!(j["data"][0]["object"], "model");
 }
 
@@ -205,6 +205,65 @@ async fn tool_call_round_trip() {
     let (status, j2) = post_json(addr, "/v1/chat/completions", &follow).await;
     assert_eq!(status, 200, "{j2}");
     assert!(j2["usage"]["prompt_tokens"].as_u64() > j["usage"]["prompt_tokens"].as_u64());
+}
+
+/// A tool call that `max_tokens` cut off is not a call: its text is the content and the finish is
+/// `length`, streamed or not.
+#[tokio::test]
+async fn a_tool_call_cut_off_by_max_tokens_is_content() {
+    let addr = start(config(8192), None).await;
+    let tools = read_tool();
+    // A prompt whose first token is the one that spells the start of a call.
+    let mut found = None;
+    for n in 1..200 {
+        let body = json!({"model": "toy-cut", "max_tokens": 1, "tools": tools,
+                          "messages": [{"role": "user", "content": "a".repeat(n)}]});
+        let (status, j) = post_json(addr, "/v1/chat/completions", &body).await;
+        assert_eq!(status, 200, "{j}");
+        let m = &j["choices"][0]["message"];
+        let args = m["tool_calls"][0]["function"]["arguments"].as_str();
+        if m["content"] == CUT_CALL_TEXT || args == Some(r#"{"filePath":"README"}"#) {
+            found = Some((body, j));
+            break;
+        }
+    }
+    let (body, j) = found.expect("no prompt found");
+    let choice = &j["choices"][0];
+    assert_eq!(choice["finish_reason"], "length", "{j}");
+    assert_eq!(choice["message"]["content"], CUT_CALL_TEXT, "{j}");
+    assert!(choice["message"].get("tool_calls").is_none(), "{j}");
+    assert_eq!(j["usage"]["completion_tokens"], 1);
+
+    let mut streamed = body.clone();
+    streamed["stream"] = json!(true);
+    let r = request(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&streamed.to_string()),
+    )
+    .await;
+    let events = r.events().await;
+    assert_eq!(events.last().unwrap(), "[DONE]");
+    let chunks: Vec<Value> = events[..events.len() - 1]
+        .iter()
+        .map(|e| serde_json::from_str(e).unwrap())
+        .collect();
+    assert!(
+        chunks
+            .iter()
+            .all(|c| c["choices"][0]["delta"].get("tool_calls").is_none()),
+        "{events:?}"
+    );
+    let text: String = chunks
+        .iter()
+        .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert_eq!(text, CUT_CALL_TEXT);
+    assert_eq!(
+        chunks.last().unwrap()["choices"][0]["finish_reason"],
+        "length"
+    );
 }
 
 #[tokio::test]

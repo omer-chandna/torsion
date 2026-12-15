@@ -162,6 +162,7 @@ pub(crate) fn spawn(
         source,
         hook,
         loaded: None,
+        text: None,
     };
     std::thread::Builder::new()
         .name("torsion-engine".into())
@@ -172,17 +173,22 @@ pub(crate) fn spawn(
 
 // --------------------------------------------------------------------------------- worker
 
+/// What turns a conversation into prompt ids. It needs the GGUF's metadata, not the engine, so a
+/// request is checked against it before any engine is loaded or swapped.
+struct Text {
+    tok: Tokenizer,
+    template: ChatTemplate,
+    im_start: Option<i32>,
+    user: Vec<i32>,
+    tool_user: Vec<i32>,
+}
+
 struct Loaded {
     /// Identifies the model: the same weights on the same engine are not reloaded.
     key: (PathBuf, String),
     name: String,
     engine: NativeEngine,
-    tok: Tokenizer,
-    template: ChatTemplate,
     cache: PrefixCache,
-    im_start: Option<i32>,
-    user: Vec<i32>,
-    tool_user: Vec<i32>,
 }
 
 struct Worker {
@@ -193,6 +199,8 @@ struct Worker {
     source: Arc<dyn ModelSource>,
     hook: Hook,
     loaded: Option<Loaded>,
+    /// The text side of the model last asked for, by gguf path.
+    text: Option<(PathBuf, Arc<Text>)>,
 }
 
 /// Where a request's output goes.
@@ -304,19 +312,34 @@ impl Worker {
         Ok(())
     }
 
+    /// The tokenizer and template of `spec`, read once per gguf path.
+    fn text_for(&mut self, spec: &ModelSpec) -> Result<Arc<Text>, ApiError> {
+        if let Some((path, t)) = &self.text
+            && *path == spec.gguf
+        {
+            return Ok(t.clone());
+        }
+        let t = Arc::new(load_text(&spec.gguf).map_err(|m| {
+            let mut e = ApiError::server(m);
+            e.code = Some("model_load_failed");
+            e
+        })?);
+        self.text = Some((spec.gguf.clone(), t.clone()));
+        Ok(t)
+    }
+
     fn chat(&mut self, req: &ChatRequest, out: &Out) -> Result<(), ApiError> {
         let spec = self.resolve(req)?;
-        self.ensure_loaded(&spec)?;
+        let t = self.text_for(&spec)?;
         let hook = self.hook.clone();
         let ctx = self.ctx;
-        let l = self.loaded.as_mut().expect("loaded above");
 
         let tools = req.active_tools();
-        let text = l
+        let text = t
             .template
             .render(&req.messages, Some(&tools))
             .map_err(|e| ApiError::invalid(format!("cannot render the conversation: {e}")))?;
-        let ids = l.tok.encode(&text);
+        let ids = t.tok.encode(&text);
         let prompt = ids.len();
         let max_new = match req.max_new() {
             Some(0) => return Err(ApiError::invalid("max_tokens must be at least 1")),
@@ -330,6 +353,11 @@ impl Worker {
             )));
         }
 
+        // Everything that can be refused is refused above; only now may an engine be loaded or
+        // swapped.
+        self.ensure_loaded(&spec)?;
+        let l = self.loaded.as_mut().expect("loaded above");
+
         let mut parser = if text.ends_with("<think>\n") {
             OutputParser::starting_in_think()
         } else {
@@ -338,8 +366,8 @@ impl Worker {
         let stops = req.stop_strings();
         let (id, created) = (new_id(), now());
         let model = spec.name.clone();
-        let points = match l.im_start {
-            Some(im) => snap_points(&ids, im, &l.user, &l.tool_user),
+        let points = match t.im_start {
+            Some(im) => snap_points(&ids, im, &t.user, &t.tool_user),
             None => Vec::new(),
         };
         if out.stream {
@@ -367,7 +395,7 @@ impl Worker {
             out.data(chunk(&id, created, &model, Value::Object(delta), None));
         };
 
-        let mut detok = l.tok.detokenizer();
+        let mut detok = t.tok.detokenizer();
         let mut total = 0;
         let mut stopped = false;
         let mut on_tokens = |toks: &[i32]| -> ControlFlow<()> {
@@ -402,7 +430,7 @@ impl Worker {
         let gen_req = GenRequest {
             prompt: &ids,
             max_new,
-            stop: l.tok.stop_ids(),
+            stop: t.tok.stop_ids(),
             reuse: None,
         };
         let run = l
@@ -426,6 +454,8 @@ impl Worker {
         }
 
         // The end of the text: bytes the detokenizer held back, then what the parser held back.
+        // The parser records what it emits in `content` and `reasoning` itself; `tail` is only
+        // what is still to be streamed.
         let mut tail = Delta::default();
         if !stopped {
             let rest = detok.finish();
@@ -519,18 +549,26 @@ fn tunable_values(desc: &EngineDesc, kv: KvMode) -> Result<Vec<i32>, String> {
     Ok(v)
 }
 
+fn load_text(path: &Path) -> Result<Text, String> {
+    let show = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let gguf = GgufFile::open(path).map_err(|e| show(&e))?;
+    let tok = Tokenizer::from_gguf(&gguf).map_err(|e| show(&e))?;
+    let template = ChatTemplate::from_gguf(&gguf).map_err(|e| show(&e))?;
+    Ok(Text {
+        im_start: tok.id("<|im_start|>"),
+        user: tok.encode("user"),
+        tool_user: tok.encode("user\n<tool_response>"),
+        tok,
+        template,
+    })
+}
+
 fn load(
     spec: &ModelSpec,
     key: (PathBuf, String),
     ctx: usize,
     kv: KvMode,
 ) -> Result<Loaded, String> {
-    let show = |p: &Path| p.display().to_string();
-    let gguf = GgufFile::open(&spec.gguf).map_err(|e| format!("{}: {e}", show(&spec.gguf)))?;
-    let tok = Tokenizer::from_gguf(&gguf).map_err(|e| format!("{}: {e}", show(&spec.gguf)))?;
-    let template =
-        ChatTemplate::from_gguf(&gguf).map_err(|e| format!("{}: {e}", show(&spec.gguf)))?;
-    drop(gguf);
     let tunables = tunable_values(&spec.engine, kv)?;
     let engine = spec
         .engine
@@ -550,11 +588,6 @@ fn load(
         key,
         name: spec.name.clone(),
         engine,
-        im_start: tok.id("<|im_start|>"),
-        user: tok.encode("user"),
-        tool_user: tok.encode("user\n<tool_response>"),
-        tok,
-        template,
         cache,
     })
 }

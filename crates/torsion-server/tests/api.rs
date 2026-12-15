@@ -301,11 +301,15 @@ async fn errors_are_openai_objects() {
 #[tokio::test]
 async fn context_overflow_is_400() {
     let tokens = Arc::new(AtomicUsize::new(0));
-    let t = tokens.clone();
-    let hook: Hook = Arc::new(move |e| {
-        if matches!(e, Event::Tokens { .. }) {
+    let loads = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let (t, l) = (tokens.clone(), loads.clone());
+    let hook: Hook = Arc::new(move |e| match e {
+        Event::Tokens { .. } => {
             t.fetch_add(1, Ordering::SeqCst);
         }
+        Event::Loaded => l.lock().unwrap().push("loaded"),
+        Event::Unloaded => l.lock().unwrap().push("unloaded"),
+        _ => {}
     });
     let addr = start(config(64), Some(hook)).await;
     // The prompt alone is longer than the context.
@@ -333,10 +337,28 @@ async fn context_overflow_is_400() {
         0,
         "the engine was not touched"
     );
-    // A later request works.
+    // On a cold server nothing was loaded for those requests.
+    assert!(
+        loads.lock().unwrap().is_empty(),
+        "{:?}",
+        loads.lock().unwrap()
+    );
+    // A later request works, and loads the engine.
     let (status, j) = post_json(addr, "/v1/chat/completions", &chat("hi", 8)).await;
     assert_eq!(status, 200, "{j}");
     assert!(tokens.load(Ordering::SeqCst) > 0);
+    assert_eq!(*loads.lock().unwrap(), ["loaded"]);
+    // With toy-a loaded, an overflowing request naming toy-b swaps nothing.
+    let mut over = chat("hi", 100);
+    over["model"] = json!("toy-b");
+    let (status, j) = post_json(addr, "/v1/chat/completions", &over).await;
+    assert_eq!(status, 400);
+    assert_eq!(j["error"]["code"], "context_length_exceeded");
+    assert_eq!(*loads.lock().unwrap(), ["loaded"]);
+    // toy-a is still warm: no reload for the next request.
+    let (status, _) = post_json(addr, "/v1/chat/completions", &chat("hi", 8)).await;
+    assert_eq!(status, 200);
+    assert_eq!(*loads.lock().unwrap(), ["loaded"]);
 }
 
 #[tokio::test]

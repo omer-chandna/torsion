@@ -26,8 +26,8 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use crate::model::{Event, Hook, Job, ModelSource, Msg, ServeError, ServerConfig, spawn};
 use crate::openai::{ApiError, ChatRequest};
 
-/// Largest request body. Tokenizing is quadratic in the length of one word, so this is also what
-/// bounds the work a request can cause.
+/// Largest request body. It bounds the length of one word, not the work: merging a word is
+/// quadratic in its length, so a body that is one long word still costs seconds of CPU.
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
 const BODY_LIMIT_TEXT: &str = "2 MiB";
 

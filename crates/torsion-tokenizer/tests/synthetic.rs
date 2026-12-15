@@ -96,6 +96,25 @@ fn byte_id(b: u8) -> i32 {
     byte_chars().iter().position(|x| *x == c).unwrap() as i32
 }
 
+/// Words over 256 bytes are not cached: a request can hold a word of up to 2 MiB, and the cache
+/// keeps what it stores for the life of the tokenizer.
+#[test]
+fn long_words_are_not_cached() {
+    let t = tok(&Spec::default());
+    let long = "a".repeat(257);
+    let ids = t.encode(&long);
+    assert_eq!(ids.len(), 257);
+    assert_eq!(t.cached_words(), 0);
+    assert_eq!(t.encode(&long), ids);
+    t.encode(&"b".repeat(256));
+    assert_eq!(t.cached_words(), 1);
+    // 256 bytes in multi-byte characters is 256 bytes too.
+    t.encode(&"\u{e9}".repeat(128));
+    assert_eq!(t.cached_words(), 2);
+    t.encode(&"\u{e9}".repeat(129));
+    assert_eq!(t.cached_words(), 2);
+}
+
 #[test]
 fn bytes_are_single_tokens_without_merges() {
     let t = tok(&Spec::default());

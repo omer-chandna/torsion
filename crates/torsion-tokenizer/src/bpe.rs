@@ -11,6 +11,9 @@ use crate::pretok::{PreKind, PreTokenizer};
 
 /// The cache stops growing here, as in the Python source.
 const CACHE_LIMIT: usize = 500_000;
+/// Longer words are not cached: a request can hold one of up to the server's body limit, and the
+/// cache keeps what it stores for the life of the tokenizer. Real words are far shorter.
+const CACHE_WORD_BYTES: usize = 256;
 /// `token_type` of an ordinary token; every other type is matched as a special token.
 const TYPE_NORMAL: i64 = 1;
 
@@ -266,6 +269,12 @@ impl Tokenizer {
         out
     }
 
+    /// How many words the merge cache holds (for tests).
+    #[doc(hidden)]
+    pub fn cached_words(&self) -> usize {
+        self.cache.lock().unwrap().len()
+    }
+
     fn encode_plain(&self, text: &str, out: &mut Vec<i32>) {
         let mut word = String::new();
         for piece in self.pre.split(text) {
@@ -283,6 +292,10 @@ impl Tokenizer {
         }
         let ids = self.bpe_uncached(word);
         out.extend_from_slice(&ids);
+        // One char of `word` per byte of the text.
+        if word.chars().count() > CACHE_WORD_BYTES {
+            return;
+        }
         let mut cache = self.cache.lock().unwrap();
         if cache.len() < CACHE_LIMIT {
             cache.insert(word.to_owned(), ids);

@@ -14,7 +14,9 @@ use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use torsion_gguf::Value;
 use torsion_gguf::testutil::GgufBuilder;
-use torsion_server::{AppState, Hook, ModelSource, ModelSpec, ServeError, ServerConfig, router};
+use torsion_server::{
+    AppState, Hook, ModelSource, ModelSpec, ServeError, ServerConfig, Unusable, router,
+};
 use torsion_sys::engine::builtin_engines;
 
 pub const TOOL_CALL_TEXT: &str = "<tool_call>\n<function=read>\n<parameter=filePath>\nREADME.md\n</parameter>\n</function>\n</tool_call>";
@@ -128,6 +130,15 @@ impl TestSource {
 
 impl ModelSource for TestSource {
     fn resolve(&self, name: &str) -> Result<ModelSpec, ServeError> {
+        if name == "toy-half" {
+            return Err(ServeError::Unusable(
+                Unusable::Incomplete,
+                "toy-half: a shard is missing".into(),
+            ));
+        }
+        if name == "toy-broken" {
+            return Err(ServeError::Load("toy-broken: something went wrong".into()));
+        }
         let (n, gguf) = self
             .files
             .iter()

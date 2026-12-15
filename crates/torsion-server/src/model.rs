@@ -95,13 +95,48 @@ pub enum ServeError {
     UnknownModel(String),
     /// The name matches more than one model; the message says which names to use instead.
     Ambiguous(String),
+    /// The model cannot run here, and asking again will not change that.
+    Unusable(Unusable, String),
     Load(String),
+}
+
+/// What makes a model unusable. The server answers these with a 400 whose `code` is
+/// [`Unusable::code`], so clients do not retry them as they retry 5xx.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unusable {
+    /// No engine runs the model's architecture.
+    UnsupportedArchitecture,
+    /// The engine that would run it is not in this build (the CUDA plugin is missing).
+    NoEngine,
+    /// A shard of the download is missing.
+    Incomplete,
+    /// The file is not a readable GGUF, or names no architecture.
+    NotGguf,
+    /// The model has no MTP head, which decoding needs.
+    NoMtpHead,
+    /// The engine or the tokenizer refuses the file.
+    Unsupported,
+}
+
+impl Unusable {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::UnsupportedArchitecture => "unsupported_architecture",
+            Self::NoEngine => "engine_unavailable",
+            Self::Incomplete => "incomplete_model",
+            Self::NotGguf => "invalid_gguf",
+            Self::NoMtpHead => "no_mtp_head",
+            Self::Unsupported => "unsupported_model",
+        }
+    }
 }
 
 impl fmt::Display for ServeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Bind(m) | Self::Load(m) | Self::Ambiguous(m) => f.write_str(m),
+            Self::Bind(m) | Self::Load(m) | Self::Ambiguous(m) | Self::Unusable(_, m) => {
+                f.write_str(m)
+            }
             Self::UnknownModel(m) => write!(
                 f,
                 "unknown model `{m}`; run `torsion models` to list the models on this machine, \
@@ -304,6 +339,7 @@ impl Worker {
                 a.code = Some("ambiguous_model");
                 a
             }
+            ServeError::Unusable(kind, m) => unusable(kind, m),
             other => ApiError::server(other.to_string()),
         })
     }
@@ -314,11 +350,7 @@ impl Worker {
             return Ok(());
         }
         self.unload();
-        let l = load(spec, key, self.ctx, self.kv).map_err(|m| {
-            let mut e = ApiError::server(m);
-            e.code = Some("model_load_failed");
-            e
-        })?;
+        let l = load(spec, key, self.ctx, self.kv)?;
         self.loaded = Some(l);
         (self.hook)(Event::Loaded);
         Ok(())
@@ -331,11 +363,7 @@ impl Worker {
         {
             return Ok(t.clone());
         }
-        let t = Arc::new(load_text(&spec.gguf).map_err(|m| {
-            let mut e = ApiError::server(m);
-            e.code = Some("model_load_failed");
-            e
-        })?);
+        let t = Arc::new(load_text(&spec.gguf).map_err(|(kind, m)| unusable(kind, m))?);
         self.text = Some((spec.gguf.clone(), t.clone()));
         Ok(t)
     }
@@ -575,11 +603,19 @@ fn tunable_values(desc: &EngineDesc, kv: KvMode) -> Result<Vec<i32>, String> {
     Ok(v)
 }
 
-fn load_text(path: &Path) -> Result<Text, String> {
-    let show = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-    let gguf = GgufFile::open(path).map_err(|e| show(&e))?;
-    let tok = Tokenizer::from_gguf(&gguf).map_err(|e| show(&e))?;
-    let template = ChatTemplate::from_gguf(&gguf).map_err(|e| show(&e))?;
+/// A 400 for a model that cannot run here: `code` says what is wrong, `param` is `model`.
+fn unusable(kind: Unusable, message: String) -> ApiError {
+    let mut e = ApiError::invalid(message);
+    e.param = Some("model");
+    e.code = Some(kind.code());
+    e
+}
+
+fn load_text(path: &Path) -> Result<Text, (Unusable, String)> {
+    let show = |kind, e: &dyn std::fmt::Display| (kind, format!("{}: {e}", path.display()));
+    let gguf = GgufFile::open(path).map_err(|e| show(Unusable::NotGguf, &e))?;
+    let tok = Tokenizer::from_gguf(&gguf).map_err(|e| show(Unusable::Unsupported, &e))?;
+    let template = ChatTemplate::from_gguf(&gguf).map_err(|e| show(Unusable::Unsupported, &e))?;
     Ok(Text {
         im_start: tok.id("<|im_start|>"),
         user: tok.encode("user"),
@@ -589,17 +625,33 @@ fn load_text(path: &Path) -> Result<Text, String> {
     })
 }
 
+/// A 500 for a load that failed in a way that may not last (memory, the device, I/O).
+fn load_failed(message: String) -> ApiError {
+    let mut e = ApiError::server(message);
+    e.code = Some("model_load_failed");
+    e
+}
+
+/// Creates the engine. A file the engine refuses as unsupported is a 400; out of memory and
+/// other engine failures are 500s.
 fn load(
     spec: &ModelSpec,
     key: (PathBuf, String),
     ctx: usize,
     kv: KvMode,
-) -> Result<Loaded, String> {
-    let tunables = tunable_values(&spec.engine, kv)?;
+) -> Result<Loaded, ApiError> {
+    let tunables = tunable_values(&spec.engine, kv).map_err(load_failed)?;
     let engine = spec
         .engine
         .create(&spec.gguf, ctx, &tunables)
-        .map_err(|e| format!("cannot load `{}`: {e}", spec.name))?;
+        .map_err(|e| {
+            let m = format!("cannot load `{}`: {e}", spec.name);
+            if e.status == Status::Unsupported {
+                unusable(Unusable::Unsupported, m)
+            } else {
+                load_failed(m)
+            }
+        })?;
     let info = engine.info();
     eprintln!(
         "[serve] loaded {} on {} (context {}, {} MiB of VRAM); decoding is greedy, so \

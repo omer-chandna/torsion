@@ -29,4 +29,4 @@ mod openai;
 pub mod parse;
 
 pub use app::{AppState, bind, is_loopback_host, router, serve, serve_listener};
-pub use model::{Event, Hook, KvMode, ModelSource, ModelSpec, ServeError, ServerConfig};
+pub use model::{Event, Hook, KvMode, ModelSource, ModelSpec, ServeError, ServerConfig, Unusable};

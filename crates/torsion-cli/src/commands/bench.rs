@@ -69,7 +69,7 @@ pub fn run(args: Args) -> Result<()> {
     let catalog = commands::load_catalog()?;
     let source = CliModelSource::from_config(cfg, catalog);
     let spec = source.resolve(&args.model).map_err(|e| match e {
-        ServeError::Load(m) => anyhow::anyhow!(m),
+        ServeError::Load(m) | ServeError::Unusable(_, m) => anyhow::anyhow!(m),
         other => anyhow::anyhow!(other),
     })?;
     // Only the `coding` suite exists; clap has already refused anything else.

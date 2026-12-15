@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use torsion_catalog::Catalog;
 use torsion_gguf::GgufFile;
-use torsion_server::{ModelSource, ModelSpec, ServeError};
+use torsion_server::{ModelSource, ModelSpec, ServeError, Unusable};
 use torsion_sys::engine::{EngineDesc, builtin_engines};
 use torsion_sys::plugin::{CudaPlugin, PluginError};
 
@@ -58,8 +58,9 @@ impl Engines {
         Engines { list, plugin_error }
     }
 
-    /// The first engine that runs `architecture`.
-    pub fn for_architecture(&self, architecture: &str) -> Result<EngineDesc, String> {
+    /// The first engine that runs `architecture`, else why there is none: no engine runs it, or
+    /// the one that would (a GPU architecture) is in the missing CUDA plugin.
+    pub fn for_architecture(&self, architecture: &str) -> Result<EngineDesc, (Unusable, String)> {
         if let Some(d) = self
             .list
             .iter()
@@ -68,6 +69,7 @@ impl Engines {
             return Ok(d.clone());
         }
         let mut msg = format!("no engine runs the architecture `{architecture}`");
+        let gpu = matches!(architecture, "qwen35" | "qwen4exp");
         match &self.plugin_error {
             Some(e) => {
                 msg.push_str(&format!(": {}", plugin_message(e)));
@@ -77,7 +79,12 @@ impl Engines {
                 msg.push_str(&format!(" (engines: {})", have.join(", ")));
             }
         }
-        Err(msg)
+        let kind = if gpu && self.plugin_error.is_some() {
+            Unusable::NoEngine
+        } else {
+            Unusable::UnsupportedArchitecture
+        };
+        Err((kind, msg))
     }
 }
 
@@ -157,7 +164,7 @@ impl CliModelSource {
         let engine = self
             .engines
             .for_architecture(architecture)
-            .map_err(|m| ServeError::Load(format!("{name}: {m}")))?;
+            .map_err(|(kind, m)| ServeError::Unusable(kind, format!("{name}: {m}")))?;
         Ok(ModelSpec {
             name: name.to_string(),
             gguf: path.to_path_buf(),
@@ -255,28 +262,43 @@ impl ModelSource for CliModelSource {
         let entry = hits.first().copied();
         if let Some(e) = entry {
             if !e.complete {
-                return Err(ServeError::Load(format!(
-                    "{name}: the model is incomplete (a shard is missing); finish the download \
-                     with `torsion pull`"
-                )));
+                return Err(ServeError::Unusable(
+                    Unusable::Incomplete,
+                    format!(
+                        "{name}: the model is incomplete (a shard is missing); finish the \
+                         download with `torsion pull`"
+                    ),
+                ));
             }
             return self.spec(&e.name, &e.path, &e.architecture);
         }
         if let Some(path) = path
             && path.is_file()
         {
-            let gguf = GgufFile::open(path)
-                .map_err(|e| ServeError::Load(format!("{name}: not a readable GGUF: {e}")))?;
+            let gguf = GgufFile::open(path).map_err(|e| {
+                ServeError::Unusable(
+                    Unusable::NotGguf,
+                    format!("{name}: not a readable GGUF: {e}"),
+                )
+            })?;
             let arch = gguf.architecture().ok_or_else(|| {
-                ServeError::Load(format!("{name}: the GGUF has no general.architecture"))
+                ServeError::Unusable(
+                    Unusable::NotGguf,
+                    format!("{name}: the GGUF has no general.architecture"),
+                )
             })?;
             return self.spec(name, path, arch);
         }
         Err(unknown(name))
     }
 
+    /// Complete models that an engine here runs: what a request can name and get an answer.
     fn list(&self) -> Vec<String> {
-        let found: Vec<Entry> = self.cached().into_iter().filter(|e| e.complete).collect();
+        let found: Vec<Entry> = self
+            .cached()
+            .into_iter()
+            .filter(|e| e.complete && self.engines.for_architecture(&e.architecture).is_ok())
+            .collect();
         let mut names: Vec<String> = Vec::new();
         for e in &found {
             // Two files can share a display name; the catalog id tells them apart and resolves.
@@ -298,6 +320,7 @@ mod tests {
     use super::*;
     use torsion_gguf::Value;
     use torsion_gguf::testutil::GgufBuilder;
+    use torsion_server::Unusable;
 
     fn toy_gguf(dir: &Path, file: &str, arch: &str) -> PathBuf {
         let path = dir.join(file);
@@ -624,6 +647,54 @@ mod tests {
         let msg = s.resolve("FOO").unwrap_err().to_string();
         assert!(msg.contains(&a.display().to_string()), "{msg}");
         assert!(msg.contains(&b.display().to_string()), "{msg}");
+    }
+
+    /// `/v1/models` lists only what a request can run: complete models with an engine here.
+    #[test]
+    fn list_shows_only_models_an_engine_here_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = toy_gguf(dir.path(), "m.gguf", "toy");
+        let s = source(
+            vec![
+                entry("runs", &path, "toy", &[]),
+                entry("odd", &path, "nope", &[]),
+                entry("gpu", &path, "qwen35", &[]),
+            ],
+            Some(PluginError::NotBuilt),
+        );
+        assert_eq!(s.list(), vec!["runs".to_string()]);
+    }
+
+    /// A model that cannot run here is refused with what is wrong, so the server answers 400 with
+    /// that `code` and clients do not retry.
+    #[test]
+    fn permanent_model_problems_have_their_own_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = toy_gguf(dir.path(), "m.gguf", "toy");
+        let mut half = entry("half", &path, "toy", &[]);
+        half.complete = false;
+        let s = source(
+            vec![
+                half,
+                entry("odd", &path, "nope", &[]),
+                entry("gpu", &path, "qwen35", &[]),
+            ],
+            Some(PluginError::NotBuilt),
+        );
+        let kind = |name: &str| match s.resolve(name) {
+            Err(ServeError::Unusable(k, _)) => k,
+            other => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(kind("half"), Unusable::Incomplete);
+        assert_eq!(kind("odd"), Unusable::UnsupportedArchitecture);
+        assert_eq!(kind("gpu"), Unusable::NoEngine);
+
+        let junk = dir.path().join("junk.gguf");
+        std::fs::write(&junk, b"not a gguf").unwrap();
+        assert_eq!(kind(junk.to_str().unwrap()), Unusable::NotGguf);
+        let bare = dir.path().join("bare.gguf");
+        std::fs::write(&bare, GgufBuilder::new().build()).unwrap();
+        assert_eq!(kind(bare.to_str().unwrap()), Unusable::NotGguf);
     }
 
     #[test]

@@ -357,6 +357,23 @@ async fn errors_are_openai_objects() {
     );
 }
 
+/// A model that cannot run here is a 400 with the problem as its `code` (SDKs retry 5xx); other
+/// failures stay 500.
+#[tokio::test]
+async fn permanent_model_problems_are_400() {
+    let addr = start(config(8192), None).await;
+    let mut body = chat("hi", 4);
+    body["model"] = json!("toy-half");
+    let (status, j) = post_json(addr, "/v1/chat/completions", &body).await;
+    assert_eq!(status, 400, "{j}");
+    assert_eq!(j["error"]["type"], "invalid_request_error", "{j}");
+    assert_eq!(j["error"]["code"], "incomplete_model", "{j}");
+    assert_eq!(j["error"]["param"], "model", "{j}");
+    body["model"] = json!("toy-broken");
+    let (status, j) = post_json(addr, "/v1/chat/completions", &body).await;
+    assert_eq!(status, 500, "{j}");
+}
+
 /// A cross-origin page can POST `text/plain` without a preflight; only `application/json` (with
 /// parameters) is read.
 #[tokio::test]

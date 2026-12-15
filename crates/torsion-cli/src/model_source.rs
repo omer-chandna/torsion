@@ -3,6 +3,7 @@
 use crate::commands::models;
 use crate::config::Config;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use torsion_catalog::Catalog;
 use torsion_gguf::GgufFile;
 use torsion_server::{ModelSource, ModelSpec, ServeError};
@@ -111,6 +112,9 @@ fn plugin_message(e: &PluginError) -> String {
 
 pub struct CliModelSource {
     scan: Box<dyn Fn() -> Vec<Entry> + Send + Sync>,
+    /// What the last scan found. Scanning opens every GGUF on the machine and takes about a second, so
+    /// it happens once at construction and again only when a name is not in here.
+    entries: Mutex<Vec<Entry>>,
     engines: Engines,
 }
 
@@ -123,12 +127,30 @@ impl CliModelSource {
     }
 
     pub fn new(scan: Box<dyn Fn() -> Vec<Entry> + Send + Sync>, engines: Engines) -> Self {
-        Self { scan, engines }
+        let entries = Mutex::new(scan());
+        Self {
+            scan,
+            entries,
+            engines,
+        }
     }
 
     /// Why no GPU engine is available, if that is so.
     pub fn plugin_note(&self) -> Option<String> {
         self.engines.plugin_error.as_ref().map(plugin_message)
+    }
+
+    fn cached(&self) -> Vec<Entry> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn rescan(&self) -> Vec<Entry> {
+        let found = (self.scan)();
+        *self.entries.lock().unwrap_or_else(|e| e.into_inner()) = found.clone();
+        found
     }
 
     fn spec(&self, name: &str, path: &Path, architecture: &str) -> Result<ModelSpec, ServeError> {
@@ -164,22 +186,34 @@ fn scan(cfg: &Config, catalog: &Catalog) -> Vec<Entry> {
         .collect()
 }
 
+/// The entries `name` picks out: an exact name or alias, else a case-insensitive one.
+fn matches<'a>(found: &'a [Entry], name: &str) -> Vec<&'a Entry> {
+    let by = |same: &dyn Fn(&str) -> bool| -> Vec<&Entry> {
+        found
+            .iter()
+            .filter(|e| same(&e.name) || e.aliases.iter().any(|a| same(a)))
+            .collect()
+    };
+    let hits = by(&|n| n == name);
+    if hits.is_empty() {
+        by(&|n| n.eq_ignore_ascii_case(name))
+    } else {
+        hits
+    }
+}
+
 fn unknown(name: &str) -> ServeError {
     ServeError::UnknownModel(name.to_string())
 }
 
 impl ModelSource for CliModelSource {
     fn resolve(&self, name: &str) -> Result<ModelSpec, ServeError> {
-        let found = (self.scan)();
-        let by = |same: &dyn Fn(&str) -> bool| -> Vec<&Entry> {
-            found
-                .iter()
-                .filter(|e| same(&e.name) || e.aliases.iter().any(|a| same(a)))
-                .collect()
-        };
-        let mut hits = by(&|n| n == name);
-        if hits.is_empty() {
-            hits = by(&|n| n.eq_ignore_ascii_case(name));
+        let mut found = self.cached();
+        let mut hits = matches(&found, name);
+        if hits.is_empty() && !Path::new(name).is_file() {
+            // Not known: a model pulled since the last scan may be there now.
+            found = self.rescan();
+            hits = matches(&found, name);
         }
         if hits.len() > 1 {
             let candidates: Vec<String> = hits.iter().map(|e| e.label()).collect();
@@ -212,7 +246,7 @@ impl ModelSource for CliModelSource {
     }
 
     fn list(&self) -> Vec<String> {
-        let found: Vec<Entry> = (self.scan)().into_iter().filter(|e| e.complete).collect();
+        let found: Vec<Entry> = self.cached().into_iter().filter(|e| e.complete).collect();
         let mut names: Vec<String> = Vec::new();
         for e in &found {
             // Two files can share a display name; the catalog id tells them apart and resolves.
@@ -259,6 +293,69 @@ mod tests {
             Box::new(move || entries.clone()),
             Engines::new(builtin_engines(), plugin_error),
         )
+    }
+
+    /// A source whose scanner counts its calls and returns what `entries` holds at the time.
+    fn counting_source(
+        entries: std::sync::Arc<std::sync::Mutex<Vec<Entry>>>,
+    ) -> (
+        CliModelSource,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let s = CliModelSource::new(
+            Box::new(move || {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                entries.lock().unwrap().clone()
+            }),
+            Engines::new(builtin_engines(), None),
+        );
+        (s, calls)
+    }
+
+    #[test]
+    fn repeated_resolves_of_a_known_name_do_not_rescan() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = toy_gguf(dir.path(), "m.gguf", "toy");
+        let entries = std::sync::Arc::new(std::sync::Mutex::new(vec![entry(
+            "toy-model:1b",
+            &path,
+            "toy",
+            &["cat:q4"],
+        )]));
+        let (s, calls) = counting_source(entries);
+        let after_new = calls.load(std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..3 {
+            s.resolve("toy-model:1b").unwrap();
+            s.resolve("cat:q4").unwrap();
+            s.list();
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), after_new);
+    }
+
+    #[test]
+    fn a_miss_rescans_once_and_finds_a_model_added_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = toy_gguf(dir.path(), "m.gguf", "toy");
+        let entries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (s, calls) = counting_source(entries.clone());
+        let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            s.resolve("late"),
+            Err(ServeError::UnknownModel(_))
+        ));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before + 1);
+        // pulled while the server runs
+        entries
+            .lock()
+            .unwrap()
+            .push(entry("late", &path, "toy", &[]));
+        assert_eq!(s.resolve("late").unwrap().gguf, path);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before + 2);
+        assert_eq!(s.list(), vec!["late".to_string()]);
+        s.resolve("late").unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before + 2);
     }
 
     #[test]

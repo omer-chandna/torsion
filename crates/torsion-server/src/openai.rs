@@ -24,6 +24,8 @@ pub struct ChatRequest {
     pub max_tokens: Option<u64>,
     pub max_completion_tokens: Option<u64>,
     pub stop: Option<Value>,
+    /// Choices to generate; only 1 is served.
+    pub n: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -57,6 +59,23 @@ impl ChatRequest {
 
     pub fn max_new(&self) -> Option<u64> {
         self.max_completion_tokens.or(self.max_tokens)
+    }
+
+    /// What the request asks that the server cannot do, before it is queued.
+    pub fn check(&self) -> Result<(), ApiError> {
+        if self.messages.is_empty() {
+            return Err(ApiError {
+                param: Some("messages"),
+                ..ApiError::invalid("`messages` must hold at least one message")
+            });
+        }
+        if self.n.is_some_and(|n| n != 1) {
+            return Err(ApiError {
+                param: Some("n"),
+                ..ApiError::invalid("this server returns one choice per request; `n` must be 1")
+            });
+        }
+        Ok(())
     }
 }
 

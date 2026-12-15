@@ -210,6 +210,9 @@ async fn chat(State(s): State<AppState>, body: Bytes) -> Response {
         Ok(r) => r,
         Err(e) => return ApiError::invalid(format!("bad JSON: {e}")).into_response(),
     };
+    if let Err(e) = req.check() {
+        return e.into_response();
+    }
     let stream = req.stream.unwrap_or(false);
     let (tx, mut rx) = unbounded_channel();
     if s.queue.send(Job { req, tx }).is_err() {

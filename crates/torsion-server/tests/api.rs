@@ -357,6 +357,33 @@ async fn errors_are_openai_objects() {
     );
 }
 
+/// One choice per request, and at least one message.
+#[tokio::test]
+async fn n_above_one_and_empty_messages_are_400() {
+    let addr = start(config(8192), None).await;
+    let mut body = chat("hi", 4);
+    for n in [2, 5] {
+        body["n"] = json!(n);
+        let (status, j) = post_json(addr, "/v1/chat/completions", &body).await;
+        assert_eq!(status, 400, "{j}");
+        assert_eq!(j["error"]["type"], "invalid_request_error", "{j}");
+        assert_eq!(j["error"]["param"], "n", "{j}");
+    }
+    for n in [json!(1), json!(null)] {
+        body["n"] = n;
+        let (status, j) = post_json(addr, "/v1/chat/completions", &body).await;
+        assert_eq!(status, 200, "{j}");
+    }
+    for body in [
+        json!({"model": "toy-a", "max_tokens": 4, "messages": []}),
+        json!({"model": "toy-a", "max_tokens": 4}),
+    ] {
+        let (status, j) = post_json(addr, "/v1/chat/completions", &body).await;
+        assert_eq!(status, 400, "{body}: {j}");
+        assert_eq!(j["error"]["param"], "messages", "{j}");
+    }
+}
+
 /// A model that cannot run here is a 400 with the problem as its `code` (SDKs retry 5xx); other
 /// failures stay 500.
 #[tokio::test]

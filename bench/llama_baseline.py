@@ -107,7 +107,9 @@ def render(template: str, messages: list[dict], **kwargs) -> str:
 
 def run_task(exe: Path, model: str, prompt: str, args, extra: list[str], env) -> dict:
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8", newline="") as f:
-        f.write(prompt)
+        # llama.cpp drops one trailing newline from a prompt file, which would turn the template's final "\n\n" into
+        # "\n" (another token); one extra newline restores it
+        f.write(prompt + "\n" if prompt.endswith("\n") else prompt)
         prompt_file = f.name
     gpu = [] if args.auto_fit else ["-ngl", "99"]  # without -ngl, llama.cpp fits layers / experts to free VRAM
     cmd = [str(exe), "-m", model, "-c", str(args.ctx), *gpu, "-fa", "on", "-no-cnv", "-f", prompt_file,

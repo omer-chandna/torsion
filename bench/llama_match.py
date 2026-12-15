@@ -1,0 +1,174 @@
+"""Does Torsion's greedy output agree with llama.cpp's (the reference implementation) on the coding prompts?
+
+    python bench/llama_match.py --model <gguf path> [--llama-bin <llama.cpp build/bin>] [--torsion <torsion binary>]
+        [--n 64] [--port 8091] [--path-add <folder with the CUDA runtime DLLs for llama.cpp>]
+
+The llama.cpp folder comes from --llama-bin or LLAMA_CPP_BIN. For each of the six chat requests of
+bench/data/coding_prompts.json it runs
+  - `torsion serve` (started here, on --port, stopped at the end): the request goes to /v1/chat/completions with
+    max_tokens = --n, so the server renders the GGUF's chat template and decodes greedily with speculation on;
+  - `llama-completion --temp 0 -n <n> --ignore-eos` on the same prompt, rendered by bench/llama_baseline.py with the
+    same template (llama.cpp 5d4c8ee crashes in its own chat mode with a system prompt).
+and compares the first --n generated tokens as text. The thinking block of the Qwen template is part of the text:
+the generation prompt ends in `<think>`, so the first tokens are reasoning, which the server returns as
+`reasoning_content`; reasoning and content are joined back with the closing tag before comparing.
+
+The gate (spec success criterion) is that all six prompts agree on the first 64 tokens. Exit status 0 if so.
+Exact agreement over long runs is not expected: near-tied logits flip on rounding differences between two correct
+implementations, so past 64 tokens the first character that differs is only reported, not judged.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import llama_baseline  # noqa: E402  (the chat template renderer and GGUF reader live there)
+
+ROOT = HERE.parent
+
+
+def die(msg: str) -> None:
+    sys.exit(f"error: {msg}")
+
+
+def post(url: str, body: dict, timeout: int) -> dict:
+    req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+class Serve:
+    """`torsion serve` on 127.0.0.1:port for the lifetime of the `with` block."""
+
+    def __init__(self, exe: Path, port: int, ctx: int, timeout: int):
+        self.base = f"http://127.0.0.1:{port}"
+        self.log = tempfile.NamedTemporaryFile("w+", suffix=".log", delete=False, encoding="utf-8")
+        self.proc = subprocess.Popen([str(exe), "serve", "--port", str(port), "--ctx", str(ctx)], stdout=self.log,
+                                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                die(f"torsion serve exited ({self.proc.returncode}):\n{self.tail()}")
+            try:
+                with urllib.request.urlopen(self.base + "/health", timeout=5) as r:
+                    if r.status == 200:
+                        return
+            except OSError:
+                pass
+            time.sleep(0.5)
+        self.close()
+        die("torsion serve did not become ready in time")
+
+    def tail(self) -> str:
+        self.log.flush()
+        return Path(self.log.name).read_text(encoding="utf-8", errors="replace")[-3000:]
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(30)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.log.close()
+        os.unlink(self.log.name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def torsion_text(serve: Serve, model: str, messages: list[dict], n: int, timeout: int) -> tuple[str, int]:
+    out = post(serve.base + "/v1/chat/completions",
+               {"model": model, "messages": messages, "max_tokens": n, "temperature": 0}, timeout)
+    msg = out["choices"][0]["message"]
+    reasoning, content = msg.get("reasoning_content") or "", msg.get("content") or ""
+    # the server splits at the closing tag and drops it; the prompt already supplied the opening one
+    text = reasoning + ("</think>\n\n" + content if content else "")
+    return text, out["usage"]["completion_tokens"]
+
+
+def llama_text(exe: Path, model: str, prompt: str, n: int, env: dict, timeout: int) -> str:
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8", newline="") as f:
+        f.write(prompt)
+        prompt_file = f.name
+    cmd = [str(exe), "-m", model, "-ngl", "99", "-fa", "on", "-no-cnv", "-f", prompt_file, "-n", str(n), "--temp",
+           "0", "--ignore-eos", "--no-display-prompt", "--no-warmup"]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+                           stdin=subprocess.DEVNULL, timeout=timeout)
+    finally:
+        os.unlink(prompt_file)
+    if p.returncode != 0:
+        die(f"llama-completion failed ({p.returncode}):\n{p.stderr[-3000:]}")
+    return p.stdout
+
+
+def agree_len(a: str, b: str) -> int:
+    return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--model", required=True, help="GGUF path (read for the chat template, and handed to both)")
+    ap.add_argument("--llama-bin", default=os.environ.get("LLAMA_CPP_BIN"),
+                    help="llama.cpp build/bin folder (default: $LLAMA_CPP_BIN)")
+    ap.add_argument("--torsion", default=None, help="torsion binary (default: target/release/torsion)")
+    ap.add_argument("--n", type=int, default=64, help="tokens to compare")
+    ap.add_argument("--port", type=int, default=8091)
+    ap.add_argument("--ctx", type=int, default=8192)
+    ap.add_argument("--timeout", type=int, default=600)
+    ap.add_argument("--path-add", action="append", default=[], help="folder prepended to PATH (CUDA runtime DLLs)")
+    args = ap.parse_args()
+
+    if not args.llama_bin:
+        die("give --llama-bin or set LLAMA_CPP_BIN to llama.cpp's build/bin folder")
+    suffix = ".exe" if os.name == "nt" else ""
+    llama = Path(args.llama_bin) / f"llama-completion{suffix}"
+    if not llama.is_file():
+        die(f"{llama} not found")
+    exe = Path(args.torsion) if args.torsion else ROOT / "target" / "release" / f"torsion{suffix}"
+    if not exe.is_file():
+        die(f"{exe} not found; build it with `cargo build --release --features cuda` or pass --torsion")
+    model = Path(args.model)
+    if not model.is_file():
+        die(f"{model} is not a file; --model must be a GGUF path")
+    env = dict(os.environ)
+    if args.path_add:
+        env["PATH"] = os.pathsep.join(args.path_add + [env.get("PATH", "")])
+
+    tasks = json.loads((ROOT / "bench" / "data" / "coding_prompts.json").read_text(encoding="utf-8"))["tasks"]
+    template = llama_baseline.chat_template(str(model))
+    agreeing = 0
+    # llama.cpp first, so that only one of the two holds the GPU at a time
+    ref = {t["name"]: llama_text(llama, str(model), llama_baseline.render(template, t["messages"]), args.n, env,
+                                 args.timeout) for t in tasks}
+    with Serve(exe, args.port, args.ctx, args.timeout) as serve:
+        for t in tasks:
+            ours, n_ours = torsion_text(serve, str(model), t["messages"], args.n, args.timeout)
+            theirs = ref[t["name"]]
+            k = agree_len(ours, theirs)
+            same = ours.strip() == theirs.strip() and n_ours == args.n
+            agreeing += same
+            print(f"{'MATCH' if same else 'DIFFER':6s} {t['name']:12s} {k:4d} / {len(ours):4d} chars agree "
+                  f"({n_ours} tokens)", flush=True)
+            if not same:
+                print(f"   torsion: {ours[max(0, k - 30):k + 60]!r}\n   llama:   {theirs[max(0, k - 30):k + 60]!r}")
+    print(f"\n{agreeing} / {len(tasks)} prompts agree on the first {args.n} tokens")
+    sys.exit(0 if agreeing == len(tasks) else 1)
+
+
+if __name__ == "__main__":
+    main()

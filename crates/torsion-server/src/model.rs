@@ -474,9 +474,9 @@ impl Worker {
             calls = parsed.calls;
             // A malformed call comes back as plain content.
             tail.content.push_str(&parsed.leftover);
+            parser.content.push_str(&parsed.leftover);
         }
         send_delta(&tail);
-        parser.content.push_str(&tail.content);
         let finish = if !calls.is_empty() {
             "tool_calls"
         } else if stopped || gen_out.out.finish == Finish::Stop {

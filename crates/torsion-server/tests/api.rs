@@ -361,6 +361,50 @@ async fn context_overflow_is_400() {
     assert_eq!(*loads.lock().unwrap(), ["loaded"]);
 }
 
+/// The text a request streams, content or reasoning.
+async fn streamed_text(addr: std::net::SocketAddr, body: &Value, field: &str) -> String {
+    let mut body = body.clone();
+    body["stream"] = json!(true);
+    let events = request(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&body.to_string()),
+    )
+    .await
+    .events()
+    .await;
+    events[..events.len() - 1]
+        .iter()
+        .map(|e| serde_json::from_str::<Value>(e).unwrap())
+        .filter_map(|c| c["choices"][0]["delta"][field].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// A generation that ends on `<`, which the parser holds back in case it is a tag, is not
+/// doubled at the end: the whole message equals the streamed deltas, for content and reasoning.
+#[tokio::test]
+async fn held_back_tail_is_not_duplicated() {
+    let addr = start(config(8192), None).await;
+    for (model, field) in [("toy-a", "content"), ("toy-think", "reasoning_content")] {
+        let mut found = false;
+        // The toy's next token depends on the position, so vary the length of the prompt.
+        for n in 1..200 {
+            let mut body = chat(&"a".repeat(n), 1);
+            body["model"] = json!(model);
+            if streamed_text(addr, &body, field).await != "<" {
+                continue;
+            }
+            found = true;
+            let (status, j) = post_json(addr, "/v1/chat/completions", &body).await;
+            assert_eq!(status, 200, "{j}");
+            assert_eq!(j["choices"][0]["message"][field], "<", "{model}: {j}");
+            break;
+        }
+        assert!(found, "no prompt of {model} ends on `<`");
+    }
+}
+
 #[tokio::test]
 async fn stop_strings_end_the_content() {
     let body = chat("hello world", 40);

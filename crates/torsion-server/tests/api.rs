@@ -721,6 +721,26 @@ async fn disconnect_stops_generation() {
     );
 }
 
+/// The handler reports a request as queued before the engine thread can take it, however slow
+/// the hook.
+#[tokio::test(flavor = "multi_thread")]
+async fn enqueued_comes_before_started() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let l = log.clone();
+    let hook: Hook = Arc::new(move |e| match e {
+        Event::Enqueued => {
+            std::thread::sleep(Duration::from_millis(100));
+            l.lock().unwrap().push("enqueued");
+        }
+        Event::Started => l.lock().unwrap().push("started"),
+        _ => {}
+    });
+    let addr = start(config(8192), Some(hook)).await;
+    let (status, j) = post_json(addr, "/v1/chat/completions", &chat("hi", 2)).await;
+    assert_eq!(status, 200, "{j}");
+    assert_eq!(*log.lock().unwrap(), ["enqueued", "started"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_requests_serialize() {
     let (a_body, b_body) = (chat("first request", 40), chat("second one", 40));

@@ -227,10 +227,11 @@ async fn chat(State(s): State<AppState>, body: Result<Bytes, BytesRejection>) ->
     }
     let stream = req.stream.unwrap_or(false);
     let (tx, mut rx) = unbounded_channel();
+    // Before the send: once queued, the engine thread may take the job (and report it started).
+    (s.hook)(Event::Enqueued);
     if s.queue.send(Job { req, tx }).is_err() {
         return ApiError::server("the engine thread is not running").into_response();
     }
-    (s.hook)(Event::Enqueued);
     // Dropping `rx` (the client left) is how the engine thread learns to stop.
     if stream {
         let first = match rx.recv().await {

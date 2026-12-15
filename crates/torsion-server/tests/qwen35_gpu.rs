@@ -10,19 +10,14 @@
 mod common;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use common::{post_json, request};
 use serde_json::{Value, json};
 use torsion_server::{AppState, ModelSource, ModelSpec, ServeError, ServerConfig, router};
 use torsion_sys::plugin::CudaPlugin;
 
-static GPU: Mutex<()> = Mutex::new(());
-
-fn gpu() -> MutexGuard<'static, ()> {
-    // A failed test must not poison the lock for the others.
-    GPU.lock().unwrap_or_else(|e| e.into_inner())
-}
+static GPU: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Qwen35 {
     gguf: PathBuf,
@@ -54,7 +49,7 @@ impl ModelSource for Qwen35 {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a GPU and TORSION_QWEN35_GGUF"]
 async fn chat_completion_streaming_equals_non_streaming() {
-    let _gpu = gpu();
+    let _gpu = GPU.lock().await;
     let gguf = std::env::var_os("TORSION_QWEN35_GGUF")
         .map(PathBuf::from)
         .expect("set TORSION_QWEN35_GGUF to the Qwen3.8 9B GGUF (architecture qwen35)");

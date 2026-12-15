@@ -551,6 +551,13 @@ async fn concurrent_requests_serialize() {
             solo["usage"]["completion_tokens"]
         );
     }
+    // The engine thread reports a request idle just after its reply is sent: wait for B's.
+    let mut idles = 0;
+    while idles < 2 {
+        if timeout(deadline(), ev_rx.recv()).await.unwrap().unwrap() == "idle" {
+            idles += 1;
+        }
+    }
     // One at a time: A started and finished before B started.
     assert_eq!(
         *log.lock().unwrap(),

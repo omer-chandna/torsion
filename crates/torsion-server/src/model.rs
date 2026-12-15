@@ -93,13 +93,15 @@ impl Default for ServerConfig {
 pub enum ServeError {
     Bind(String),
     UnknownModel(String),
+    /// The name matches more than one model; the message says which names to use instead.
+    Ambiguous(String),
     Load(String),
 }
 
 impl fmt::Display for ServeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Bind(m) | Self::Load(m) => f.write_str(m),
+            Self::Bind(m) | Self::Load(m) | Self::Ambiguous(m) => f.write_str(m),
             Self::UnknownModel(m) => write!(
                 f,
                 "unknown model `{m}`; run `torsion models` to list the models on this machine"
@@ -295,6 +297,12 @@ impl Worker {
         };
         self.source.resolve(&name).map_err(|e| match e {
             ServeError::UnknownModel(_) => ApiError::model_not_found(e.to_string()),
+            ServeError::Ambiguous(_) => {
+                let mut a = ApiError::invalid(e.to_string());
+                a.param = Some("model");
+                a.code = Some("ambiguous_model");
+                a
+            }
             other => ApiError::server(other.to_string()),
         })
     }

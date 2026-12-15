@@ -22,6 +22,17 @@ pub struct Entry {
     pub aliases: Vec<String>,
 }
 
+impl Entry {
+    /// What to call this model to pick it out: its catalog id with the quant, else its path.
+    fn label(&self) -> String {
+        self.aliases
+            .iter()
+            .find(|a| a.contains(':'))
+            .cloned()
+            .unwrap_or_else(|| self.path.display().to_string())
+    }
+}
+
 /// The engines this build can run, and why the GPU ones are missing when they are.
 pub struct Engines {
     list: Vec<EngineDesc>,
@@ -160,12 +171,25 @@ fn unknown(name: &str) -> ServeError {
 impl ModelSource for CliModelSource {
     fn resolve(&self, name: &str) -> Result<ModelSpec, ServeError> {
         let found = (self.scan)();
-        let by = |same: &dyn Fn(&str) -> bool| {
+        let by = |same: &dyn Fn(&str) -> bool| -> Vec<&Entry> {
             found
                 .iter()
-                .find(|e| same(&e.name) || e.aliases.iter().any(|a| same(a)))
+                .filter(|e| same(&e.name) || e.aliases.iter().any(|a| same(a)))
+                .collect()
         };
-        let entry = by(&|n| n == name).or_else(|| by(&|n| n.eq_ignore_ascii_case(name)));
+        let mut hits = by(&|n| n == name);
+        if hits.is_empty() {
+            hits = by(&|n| n.eq_ignore_ascii_case(name));
+        }
+        if hits.len() > 1 {
+            let candidates: Vec<String> = hits.iter().map(|e| e.label()).collect();
+            return Err(ServeError::Ambiguous(format!(
+                "model `{name}` matches {} models; name one of: {}",
+                hits.len(),
+                candidates.join(", ")
+            )));
+        }
+        let entry = hits.first().copied();
         if let Some(e) = entry {
             if !e.complete {
                 return Err(ServeError::Load(format!(
@@ -326,6 +350,45 @@ mod tests {
     }
 
     #[test]
+    fn a_name_shared_by_two_quants_is_ambiguous() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = toy_gguf(dir.path(), "a.gguf", "toy");
+        let b = toy_gguf(dir.path(), "b.gguf", "toy");
+        let s = source(
+            vec![
+                entry("Cat", &a, "toy", &["cat:q4_k_m", "cat"]),
+                entry("Cat", &b, "toy", &["cat:q6_k", "cat"]),
+            ],
+            None,
+        );
+        for name in ["cat", "Cat", "CAT"] {
+            let err = s.resolve(name).unwrap_err();
+            assert!(matches!(err, ServeError::Ambiguous(_)), "{name}: {err:?}");
+            let msg = err.to_string();
+            assert!(msg.contains("cat:q4_k_m"), "{msg}");
+            assert!(msg.contains("cat:q6_k"), "{msg}");
+        }
+        assert_eq!(s.resolve("cat:q6_k").unwrap().gguf, b);
+    }
+
+    #[test]
+    fn a_case_insensitive_collision_is_ambiguous_and_lists_paths_without_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = toy_gguf(dir.path(), "a.gguf", "toy");
+        let b = toy_gguf(dir.path(), "b.gguf", "toy");
+        let s = source(
+            vec![entry("Foo", &a, "toy", &[]), entry("foo", &b, "toy", &[])],
+            None,
+        );
+        // Each exact name is fine; a third spelling collides.
+        assert_eq!(s.resolve("Foo").unwrap().gguf, a);
+        assert_eq!(s.resolve("foo").unwrap().gguf, b);
+        let msg = s.resolve("FOO").unwrap_err().to_string();
+        assert!(msg.contains(&a.display().to_string()), "{msg}");
+        assert!(msg.contains(&b.display().to_string()), "{msg}");
+    }
+
+    #[test]
     fn an_incomplete_model_is_not_listed_and_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = toy_gguf(dir.path(), "m.gguf", "toy");
@@ -335,5 +398,92 @@ mod tests {
         assert!(s.list().is_empty());
         let msg = s.resolve("half").unwrap_err().to_string();
         assert!(msg.contains("incomplete"), "{msg}");
+    }
+
+    /// Real discovery: fixture GGUFs in an isolated models folder, found through `Config` and
+    /// the catalog, as `torsion models` finds them.
+    #[test]
+    fn real_discovery_resolves_what_torsion_models_prints() {
+        use crate::config::Config;
+        use torsion_catalog::{Catalog, CatalogFile, CatalogModel, CatalogQuant, WeightBreakdown};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let empty = |n: &str| {
+            let d = tmp.path().join(n);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        };
+        let models = empty("models");
+        let fixture = |file: &str, extra: &str| {
+            let path = models.join(file);
+            let bytes = GgufBuilder::new()
+                .kv("general.architecture", Value::String("toy".into()))
+                .kv("general.name", Value::String("Toy Cat".into()))
+                .kv("general.padding", Value::String(extra.into()))
+                .build();
+            std::fs::write(&path, &bytes).unwrap();
+            (path, bytes.len() as u64)
+        };
+        let (p4, n4) = fixture("toy-cat-q4.gguf", "");
+        let (p6, n6) = fixture("toy-cat-q6.gguf", "xxxxxxxxxxxxxxxxxxxx");
+        let quant = |name: &str, file: &str, size: u64| CatalogQuant {
+            name: name.into(),
+            label: name.to_uppercase(),
+            repo: "r".into(),
+            revision: "main".into(),
+            files: vec![CatalogFile {
+                path: file.into(),
+                size,
+                sha256: String::new(),
+            }],
+            weights: WeightBreakdown::default(),
+        };
+        let catalog = Catalog {
+            models: vec![CatalogModel {
+                id: "toy-cat".into(),
+                family: "toy".into(),
+                architecture: "toy".into(),
+                engine: "toy".into(),
+                license: "mit".into(),
+                max_context: 4096,
+                kv_bytes_per_token_fp16: 1,
+                experts: 0,
+                experts_per_token: 0,
+                quants: vec![
+                    quant("q4_k_m", "toy-cat-q4.gguf", n4),
+                    quant("q6_k", "toy-cat-q6.gguf", n6),
+                ],
+            }],
+        };
+        let mut cfg = Config::default();
+        cfg.paths.models_dir = Some(models.clone());
+        cfg.paths.ollama_dir = Some(empty("ollama"));
+        cfg.paths.lmstudio_dirs = vec![empty("lmstudio")];
+        cfg.paths.hf_hub_dir = Some(empty("hf"));
+        cfg.paths.llama_cpp_dir = Some(empty("llama"));
+
+        let s = CliModelSource::new(
+            Box::new(move || scan(&cfg, &catalog)),
+            Engines::new(builtin_engines(), None),
+        );
+        assert_eq!(s.list(), vec!["toy-cat:q4_k_m", "toy-cat:q6_k"]);
+        let q6 = s.resolve("toy-cat:q6_k").unwrap();
+        assert_eq!(q6.gguf, p6);
+        assert_eq!(q6.engine.name(), "toy");
+        assert_eq!(s.resolve("toy-cat:q4_k_m").unwrap().gguf, p4);
+        // The name `torsion models` prints is shared by both quants.
+        let msg = s.resolve("Toy Cat").unwrap_err().to_string();
+        assert!(
+            msg.contains("toy-cat:q4_k_m") && msg.contains("toy-cat:q6_k"),
+            "{msg}"
+        );
+        assert!(matches!(
+            s.resolve("toy-cat").unwrap_err(),
+            ServeError::Ambiguous(_)
+        ));
+        assert_eq!(
+            s.resolve("nope").unwrap_err(),
+            ServeError::UnknownModel("nope".into())
+        );
     }
 }

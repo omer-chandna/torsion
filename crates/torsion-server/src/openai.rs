@@ -199,6 +199,24 @@ impl ApiError {
         }
     }
 
+    /// 415: a POST whose body is not declared as JSON.
+    pub fn unsupported_media_type(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            code: Some("unsupported_media_type"),
+            ..Self::invalid(message)
+        }
+    }
+
+    /// 403: a request to a loopback server addressed to another host name.
+    pub fn forbidden_host(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            code: Some("forbidden_host"),
+            ..Self::invalid(message)
+        }
+    }
+
     pub fn server(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,

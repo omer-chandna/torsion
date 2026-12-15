@@ -277,8 +277,8 @@ async fn errors_are_openai_objects() {
     // closes while the client is still sending, and the reset can overtake the response).
     let big = "a".repeat(3 << 20);
     let head = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
-         Content-Length: {}\r\n\r\n",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         big.len()
     );
     let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -296,6 +296,103 @@ async fn errors_are_openai_objects() {
         reply.is_empty() || reply.starts_with(b"HTTP/1.1 413"),
         "{reply:?}"
     );
+}
+
+/// A cross-origin page can POST `text/plain` without a preflight; only `application/json` (with
+/// parameters) is read.
+#[tokio::test]
+async fn posts_need_a_json_content_type() {
+    let addr = start(config(8192), None).await;
+    let host = addr.to_string();
+    let body = chat("hi", 4).to_string();
+    for ct in [
+        Some("text/plain"),
+        Some("text/plain; charset=utf-8"),
+        Some("application/x-www-form-urlencoded"),
+        Some("multipart/form-data; boundary=x"),
+        Some("application/jsonx"),
+        None,
+    ] {
+        let r = request_with(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(&body),
+            Some(&host),
+            ct,
+        )
+        .await;
+        assert_eq!(r.status, 415, "{ct:?}");
+        let j = r.json().await;
+        assert_eq!(j["error"]["type"], "invalid_request_error", "{j}");
+        assert_eq!(j["error"]["code"], "unsupported_media_type", "{j}");
+    }
+    for ct in [
+        "application/json",
+        "application/json; charset=utf-8",
+        "Application/JSON",
+    ] {
+        let r = request_with(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(&body),
+            Some(&host),
+            Some(ct),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{ct}");
+    }
+}
+
+/// On a loopback bind only the loopback names may be the `Host`: a page on another name that
+/// resolves to 127.0.0.1 (DNS rebinding) is refused.
+#[tokio::test]
+async fn a_foreign_host_is_refused_on_a_loopback_bind() {
+    let addr = start(config(8192), None).await;
+    let port = addr.port();
+    let body = chat("hi", 4).to_string();
+    let foreign = [
+        "evil.example".to_string(),
+        format!("evil.example:{port}"),
+        "localhost.evil.example".into(),
+        "127.0.0.1.nip.io".into(),
+        "192.168.1.5".into(),
+        format!("localhost:{port}x"),
+        String::new(),
+    ];
+    for host in foreign.iter().map(|h| Some(h.as_str())).chain([None]) {
+        for (method, path, b) in [
+            ("POST", "/v1/chat/completions", Some(body.as_str())),
+            ("GET", "/v1/models", None),
+        ] {
+            let r = request_with(addr, method, path, b, host, Some("application/json")).await;
+            assert_eq!(r.status, 403, "{method} {path} with Host {host:?}");
+            let j = r.json().await;
+            assert_eq!(j["error"]["type"], "invalid_request_error", "{j}");
+            assert_eq!(j["error"]["code"], "forbidden_host", "{j}");
+        }
+    }
+    for host in [
+        "localhost".to_string(),
+        format!("localhost:{port}"),
+        "LocalHost".into(),
+        "127.0.0.1".into(),
+        format!("127.0.0.1:{port}"),
+        "[::1]".into(),
+        format!("[::1]:{port}"),
+    ] {
+        let r = request_with(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(&body),
+            Some(&host),
+            Some("application/json"),
+        )
+        .await;
+        assert_eq!(r.status, 200, "Host {host}");
+    }
 }
 
 #[tokio::test]

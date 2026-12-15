@@ -169,17 +169,44 @@ fn find(hay: &[u8], pat: &[u8]) -> Option<usize> {
     hay.windows(pat.len()).position(|w| w == pat)
 }
 
-/// Sends one request (`Connection: close`) and reads the response head.
+/// Sends one request (`Connection: close`, `Host` the server's address, a JSON content type) and
+/// reads the response head.
 pub async fn request(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> Resp {
-    let body = body.unwrap_or("");
-    send(addr, method, path, body).await
+    let host = addr.to_string();
+    request_with(
+        addr,
+        method,
+        path,
+        body,
+        Some(&host),
+        Some("application/json"),
+    )
+    .await
 }
 
-async fn send(addr: SocketAddr, method: &str, path: &str, body: &str) -> Resp {
+/// As [`request`], with the `Host` and `Content-Type` headers given (`None` leaves one out).
+pub async fn request_with(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    host: Option<&str>,
+    content_type: Option<&str>,
+) -> Resp {
+    let mut head = String::new();
+    if let Some(h) = host {
+        head.push_str(&format!("Host: {h}\r\n"));
+    }
+    if let Some(c) = content_type {
+        head.push_str(&format!("Content-Type: {c}\r\n"));
+    }
+    send(addr, method, path, body.unwrap_or(""), &head).await
+}
+
+async fn send(addr: SocketAddr, method: &str, path: &str, body: &str, head: &str) -> Resp {
     let sock = TcpStream::connect(addr).await.unwrap();
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\n{head}Connection: close\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
     let (mut sock, mut w) = sock.into_split();

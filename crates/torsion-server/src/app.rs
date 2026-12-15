@@ -6,7 +6,9 @@ use std::sync::mpsc::Sender;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{HeaderMap, Method, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -30,6 +32,8 @@ pub struct AppState {
     source: Arc<dyn ModelSource>,
     ctx: usize,
     hook: Hook,
+    /// Bound to a loopback address: requests must name a loopback host (see [`guard`]).
+    loopback: bool,
 }
 
 impl AppState {
@@ -49,6 +53,7 @@ impl AppState {
             source,
             ctx: cfg.ctx,
             hook,
+            loopback: is_loopback_host(&cfg.host),
         })
     }
 }
@@ -63,7 +68,87 @@ pub fn router(state: AppState) -> Router {
         .route("/chat/completions", post(chat))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
+}
+
+/// Whether `host`, a `--host` value, is a loopback address or `localhost`.
+pub fn is_loopback_host(host: &str) -> bool {
+    let h = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether `authority` (a `Host` header or a request URI's authority) is `localhost`,
+/// `127.0.0.1` or `[::1]`, with an optional port.
+fn loopback_authority(authority: &str) -> bool {
+    let (name, rest) = match authority.find(']') {
+        Some(i) if authority.starts_with('[') => authority.split_at(i + 1),
+        _ => authority.split_at(authority.find(':').unwrap_or(authority.len())),
+    };
+    let port = rest.is_empty()
+        || rest
+            .strip_prefix(':')
+            .is_some_and(|p| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()));
+    port && (name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1" || name == "[::1]")
+}
+
+/// Whether every host the request names (its `Host` headers and its URI's authority, at least
+/// one of them) is a loopback one.
+fn addressed_to_loopback(req: &Request) -> bool {
+    let mut named = false;
+    for v in req.headers().get_all(header::HOST) {
+        named = true;
+        if !v.to_str().is_ok_and(loopback_authority) {
+            return false;
+        }
+    }
+    if let Some(a) = req.uri().authority() {
+        named = true;
+        if !loopback_authority(a.as_str()) {
+            return false;
+        }
+    }
+    named
+}
+
+/// Whether the body is declared as JSON: one `Content-Type`, `application/json` with any
+/// parameters.
+fn declared_json(headers: &HeaderMap) -> bool {
+    let mut all = headers.get_all(header::CONTENT_TYPE).iter();
+    match (all.next(), all.next()) {
+        (Some(v), None) => v.to_str().is_ok_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json"))
+        }),
+        _ => false,
+    }
+}
+
+/// Keeps web pages out. A page in the user's browser can send requests here: a `text/plain`
+/// POST needs no CORS preflight, so only JSON bodies are read; and a page on a name that
+/// resolves to 127.0.0.1 (DNS rebinding) shows its own name in `Host`, so a server bound to a
+/// loopback address answers only requests addressed to a loopback name.
+async fn guard(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    if s.loopback && !addressed_to_loopback(&req) {
+        return ApiError::forbidden_host(
+            "this server listens on a loopback address and answers only requests addressed to \
+             localhost, 127.0.0.1 or [::1]",
+        )
+        .into_response();
+    }
+    if req.method() == Method::POST && !declared_json(req.headers()) {
+        return ApiError::unsupported_media_type(
+            "the request body must be JSON, sent with `Content-Type: application/json`",
+        )
+        .into_response();
+    }
+    next.run(req).await
 }
 
 /// Binds `cfg.host:cfg.port`.

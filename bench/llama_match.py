@@ -9,9 +9,8 @@ bench/data/coding_prompts.json it runs
     max_tokens = --n, so the server renders the GGUF's chat template and decodes greedily with speculation on;
   - `llama-completion --temp 0 -n <n> --ignore-eos` on the same prompt, rendered by bench/llama_baseline.py with the
     same template (llama.cpp 5d4c8ee crashes in its own chat mode with a system prompt).
-and compares the first --n generated tokens as text. The thinking block of the Qwen template is part of the text:
-the generation prompt ends in `<think>`, so the first tokens are reasoning, which the server returns as
-`reasoning_content`; reasoning and content are joined back with the closing tag before comparing.
+and compares the first --n generated tokens as text. If the server splits reasoning from content, the two are joined
+back with the closing think tag before comparing.
 
 The gate (spec success criterion) is that all six prompts agree on the first 64 tokens. Exit status 0 if so.
 Exact agreement over long runs is not expected: near-tied logits flip on rounding differences between two correct
@@ -95,14 +94,17 @@ def torsion_text(serve: Serve, model: str, messages: list[dict], n: int, timeout
                {"model": model, "messages": messages, "max_tokens": n, "temperature": 0}, timeout)
     msg = out["choices"][0]["message"]
     reasoning, content = msg.get("reasoning_content") or "", msg.get("content") or ""
-    # the server splits at the closing tag and drops it; the prompt already supplied the opening one
-    text = reasoning + ("</think>\n\n" + content if content else "")
+    # a prompt that already ends in a closed think block (the template's default) gives no reasoning; otherwise the
+    # server splits at the closing tag and drops it, and the prompt already supplied the opening one
+    text = reasoning + "</think>\n\n" + content if reasoning and content else reasoning + content
     return text, out["usage"]["completion_tokens"]
 
 
 def llama_text(exe: Path, model: str, prompt: str, n: int, env: dict, timeout: int) -> str:
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8", newline="") as f:
-        f.write(prompt)
+        # llama.cpp drops one trailing newline from a prompt file, which would turn the template's final "\n\n" into
+        # "\n" (another token); one extra newline restores it
+        f.write(prompt + "\n" if prompt.endswith("\n") else prompt)
         prompt_file = f.name
     cmd = [str(exe), "-m", model, "-ngl", "99", "-fa", "on", "-no-cnv", "-f", prompt_file, "-n", str(n), "--temp",
            "0", "--ignore-eos", "--no-display-prompt", "--no-warmup"]

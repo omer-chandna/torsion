@@ -1710,12 +1710,16 @@ dependencies = [
  "sha2",
  "tempfile",
  "tiny_http",
+ "tokio",
  "toml",
  "torsion-catalog",
  "torsion-fetch",
  "torsion-gguf",
  "torsion-hw",
+ "torsion-runtime",
+ "torsion-server",
  "torsion-sys",
+ "torsion-tokenizer",
 ]
 
 [[package]]

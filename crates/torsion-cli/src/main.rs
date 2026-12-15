@@ -1,5 +1,6 @@
 mod commands;
 mod config;
+mod model_source;
 mod paths;
 mod table;
 
@@ -25,6 +26,10 @@ enum Command {
     Pull(commands::pull::Args),
     /// Read and change the configuration.
     Config(commands::config::Args),
+    /// Serve an OpenAI-compatible API.
+    Serve(commands::serve::Args),
+    /// Measure decode speed on a model.
+    Bench(commands::bench::Args),
 }
 
 fn version_string() -> String {
@@ -50,6 +55,8 @@ fn main() {
         Command::Models(a) => commands::models::run(a),
         Command::Pull(a) => commands::pull::run(a),
         Command::Config(a) => commands::config::run(a),
+        Command::Serve(a) => commands::serve::run(a),
+        Command::Bench(a) => commands::bench::run(a),
     };
     if let Err(e) = result {
         eprintln!("error: {e:#}");

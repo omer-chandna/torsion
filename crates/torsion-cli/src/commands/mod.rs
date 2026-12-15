@@ -1,10 +1,12 @@
 //! The `torsion` subcommands and what they share.
 
+pub mod bench;
 pub mod config;
 pub mod hw;
 pub mod models;
 pub mod pull;
 pub mod recommend;
+pub mod serve;
 
 use crate::{config::Config, paths};
 use anyhow::{Context, Result};

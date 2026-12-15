@@ -766,3 +766,55 @@ fn min_ctx_help_explains_it_hides_rows_that_do_not_fit() {
             "rows that don't fit have no context and are hidden by this filter",
         ));
 }
+
+#[test]
+fn serve_help_lists_flags() {
+    let out = Command::cargo_bin("torsion")
+        .unwrap()
+        .args(["serve", "--help"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8(out).unwrap();
+    for flag in ["--host", "--port", "--ctx", "--kv"] {
+        assert!(text.contains(flag), "serve --help lacks {flag}:\n{text}");
+    }
+    for default in ["127.0.0.1", "8090", "32768", "fp16"] {
+        assert!(text.contains(default), "no default {default}:\n{text}");
+    }
+}
+
+#[test]
+fn serve_takes_no_model_argument() {
+    Command::cargo_bin("torsion")
+        .unwrap()
+        .args(["serve", "some-model"])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn bench_unknown_model_errors_with_hint() {
+    let e = Env::new();
+    e.isolate_model_roots("");
+    e.cmd()
+        .args(["bench", "no-such-model"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unknown model `no-such-model`"))
+        .stderr(predicate::str::contains("torsion models"));
+}
+
+#[test]
+fn bench_help_lists_flags() {
+    Command::cargo_bin("torsion")
+        .unwrap()
+        .args(["bench", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--suite"))
+        .stdout(predicate::str::contains("--reps"))
+        .stdout(predicate::str::contains("--output"));
+}

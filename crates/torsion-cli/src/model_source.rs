@@ -188,11 +188,20 @@ impl ModelSource for CliModelSource {
     }
 
     fn list(&self) -> Vec<String> {
-        (self.scan)()
-            .into_iter()
-            .filter(|e| e.complete)
-            .map(|e| e.name)
-            .collect()
+        let found: Vec<Entry> = (self.scan)().into_iter().filter(|e| e.complete).collect();
+        let mut names: Vec<String> = Vec::new();
+        for e in &found {
+            // Two files can share a display name; the catalog id tells them apart and resolves.
+            let clash = found.iter().filter(|o| o.name == e.name).count() > 1;
+            let name = match e.aliases.first() {
+                Some(alias) if clash => alias.clone(),
+                _ => e.name.clone(),
+            };
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
     }
 }
 
@@ -297,6 +306,23 @@ mod tests {
         let msg = s.resolve("q").unwrap_err().to_string();
         assert!(msg.contains("torsion_cuda"), "{msg}");
         assert!(msg.contains("--features cuda"), "{msg}");
+    }
+
+    #[test]
+    fn same_named_files_are_listed_by_catalog_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = toy_gguf(dir.path(), "a.gguf", "toy");
+        let b = toy_gguf(dir.path(), "b.gguf", "toy");
+        let s = source(
+            vec![
+                entry("Same", &a, "toy", &["m:q4", "m"]),
+                entry("Same", &b, "toy", &["m:q6", "m"]),
+                entry("other", &a, "toy", &[]),
+            ],
+            None,
+        );
+        assert_eq!(s.list(), vec!["m:q4", "m:q6", "other"]);
+        assert_eq!(s.resolve("m:q6").unwrap().gguf, b);
     }
 
     #[test]

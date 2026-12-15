@@ -40,7 +40,9 @@ torsion serve --port 8080 --ctx 16384 --kv kv8
 torsion bench <name from torsion models> --reps 2 --output bench.json
 ```
 
-`torsion serve` takes no model argument. Each request's `model` field names one: a name printed by `torsion models`, a catalog id of a downloaded model (`qwen4-35b-a3b:q6_k`), or the path of a GGUF file. A name that matches more than one model is refused with a 400 that lists the ids to use instead. The model loads on its first request and unloads after an hour without any; requests run one at a time. Decoding is greedy and speculative, so `temperature`, `top_p` and `top_k` are ignored. Press Ctrl-C to stop it.
+`torsion serve` takes no model argument. Each request's `model` field names one: a name printed by `torsion models`, a catalog id of a downloaded model (`qwen4-35b-a3b:q6_k`), or the absolute path of a file ending in `.gguf` (on Windows a drive-letter path such as `C:\models\m.gguf`; network shares and `\\?\` or `\\.\` paths are refused). A model `torsion models` found, such as an Ollama blob with no extension, also answers to its own path. A name that matches more than one model is refused with a 400 that lists the ids to use instead. The model loads on its first request and unloads after an hour without any; requests run one at a time. Decoding is greedy and speculative, so `temperature`, `top_p` and `top_k` are ignored. Press Ctrl-C to stop it.
+
+The API has no authentication. It reads a POST body only when it is sent as `Content-Type: application/json` (else 415), and on a loopback address (the default is 127.0.0.1) it answers only requests addressed to `localhost`, `127.0.0.1` or `[::1]` (else 403), so web pages open in your browser cannot use it. A `--host` that is not a loopback address lets every machine that can reach it use the API; `torsion serve` warns when it starts that way.
 
 A request whose prompt plus `max_tokens` is longer than `--ctx` gets a 400 `context_length_exceeded`, so give OpenCode a model limit that fits. In `opencode.json`:
 

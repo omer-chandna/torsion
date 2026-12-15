@@ -795,6 +795,21 @@ fn serve_takes_no_model_argument() {
         .failure();
 }
 
+/// 192.0.2.1 (TEST-NET-1) is on no interface, so the bind fails after the warning.
+#[test]
+fn serve_warns_when_the_host_is_not_loopback() {
+    let e = Env::new();
+    e.isolate_model_roots("");
+    e.cmd()
+        .args(["serve", "--host", "192.0.2.1", "--port", "0"])
+        .timeout(std::time::Duration::from_secs(60))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "warning: --host 192.0.2.1 is not a loopback address",
+        ));
+}
+
 #[test]
 fn bench_unknown_model_errors_with_hint() {
     let e = Env::new();

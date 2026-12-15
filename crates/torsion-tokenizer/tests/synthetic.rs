@@ -473,3 +473,13 @@ fn a_gguf_without_a_template_is_an_error() {
     }));
     assert!(matches!(bad, Err(TokenizerError::Template(_))));
 }
+
+#[test]
+fn a_megabyte_of_spaces_is_not_truncated() {
+    let t = tok(&Spec::default());
+    let s = format!("{}word\n{}", " ".repeat(1 << 20), " ".repeat(1 << 16));
+    let start = std::time::Instant::now();
+    let ids = t.encode(&s);
+    eprintln!("{} ids in {:?}", ids.len(), start.elapsed());
+    assert_eq!(t.decode(&ids), s);
+}

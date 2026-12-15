@@ -245,6 +245,14 @@ impl ApiError {
         }
     }
 
+    /// 503: the server is shutting down.
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            ..Self::server(message)
+        }
+    }
+
     pub fn server(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,

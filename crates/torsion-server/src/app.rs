@@ -1,8 +1,12 @@
 //! The HTTP side: the router and its handlers. Nothing here blocks on the engine.
 
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -36,6 +40,10 @@ pub struct AppState {
     hook: Hook,
     /// Bound to a loopback address: requests must name a loopback host (see [`guard`]).
     loopback: bool,
+    /// Set when shutdown begins: the engine thread stops the request in progress.
+    stopping: Arc<AtomicBool>,
+    /// The engine thread, joined when the server has shut down.
+    engine: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl AppState {
@@ -50,12 +58,16 @@ impl AppState {
         source: Arc<dyn ModelSource>,
         hook: Hook,
     ) -> Result<Self, ServeError> {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let (queue, engine) = spawn(cfg, source.clone(), hook.clone(), stopping.clone())?;
         Ok(Self {
-            queue: spawn(cfg, source.clone(), hook.clone())?,
+            queue,
             source,
             ctx: cfg.ctx,
             hook,
             loopback: is_loopback_host(&cfg.host),
+            stopping,
+            engine: Arc::new(Mutex::new(Some(engine))),
         })
     }
 }
@@ -161,22 +173,84 @@ pub async fn bind(cfg: &ServerConfig) -> Result<TcpListener, ServeError> {
         .map_err(|e| ServeError::Bind(format!("cannot listen on {}:{}: {e}", cfg.host, cfg.port)))
 }
 
-/// Serves on an already bound listener until Ctrl-C.
+/// How long the shutdown after the first Ctrl-C may take before the process quits anyway.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
+/// Serves on an already bound listener until Ctrl-C (see [`serve_until`]). A second Ctrl-C, or a
+/// shutdown that takes longer than 10 s, exits the process.
 pub async fn serve_listener(
     listener: TcpListener,
     cfg: ServerConfig,
     source: Arc<dyn ModelSource>,
 ) -> Result<(), ServeError> {
-    let app = router(AppState::new(&cfg, source)?);
+    let state = AppState::new(&cfg, source)?;
+    let ctrl_c = || async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    serve_until(listener, state, ctrl_c, SHUTDOWN_GRACE, || {
+        eprintln!("[serve] quitting without waiting for the engine");
+        std::process::exit(130)
+    })
+    .await
+}
+
+/// Serves until `stop()` completes, then shuts down: no new connections, the request in
+/// progress ends at its next step (queued ones get a 503), open responses finish, and the engine
+/// thread is joined after it drops the model. If `stop()` completes again, or the shutdown takes
+/// longer than `grace`, `quit` runs (the CLI's exits the process).
+#[doc(hidden)]
+pub async fn serve_until<F, Fut>(
+    listener: TcpListener,
+    state: AppState,
+    mut stop: F,
+    grace: Duration,
+    quit: impl FnOnce() + Send + 'static,
+) -> Result<(), ServeError>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     if let Ok(addr) = listener.local_addr() {
         eprintln!("[serve] OpenAI-compatible API on http://{addr}/v1");
     }
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+    let (stopping, engine, hook) = (
+        state.stopping.clone(),
+        state.engine.clone(),
+        state.hook.clone(),
+    );
+    // Dropped when this function returns, which tells the watchdog the shutdown finished.
+    let (done, finished) = tokio::sync::oneshot::channel::<()>();
+    let first = stop();
+    let shutdown = async move {
+        first.await;
+        eprintln!(
+            "[serve] shutting down: the request in progress stops at its next step; press \
+             Ctrl-C again to quit at once"
+        );
+        stopping.store(true, Ordering::SeqCst);
+        hook(Event::Stopping);
+        let again = stop();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = finished => return,
+                _ = again => {}
+                _ = tokio::time::sleep(grace) => {}
+            }
+            quit();
+        });
+    };
+    axum::serve(listener, router(state))
+        .with_graceful_shutdown(shutdown)
         .await
-        .map_err(|e| ServeError::Bind(format!("server error: {e}")))
+        .map_err(|e| ServeError::Bind(format!("server error: {e}")))?;
+    // Every handler, and with it every sender of the queue, is gone: the engine thread finishes,
+    // drops the model and ends.
+    let thread = engine.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(t) = thread {
+        let _ = tokio::task::spawn_blocking(move || t.join()).await;
+    }
+    drop(done);
+    Ok(())
 }
 
 /// Binds and serves.

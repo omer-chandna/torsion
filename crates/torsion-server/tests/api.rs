@@ -759,6 +759,7 @@ async fn concurrent_requests_serialize() {
             Event::Idle => "idle",
             Event::Loaded => "loaded",
             Event::Unloaded => "unloaded",
+            Event::Stopping => "stopping",
             Event::Tokens { .. } => {
                 if !held.swap(true, Ordering::SeqCst) {
                     let _ = ev_tx.send("holding");

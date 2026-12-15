@@ -11,7 +11,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -166,6 +168,8 @@ pub enum Event<'a> {
     },
     /// The request is over (finished, failed or cancelled).
     Idle,
+    /// The server began shutting down.
+    Stopping,
 }
 
 #[doc(hidden)]
@@ -188,12 +192,15 @@ pub(crate) struct Job {
     pub tx: UnboundedSender<Msg>,
 }
 
-/// Starts the engine thread. It ends when every sender of the returned queue is dropped.
+/// Starts the engine thread. It ends, dropping the model, when every sender of the returned queue
+/// is dropped. Once `stopping` is set, the request in progress ends at its next step and queued
+/// ones are refused.
 pub(crate) fn spawn(
     cfg: &ServerConfig,
     source: Arc<dyn ModelSource>,
     hook: Hook,
-) -> Result<Sender<Job>, ServeError> {
+    stopping: Arc<AtomicBool>,
+) -> Result<(Sender<Job>, JoinHandle<()>), ServeError> {
     let (tx, rx) = channel();
     let worker = Worker {
         rx,
@@ -202,14 +209,15 @@ pub(crate) fn spawn(
         idle: cfg.idle_unload,
         source,
         hook,
+        stopping,
         loaded: None,
         text: None,
     };
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("torsion-engine".into())
         .spawn(move || worker.run())
         .map_err(|e| ServeError::Load(format!("cannot start the engine thread: {e}")))?;
-    Ok(tx)
+    Ok((tx, thread))
 }
 
 // --------------------------------------------------------------------------------- worker
@@ -239,6 +247,7 @@ struct Worker {
     idle: Duration,
     source: Arc<dyn ModelSource>,
     hook: Hook,
+    stopping: Arc<AtomicBool>,
     loaded: Option<Loaded>,
     /// The text side of the model last asked for, by gguf path.
     text: Option<(PathBuf, Arc<Text>)>,
@@ -292,6 +301,7 @@ impl Worker {
             };
             self.handle(job);
         }
+        self.unload();
     }
 
     fn unload(&mut self) {
@@ -307,6 +317,10 @@ impl Worker {
             started: Cell::new(false),
         };
         if out.gone() {
+            return;
+        }
+        if self.stopping.load(Ordering::SeqCst) {
+            out.fail(ApiError::unavailable("the server is shutting down"));
             return;
         }
         (self.hook)(Event::Started);
@@ -372,6 +386,7 @@ impl Worker {
         let spec = self.resolve(req)?;
         let t = self.text_for(&spec)?;
         let hook = self.hook.clone();
+        let stopping = self.stopping.clone();
         let ctx = self.ctx;
 
         let tools = req.active_tools();
@@ -461,7 +476,7 @@ impl Worker {
                 total,
                 gone: &|| out.gone(),
             });
-            if stopped || out.gone() {
+            if stopped || out.gone() || stopping.load(Ordering::SeqCst) {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())

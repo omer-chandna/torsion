@@ -384,6 +384,22 @@ async fn n_above_one_and_empty_messages_are_400() {
     }
 }
 
+/// A body just over the limit gets a 413 OpenAI error object.
+#[tokio::test]
+async fn an_oversized_body_is_a_413_error_object() {
+    let addr = start(config(8192), None).await;
+    let big = format!("{{\"pad\": \"{}\"}}", "a".repeat(2 << 20));
+    let r = request(addr, "POST", "/v1/chat/completions", Some(&big)).await;
+    assert_eq!(r.status, 413);
+    let j = r.json().await;
+    assert_eq!(j["error"]["type"], "invalid_request_error", "{j}");
+    assert_eq!(j["error"]["code"], "request_too_large", "{j}");
+    assert!(
+        j["error"]["message"].as_str().unwrap().contains("2 MiB"),
+        "{j}"
+    );
+}
+
 /// A model that cannot run here is a 400 with the problem as its `code` (SDKs retry 5xx); other
 /// failures stay 500.
 #[tokio::test]

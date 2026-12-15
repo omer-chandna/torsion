@@ -218,6 +218,15 @@ impl ApiError {
         }
     }
 
+    /// 413: a body over the server's limit.
+    pub fn too_large(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            code: Some("request_too_large"),
+            ..Self::invalid(message)
+        }
+    }
+
     /// 415: a POST whose body is not declared as JSON.
     pub fn unsupported_media_type(message: impl Into<String>) -> Self {
         Self {

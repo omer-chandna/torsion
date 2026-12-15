@@ -189,8 +189,16 @@ pub struct Resp {
     chunked: bool,
     len: usize,
     sock: OwnedReadHalf,
-    _w: Option<OwnedWriteHalf>,
+    /// The write half, open until the response is dropped: the server drops a connection whose
+    /// client shuts its sending side before the response.
+    _w: Writer,
     buf: Vec<u8>,
+}
+
+enum Writer {
+    Here(OwnedWriteHalf),
+    /// Still sending a large body; the task's output is the write half.
+    Sending(tokio::task::JoinHandle<OwnedWriteHalf>),
 }
 
 fn find(hay: &[u8], pat: &[u8]) -> Option<usize> {
@@ -243,14 +251,13 @@ async fn send(addr: SocketAddr, method: &str, path: &str, body: &str, head: &str
     // side, so the response can be read.
     let w = if body.len() > 1 << 20 {
         let body = body.to_owned();
-        tokio::spawn(async move {
+        Writer::Sending(tokio::spawn(async move {
             let _ = w.write_all(body.as_bytes()).await;
             w
-        });
-        None
+        }))
     } else {
         w.write_all(body.as_bytes()).await.unwrap();
-        Some(w)
+        Writer::Here(w)
     };
     let mut buf = Vec::new();
     let end = loop {

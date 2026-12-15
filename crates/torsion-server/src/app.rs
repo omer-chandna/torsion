@@ -6,6 +6,7 @@ use std::sync::mpsc::Sender;
 
 use axum::Router;
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, Method, header};
 use axum::middleware::{self, Next};
@@ -24,6 +25,7 @@ use crate::openai::{ApiError, ChatRequest};
 /// Largest request body. Tokenizing is quadratic in the length of one word, so this is also what
 /// bounds the work a request can cause.
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
+const BODY_LIMIT_TEXT: &str = "2 MiB";
 
 /// What the handlers share: the queue to the engine thread and the model source.
 #[derive(Clone)]
@@ -205,7 +207,17 @@ async fn models(State(s): State<AppState>) -> Response {
     axum::Json(json!({"object": "list", "data": data})).into_response()
 }
 
-async fn chat(State(s): State<AppState>, body: Bytes) -> Response {
+async fn chat(State(s): State<AppState>, body: Result<Bytes, BytesRejection>) -> Response {
+    let body = match body {
+        Ok(b) => b,
+        Err(e) if e.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE => {
+            return ApiError::too_large(format!(
+                "the request body is over the {BODY_LIMIT_TEXT} limit"
+            ))
+            .into_response();
+        }
+        Err(e) => return ApiError::invalid(e.body_text()).into_response(),
+    };
     let req: ChatRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return ApiError::invalid(format!("bad JSON: {e}")).into_response(),

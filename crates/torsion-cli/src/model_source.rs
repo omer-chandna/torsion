@@ -186,7 +186,8 @@ fn scan(cfg: &Config, catalog: &Catalog) -> Vec<Entry> {
         .collect()
 }
 
-/// The entries `name` picks out: an exact name or alias, else a case-insensitive one.
+/// The entries `name` picks out: an exact name, alias or path, else a case-insensitive name or
+/// alias.
 fn matches<'a>(found: &'a [Entry], name: &str) -> Vec<&'a Entry> {
     let by = |same: &dyn Fn(&str) -> bool| -> Vec<&Entry> {
         found
@@ -194,6 +195,11 @@ fn matches<'a>(found: &'a [Entry], name: &str) -> Vec<&'a Entry> {
             .filter(|e| same(&e.name) || e.aliases.iter().any(|a| same(a)))
             .collect()
     };
+    let at = Path::new(name);
+    let hits: Vec<&Entry> = found.iter().filter(|e| e.path == at).collect();
+    if !hits.is_empty() {
+        return hits;
+    }
     let hits = by(&|n| n == name);
     if hits.is_empty() {
         by(&|n| n.eq_ignore_ascii_case(name))
@@ -202,15 +208,38 @@ fn matches<'a>(found: &'a [Entry], name: &str) -> Vec<&'a Entry> {
     }
 }
 
+/// `name` as the path of a GGUF file to serve: an absolute local path ending in `.gguf` (any
+/// case), else `None`. Decided from the string alone, before any filesystem call, so a request
+/// cannot make the server open a share or a device. On Windows (`windows`) that is a drive-letter
+/// path (`C:\` or `C:/`), never UNC (`\\server\share`, `//server/share`), a device or verbatim
+/// path (`\\.\`, `\\?\`, `\??\`) or a stream (`file.gguf:x`); elsewhere a path that starts with
+/// one `/`.
+fn local_gguf_path(name: &str, windows: bool) -> Option<&Path> {
+    let b = name.as_bytes();
+    let absolute = if windows {
+        b.len() > 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/')
+            && !b[2..].contains(&b':')
+    } else {
+        b.first() == Some(&b'/') && b.get(1) != Some(&b'/')
+    };
+    let gguf = b.len() > 5 && b[b.len() - 5..].eq_ignore_ascii_case(b".gguf");
+    (absolute && gguf).then(|| Path::new(name))
+}
+
 fn unknown(name: &str) -> ServeError {
     ServeError::UnknownModel(name.to_string())
 }
 
 impl ModelSource for CliModelSource {
     fn resolve(&self, name: &str) -> Result<ModelSpec, ServeError> {
+        // Only this decides whether the request's string reaches the filesystem.
+        let path = local_gguf_path(name, cfg!(windows));
         let mut found = self.cached();
         let mut hits = matches(&found, name);
-        if hits.is_empty() && !Path::new(name).is_file() {
+        if hits.is_empty() && !path.is_some_and(Path::is_file) {
             // Not known: a model pulled since the last scan may be there now.
             found = self.rescan();
             hits = matches(&found, name);
@@ -233,8 +262,9 @@ impl ModelSource for CliModelSource {
             }
             return self.spec(&e.name, &e.path, &e.architecture);
         }
-        let path = Path::new(name);
-        if path.is_file() {
+        if let Some(path) = path
+            && path.is_file()
+        {
             let gguf = GgufFile::open(path)
                 .map_err(|e| ServeError::Load(format!("{name}: not a readable GGUF: {e}")))?;
             let arch = gguf.architecture().ok_or_else(|| {
@@ -390,6 +420,117 @@ mod tests {
         let spec = s.resolve(path.to_str().unwrap()).unwrap();
         assert_eq!(spec.gguf, path);
         assert_eq!(spec.engine.name(), "toy");
+    }
+
+    #[test]
+    fn a_path_model_must_be_an_absolute_local_gguf_path() {
+        for ok in [r"C:\models\m.gguf", "c:/models/m.GGUF", r"D:\a b\m.Gguf"] {
+            assert_eq!(
+                local_gguf_path(ok, true),
+                Some(Path::new(ok)),
+                "windows: {ok}"
+            );
+        }
+        for bad in [
+            r"\\server\share\m.gguf",
+            "//server/share/m.gguf",
+            r"\\?\C:\models\m.gguf",
+            r"\\.\C:\models\m.gguf",
+            r"\\?\UNC\server\share\m.gguf",
+            r"\??\C:\models\m.gguf",
+            "C:m.gguf",
+            r"\models\m.gguf",
+            "/models/m.gguf",
+            "m.gguf",
+            r".\m.gguf",
+            r"..\m.gguf",
+            r"C:\models\m.bin",
+            r"C:\models\m.gguf.part",
+            r"C:\models\sha256-c7f6915f",
+            r"C:\",
+            "",
+        ] {
+            assert_eq!(local_gguf_path(bad, true), None, "windows: {bad}");
+        }
+        for ok in ["/models/m.gguf", "/m.GGUF"] {
+            assert_eq!(
+                local_gguf_path(ok, false),
+                Some(Path::new(ok)),
+                "unix: {ok}"
+            );
+        }
+        for bad in [
+            "m.gguf",
+            "./m.gguf",
+            "../m.gguf",
+            "//server/share/m.gguf",
+            r"C:\models\m.gguf",
+            "/models/m.bin",
+            "/models/sha256-c7f6915f",
+            "",
+        ] {
+            assert_eq!(local_gguf_path(bad, false), None, "unix: {bad}");
+        }
+    }
+
+    /// A UNC path would make Windows open an SMB connection (and offer the user's NTLM hash); it
+    /// is refused before any filesystem call, so this host (which never resolves) is not tried.
+    #[test]
+    fn unc_and_device_paths_are_unknown_models() {
+        let s = source(Vec::new(), None);
+        for name in [
+            r"\\torsion-test.invalid\share\m.gguf",
+            r"\\?\UNC\torsion-test.invalid\share\m.gguf",
+            r"\\.\torsion-test-device\m.gguf",
+            "//torsion-test.invalid/share/m.gguf",
+        ] {
+            let err = s.resolve(name).unwrap_err();
+            assert_eq!(err, ServeError::UnknownModel(name.into()));
+            assert!(err.to_string().contains("absolute"), "{err}");
+        }
+    }
+
+    #[test]
+    fn relative_and_non_gguf_paths_are_refused_even_when_the_file_exists() {
+        let cwd = std::env::current_dir().unwrap();
+        let dir = tempfile::tempdir_in(&cwd).unwrap();
+        toy_gguf(dir.path(), "m.gguf", "toy");
+        let rel = Path::new(dir.path().file_name().unwrap()).join("m.gguf");
+        assert!(
+            rel.is_file(),
+            "{} exists relative to the cwd",
+            rel.display()
+        );
+        let s = source(Vec::new(), None);
+        for name in [
+            rel.to_str().unwrap().to_string(),
+            format!("./{}", rel.to_str().unwrap()),
+        ] {
+            assert_eq!(
+                s.resolve(&name).unwrap_err(),
+                ServeError::UnknownModel(name.clone())
+            );
+        }
+        for file in ["m.bin", "blob", "m.gguf.part"] {
+            let path = toy_gguf(dir.path(), file, "toy");
+            let name = path.to_str().unwrap();
+            assert_eq!(
+                s.resolve(name).unwrap_err(),
+                ServeError::UnknownModel(name.into()),
+                "{file}"
+            );
+        }
+    }
+
+    /// Discovered models answer to their path too, whatever its extension (Ollama blobs have
+    /// none): discovery already found the file, so no request string reaches the filesystem.
+    #[test]
+    fn a_discovered_model_resolves_by_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let blob = toy_gguf(dir.path(), "sha256-0123abcd", "toy");
+        let s = source(vec![entry("blob-model:9b", &blob, "toy", &[])], None);
+        let spec = s.resolve(blob.to_str().unwrap()).unwrap();
+        assert_eq!((spec.name.as_str(), spec.gguf), ("blob-model:9b", blob));
     }
 
     #[test]

@@ -24,7 +24,8 @@ const WARMUP_NEW: usize = 8;
 /// Measure decode speed on a model with the coding prompt suite.
 #[derive(Parser)]
 pub struct Args {
-    /// A name from `torsion models`, a catalog id of a downloaded model, or a GGUF path.
+    /// A name from `torsion models`, a catalog id of a downloaded model, or the absolute path of a
+    /// `.gguf` file.
     model: String,
     /// The prompt suite.
     #[arg(long, default_value = "coding", value_parser = ["coding"])]

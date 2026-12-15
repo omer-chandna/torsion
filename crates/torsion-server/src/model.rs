@@ -104,7 +104,8 @@ impl fmt::Display for ServeError {
             Self::Bind(m) | Self::Load(m) | Self::Ambiguous(m) => f.write_str(m),
             Self::UnknownModel(m) => write!(
                 f,
-                "unknown model `{m}`; run `torsion models` to list the models on this machine"
+                "unknown model `{m}`; run `torsion models` to list the models on this machine, \
+                 or give the absolute path of a .gguf file"
             ),
         }
     }

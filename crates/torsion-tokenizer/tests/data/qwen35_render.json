@@ -1,5 +1,5 @@
 {
- "comment": "Frozen from adakernel.serve.ChatFormat.render / snap_points. Generated with: cd C:\\Users\\OmerC\\qwen-coder-kernel && C:\\Python314\\python <scratch>\\gen_tricky.py C:\\Users\\OmerC\\torsion\\crates\\torsion-tokenizer\\tests\\data  (python 3.14, adakernel at 8461273)",
+ "comment": "Frozen from adakernel.serve.ChatFormat.render / snap_points. Generated with: from the repository root: C:\\Python314\\python crates/torsion-tokenizer/tests/data/gen_qwen35_tables.py crates/torsion-tokenizer/tests/data (python 3.14, qwen-coder-kernel at 8461273)",
  "cases": [
   {
    "name": "agent_session",

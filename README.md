@@ -37,10 +37,10 @@ The GPU engines live in a plugin that is built only with the `cuda` feature (CUD
 cargo build --release --features cuda
 torsion serve                  # OpenAI-compatible API on http://127.0.0.1:8090/v1
 torsion serve --port 8080 --ctx 16384 --kv kv8
-torsion bench eriktonon/qwen3.8-uncensored:9b --reps 2 --output bench.json
+torsion bench <name from torsion models> --reps 2 --output bench.json
 ```
 
-`torsion serve` takes no model argument. Each request's `model` field names one: a name printed by `torsion models`, a catalog id of a downloaded model (`qwen4-35b-a3b:q6_k`), or the path of a GGUF file. The model loads on its first request and unloads after an hour without any; requests run one at a time. Decoding is greedy and speculative, so `temperature`, `top_p` and `top_k` are ignored. Press Ctrl-C to stop it.
+`torsion serve` takes no model argument. Each request's `model` field names one: a name printed by `torsion models`, a catalog id of a downloaded model (`qwen4-35b-a3b:q6_k`), or the path of a GGUF file. A name that matches more than one model is refused with a 400 that lists the ids to use instead. The model loads on its first request and unloads after an hour without any; requests run one at a time. Decoding is greedy and speculative, so `temperature`, `top_p` and `top_k` are ignored. Press Ctrl-C to stop it.
 
 A request whose prompt plus `max_tokens` is longer than `--ctx` gets a 400 `context_length_exceeded`, so give OpenCode a model limit that fits. In `opencode.json`:
 
@@ -53,8 +53,8 @@ A request whose prompt plus `max_tokens` is longer than `--ctx` gets a 400 `cont
       "name": "Torsion",
       "options": { "baseURL": "http://127.0.0.1:8090/v1" },
       "models": {
-        "eriktonon/qwen3.8-uncensored:9b": {
-          "name": "Qwen3.8 9B",
+        "<name from torsion models>": {
+          "name": "<a label for the model>",
           "limit": { "context": 32768, "output": 8192 }
         }
       }
@@ -63,7 +63,7 @@ A request whose prompt plus `max_tokens` is longer than `--ctx` gets a 400 `cont
 }
 ```
 
-Use the name `torsion models` prints for your own GGUF as the key under `models`, and keep `context` equal to `--ctx`.
+Replace `<name from torsion models>` with the name `torsion models` prints for your GGUF (a catalog id such as `qwen4-35b-a3b:q6_k` also works, and is needed when two quants share a name); it is the key under `models`. Keep `context` equal to `--ctx`.
 
 `torsion bench` runs six coding prompts (warm-up, then the best of `--reps` runs of 256 tokens each), prints decode and prompt tokens per second per task and their geometric mean, and with `--output` saves those numbers and the generated tokens as JSON.
 

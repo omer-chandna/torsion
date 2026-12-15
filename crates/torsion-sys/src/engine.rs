@@ -280,7 +280,8 @@ pub struct Tunable {
 pub trait Engine {
     fn info(&self) -> &ModelInfo;
     /// `tokens` is the whole sequence; columns `[start, len)` are computed. `start == 0` resets
-    /// the engine; otherwise the caller has just restored a slot holding `[0, start)`.
+    /// the engine; otherwise the caller has just restored a slot holding `[0, start)`, and
+    /// `tokens[..start]` must equal the sequence the engine holds.
     fn prefill(
         &mut self,
         tokens: &[i32],
@@ -296,7 +297,8 @@ pub trait Engine {
     fn commit(&mut self, n: usize) -> Result<(), EngineError>;
     fn snapshot(&mut self, slot: usize) -> Result<(), EngineError>;
     /// The next pass must be `prefill` (start = the slot's position) or `forward`; a `round`
-    /// before either is `Status::Invalid`.
+    /// before either is `Status::Invalid`. Fails with `Status::Invalid` once the KV cache no
+    /// longer holds the slot's prefix (a later pass rewrote part of it).
     fn restore(&mut self, slot: usize) -> Result<(), EngineError>;
     fn drop_slot(&mut self, slot: usize) -> Result<(), EngineError>;
     /// `(total ms, count)` per profile kind ([`PROFILE_KINDS`] entries).

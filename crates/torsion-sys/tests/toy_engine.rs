@@ -131,6 +131,87 @@ fn toy_snapshot_restore_roundtrip() {
     assert_eq!(e.restore(0).unwrap_err().status, Status::Invalid);
 }
 
+/// A slot holds only the recurrent state, so restore fails once a later pass has rewritten a
+/// position of the slot's prefix in the KV cache (engine.h, restore), as qwen35 refuses it.
+#[test]
+fn restore_refuses_a_prefix_the_kv_cache_no_longer_holds() {
+    let mut e = toy();
+    let p = prompt();
+    e.prefill(&p, 0, &[Snap { pos: 6, slot: 0 }], false)
+        .unwrap();
+    // Positions from 3 on are rewritten by a prompt that shares only [0, 3).
+    let mut other = p.clone();
+    other[3] = (other[3] + 1) % VOCAB;
+    e.prefill(&other, 0, &[], false).unwrap();
+    let err = e.restore(0).unwrap_err();
+    assert_eq!(err.status, Status::Invalid);
+    assert!(
+        err.message.contains("no longer holds"),
+        "message: {}",
+        err.message
+    );
+
+    // A pass that leaves the prefix alone keeps the slot restorable, also after a round whose
+    // columns were rejected.
+    e.prefill(&p, 0, &[Snap { pos: 6, slot: 0 }], false)
+        .unwrap();
+    let first = e.forward(&[1], p.len()).unwrap()[0];
+    let out = e.round(&mtp_round(first, 3)).unwrap();
+    e.commit(1).unwrap();
+    assert!(out.k >= 1);
+    e.restore(0).unwrap();
+    e.prefill(&p, 6, &[], false).unwrap();
+
+    // A forward from a restored position rewrites what follows it.
+    e.prefill(
+        &p,
+        0,
+        &[Snap { pos: 4, slot: 1 }, Snap { pos: 8, slot: 2 }],
+        false,
+    )
+    .unwrap();
+    e.restore(1).unwrap();
+    e.forward(&[(p[4] + 1) % VOCAB], 4).unwrap();
+    assert_eq!(e.restore(2).unwrap_err().status, Status::Invalid);
+    e.restore(1).unwrap();
+}
+
+/// A prefill from start > 0 continues the sequence the engine holds: tokens [0, start) must equal
+/// it, and no round may be pending (as qwen35 checks).
+#[test]
+fn prefill_from_start_checks_the_sequence_it_continues() {
+    let mut e = toy();
+    let p = prompt();
+    e.prefill(&p, 0, &[Snap { pos: 5, slot: 0 }], false)
+        .unwrap();
+    e.restore(0).unwrap();
+    let mut other = p.clone();
+    other[2] = (other[2] + 1) % VOCAB;
+    let err = e.prefill(&other, 5, &[], false).unwrap_err();
+    assert_eq!(err.status, Status::Invalid);
+    assert!(
+        err.message.contains("differ from the sequence"),
+        "message: {}",
+        err.message
+    );
+    e.prefill(&p, 5, &[], false).unwrap();
+
+    // A pending round: refused even where the start matches the engine's length.
+    let first = e.forward(&[1], p.len()).unwrap()[0];
+    let out = e.round(&mtp_round(first, 2)).unwrap();
+    let held: Vec<i32> = p
+        .iter()
+        .copied()
+        .chain([1])
+        .chain(out.draft[..=out.k].iter().copied())
+        .collect();
+    let mut longer = held.clone();
+    longer.push(5);
+    let err = e.prefill(&longer, held.len(), &[], false).unwrap_err();
+    assert_eq!(err.status, Status::Invalid);
+    assert!(err.message.contains("commit"), "message: {}", err.message);
+}
+
 #[test]
 fn forward_only_at_committed_end() {
     let mut e = toy();

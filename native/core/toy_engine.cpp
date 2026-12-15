@@ -6,7 +6,10 @@
 //   Its "MTP head" predicts that token, except when p % 5 == 4, where it predicts one more
 //   (mod 64): partial acceptance, deterministically.
 //   Fixed timings: first 3 ms (every round kind), chain step 2 ms, verify 20 + k ms.
-//   State is the token history, so a snapshot copies the history up to pos.
+//   State is the token history, so a snapshot copies the history up to pos. Like a real engine's, a
+//   slot holds no KV cache: `kv` records the tokens whose KV entries the passes wrote, and restore
+//   and prefill(start > 0) refuse what qwen35 refuses when that record no longer matches.
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <vector>
@@ -25,6 +28,9 @@ constexpr int32_t kProfileKinds = 3;  // first, chain, verify
 struct torsion_engine {
     int32_t max_seq = 0;
     std::vector<int32_t> hist;  // committed tokens, positions [0, hist.size())
+    // kv[i]: the token a pass last wrote at position i (qwen35's KV record). A pass truncates it at its
+    // first column, so it outlives restores and keeps a round's rejected columns past the committed end.
+    std::vector<int32_t> kv;
     int32_t pending = 0;        // columns written by `round` and not yet committed
     bool restored = false;      // restore ran; prefill or forward must come before a round
     std::array<std::vector<int32_t>, kSlots> slots;
@@ -98,9 +104,13 @@ torsion_status toy_prefill(torsion_engine *e, const int32_t *tokens, int32_t n, 
             return torsion_fail(TORSION_ERR_INVALID, "prefill: NULL argument");
         if (n < 1 || n > e->max_seq) return torsion_fail(TORSION_ERR_INVALID, "prefill: n %d outside 1..%d", n, e->max_seq);
         if (start < 0 || start >= n) return torsion_fail(TORSION_ERR_INVALID, "prefill: start %d outside 0..%d", start, n - 1);
+        if (start > 0 && e->pending != 0)
+            return torsion_fail(TORSION_ERR_INVALID, "prefill: the previous round has not been committed (call commit)");
         if (start > 0 && static_cast<int32_t>(e->hist.size()) != start)
             return torsion_fail(TORSION_ERR_INVALID, "prefill: start %d but the engine holds %zu tokens (restore a slot first)",
                                 start, e->hist.size());
+        if (start > 0 && !std::equal(tokens, tokens + start, e->kv.begin()))
+            return torsion_fail(TORSION_ERR_INVALID, "prefill: tokens [0, %d) differ from the sequence the engine holds", start);
         for (int32_t i = 0; i < n; ++i)
             if (!token_ok(tokens[i])) return torsion_fail(TORSION_ERR_INVALID, "prefill: token %d at %d outside the vocabulary", tokens[i], i);
         for (int32_t i = 0; i < n_snaps; ++i) {
@@ -113,6 +123,7 @@ torsion_status toy_prefill(torsion_engine *e, const int32_t *tokens, int32_t n, 
                                     snaps[i].pos, snaps[i].slot, snaps[i - 1].pos);
         }
         e->hist.assign(tokens, tokens + n);
+        e->kv.assign(tokens, tokens + n);
         e->pending = 0;
         e->restored = false;
         for (int32_t i = 0; i < n_snaps; ++i) {
@@ -141,8 +152,10 @@ torsion_status toy_forward(torsion_engine *e, const int32_t *tokens, int32_t n, 
         if (pos + n > e->max_seq) return torsion_fail(TORSION_ERR_INVALID, "forward: pos %d + n %d exceeds max_seq %d", pos, n, e->max_seq);
         for (int32_t i = 0; i < n; ++i)
             if (!token_ok(tokens[i])) return torsion_fail(TORSION_ERR_INVALID, "forward: token %d outside the vocabulary", tokens[i]);
+        e->kv.resize(e->hist.size());
         for (int32_t i = 0; i < n; ++i) {
             e->hist.push_back(tokens[i]);
+            e->kv.push_back(tokens[i]);
             argmax[i] = next_token(e->hist);
         }
         e->restored = false;
@@ -220,6 +233,8 @@ torsion_status toy_round(torsion_engine *e, const torsion_round_in *in, torsion_
         out->chain_ms = 2.0f * static_cast<float>(chain);
         out->verify_ms = 20.0f + static_cast<float>(k);
 
+        e->kv.resize(e->hist.size());
+        e->kv.insert(e->kv.end(), out->draft, out->draft + k + 1);
         e->hist = std::move(h);
         e->pending = k + 1;
         e->prof_ms[0] += out->first_ms;
@@ -257,7 +272,12 @@ torsion_status toy_restore(torsion_engine *e, int32_t slot) {
         if (e == nullptr) return torsion_fail(TORSION_ERR_INVALID, "restore: NULL engine");
         if (torsion_status s = check_slot(slot)) return s;
         if (!e->used[slot]) return torsion_fail(TORSION_ERR_INVALID, "restore: slot %d is empty", slot);
-        e->hist = e->slots[slot];
+        const std::vector<int32_t> &pre = e->slots[slot];
+        if (e->kv.size() < pre.size() || !std::equal(pre.begin(), pre.end(), e->kv.begin()))
+            return torsion_fail(TORSION_ERR_INVALID,
+                                "restore: the KV cache no longer holds the %zu tokens of slot %d (prefill them again)",
+                                pre.size(), slot);
+        e->hist = pre;
         e->pending = 0;
         e->restored = true;
         return TORSION_OK;

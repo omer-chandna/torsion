@@ -106,7 +106,8 @@ typedef struct torsion_engine_desc {
     void (*destroy)(torsion_engine *);
     /* tokens[0, n) is the WHOLE sequence; the engine computes columns [start, n).
      * start == 0 resets the engine. start > 0: the caller has just restored a slot holding
-     * [0, start). Snapshot positions lie strictly inside (start, n) and strictly
+     * [0, start), and tokens[0, start) must equal the sequence the engine holds, with no round
+     * pending (else TORSION_ERR_INVALID). Snapshot positions lie strictly inside (start, n) and strictly
      * increase (else TORSION_ERR_INVALID); each is taken inside the pass when the pass reaches pos.
      * A snapshot at n is a snapshot() call after prefill. `first` is the argmax after the last column. last_logits (vocab floats)
      * may be NULL. */
@@ -125,7 +126,11 @@ typedef struct torsion_engine_desc {
     torsion_status (*snapshot)(torsion_engine *, int32_t slot);
     /* Brings back the state a slot saved, at the slot's position. The next pass must be prefill
      * (start = that position) or forward; a round before either is TORSION_ERR_INVALID, since an
-     * engine may need a target pass to rebuild its draft state. */
+     * engine may need a target pass to rebuild its draft state.
+     * A slot need not hold the attention KV cache, so restore fails with TORSION_ERR_INVALID once
+     * the KV cache no longer holds the slot's prefix: a later pass (prefill, forward or round) that
+     * began before the prefix's end wrote other tokens there or stopped short of it. Passes that
+     * begin at or after the prefix's end leave the slot restorable. */
     torsion_status (*restore)(torsion_engine *, int32_t slot);
     torsion_status (*drop_slot)(torsion_engine *, int32_t slot);
     /* Fills ms_by_kind / count_by_kind for the first n_kinds kinds (unused kinds read 0). */

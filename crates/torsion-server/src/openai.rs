@@ -1,0 +1,223 @@
+//! OpenAI wire types: the chat request, the response and stream chunks, and the error object.
+
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::parse::ToolCall;
+
+/// A chat completion request. Unknown fields (`temperature`, ...) are accepted and ignored.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ChatRequest {
+    pub model: Option<String>,
+    pub messages: Vec<Value>,
+    pub tools: Option<Vec<Value>>,
+    pub tool_choice: Option<Value>,
+    pub stream: Option<bool>,
+    pub stream_options: Option<StreamOptions>,
+    pub max_tokens: Option<u64>,
+    pub max_completion_tokens: Option<u64>,
+    pub stop: Option<Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct StreamOptions {
+    pub include_usage: bool,
+}
+
+impl ChatRequest {
+    /// The tools the template sees: none when `tool_choice` is `"none"`.
+    pub fn active_tools(&self) -> Vec<Value> {
+        match self.tool_choice.as_ref().and_then(Value::as_str) {
+            Some("none") => Vec::new(),
+            _ => self.tools.clone().unwrap_or_default(),
+        }
+    }
+
+    /// The `stop` strings (a string or an array of strings; anything else is ignored).
+    pub fn stop_strings(&self) -> Vec<String> {
+        match &self.stop {
+            Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn max_new(&self) -> Option<u64> {
+        self.max_completion_tokens.or(self.max_tokens)
+    }
+}
+
+/// A finished (non-streamed) completion.
+#[derive(Debug)]
+pub struct Completion {
+    pub id: String,
+    pub created: u64,
+    pub model: String,
+    pub content: String,
+    pub reasoning: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub finish: &'static str,
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub cached_tokens: usize,
+}
+
+impl Completion {
+    pub fn usage(&self) -> Value {
+        json!({
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.prompt_tokens + self.completion_tokens,
+            "prompt_tokens_details": {"cached_tokens": self.cached_tokens},
+        })
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut msg = json!({
+            "role": "assistant",
+            "content": if self.content.is_empty() && !self.tool_calls.is_empty() {
+                Value::Null
+            } else {
+                Value::String(self.content.clone())
+            },
+        });
+        if !self.reasoning.is_empty() {
+            msg["reasoning_content"] = json!(self.reasoning);
+        }
+        if !self.tool_calls.is_empty() {
+            msg["tool_calls"] = Value::Array(
+                self.tool_calls
+                    .iter()
+                    .map(|c| tool_call_json(c, None))
+                    .collect(),
+            );
+        }
+        json!({
+            "id": self.id,
+            "object": "chat.completion",
+            "created": self.created,
+            "model": self.model,
+            "choices": [{"index": 0, "message": msg, "finish_reason": self.finish}],
+            "usage": self.usage(),
+        })
+    }
+}
+
+pub fn tool_call_json(c: &ToolCall, index: Option<usize>) -> Value {
+    let mut v = json!({
+        "id": c.id,
+        "type": "function",
+        "function": {"name": c.name, "arguments": c.arguments_json()},
+    });
+    if let Some(i) = index {
+        v["index"] = json!(i);
+    }
+    v
+}
+
+/// One `chat.completion.chunk` as the JSON text of an SSE `data:` line.
+pub fn chunk(id: &str, created: u64, model: &str, delta: Value, finish: Option<&str>) -> String {
+    json!({
+        "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+    })
+    .to_string()
+}
+
+/// The closing chunk of `stream_options.include_usage`.
+pub fn usage_chunk(c: &Completion) -> String {
+    json!({
+        "id": c.id, "object": "chat.completion.chunk", "created": c.created, "model": c.model,
+        "choices": [], "usage": c.usage(),
+    })
+    .to_string()
+}
+
+pub fn new_id() -> String {
+    let mut s = String::from("chatcmpl-");
+    for _ in 0..2 {
+        let h = RandomState::new().build_hasher().finish();
+        s.push_str(&format!("{h:016x}")[..12]);
+    }
+    s
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// An OpenAI error: `{"error": {"message", "type", "param", "code"}}`.
+#[derive(Debug, Clone)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub message: String,
+    pub kind: &'static str,
+    pub param: Option<&'static str>,
+    pub code: Option<&'static str>,
+}
+
+impl ApiError {
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+            kind: "invalid_request_error",
+            param: None,
+            code: None,
+        }
+    }
+
+    pub fn context_length(message: impl Into<String>) -> Self {
+        Self {
+            param: Some("messages"),
+            code: Some("context_length_exceeded"),
+            ..Self::invalid(message)
+        }
+    }
+
+    pub fn model_not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            param: Some("model"),
+            code: Some("model_not_found"),
+            ..Self::invalid(message)
+        }
+    }
+
+    pub fn server(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.into(),
+            kind: "server_error",
+            param: None,
+            code: None,
+        }
+    }
+
+    pub fn body(&self) -> Value {
+        json!({"error": {
+            "message": self.message, "type": self.kind, "param": self.param, "code": self.code,
+        }})
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(self.body())).into_response()
+    }
+}

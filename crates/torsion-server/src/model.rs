@@ -1,0 +1,560 @@
+//! The engine thread: model loading, request execution and idle unload.
+//!
+//! One OS thread owns the engine (`NativeEngine` is `Send`, not `Sync`), the tokenizer, the chat
+//! template and the prefix cache. Requests reach it through a queue and run one at a time. The
+//! thread waits on the queue with the idle timeout, so unloading can never overlap a request.
+
+use std::cell::Cell;
+use std::fmt;
+use std::ops::ControlFlow;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedSender;
+use torsion_gguf::GgufFile;
+use torsion_runtime::{Finish, GenRequest, PrefixCache, RuntimeError, snap_points};
+use torsion_sys::engine::{Engine, EngineDesc, NativeEngine, Status};
+use torsion_tokenizer::{ChatTemplate, Tokenizer};
+
+use crate::openai::{
+    ApiError, ChatRequest, Completion, chunk, new_id, now, tool_call_json, usage_chunk,
+};
+use crate::parse::{Delta, OutputParser, extract_tool_calls};
+
+// --------------------------------------------------------------------------------- public types
+
+/// A model a request can name: where its weights are and which engine runs them.
+#[derive(Debug, Clone)]
+pub struct ModelSpec {
+    pub name: String,
+    pub gguf: PathBuf,
+    pub engine: EngineDesc,
+}
+
+/// Turns the `model` of a request into a [`ModelSpec`].
+pub trait ModelSource: Send + Sync {
+    /// Called on the engine thread, for every request.
+    fn resolve(&self, name: &str) -> Result<ModelSpec, ServeError>;
+    /// Names for `GET /v1/models`.
+    fn list(&self) -> Vec<String>;
+}
+
+/// KV cache precision (`--kv`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvMode {
+    #[default]
+    Fp16,
+    /// 8-bit KV cache (the engine's `kv8` tunable).
+    Kv8,
+}
+
+impl FromStr for KvMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "fp16" => Ok(Self::Fp16),
+            "kv8" => Ok(Self::Kv8),
+            other => Err(format!("unknown KV mode `{other}` (fp16 or kv8)")),
+        }
+    }
+}
+
+/// How `torsion serve` runs.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    /// Context length in tokens (the engine's KV cache size).
+    pub ctx: usize,
+    pub kv: KvMode,
+    /// The engine is dropped after this long without a request.
+    pub idle_unload: Duration,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".into(),
+            port: 8090,
+            ctx: 32768,
+            kv: KvMode::Fp16,
+            idle_unload: Duration::from_secs(3600),
+        }
+    }
+}
+
+/// Why the server could not start, or a model could not be found or loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServeError {
+    Bind(String),
+    UnknownModel(String),
+    Load(String),
+}
+
+impl fmt::Display for ServeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bind(m) | Self::Load(m) => f.write_str(m),
+            Self::UnknownModel(m) => write!(f, "unknown model `{m}`"),
+        }
+    }
+}
+
+impl std::error::Error for ServeError {}
+
+/// Things that happen on the server, for tests that need to wait for them or hold the engine
+/// thread at a known point. Not part of the stable API.
+#[doc(hidden)]
+pub enum Event<'a> {
+    /// The handler queued a request.
+    Enqueued,
+    /// The engine thread took a request.
+    Started,
+    Loaded,
+    Unloaded,
+    /// New tokens were reported; `gone` says whether the client has disconnected. The engine
+    /// thread checks it again after the hook returns.
+    Tokens {
+        total: usize,
+        gone: &'a dyn Fn() -> bool,
+    },
+    /// The request is over (finished, failed or cancelled).
+    Idle,
+}
+
+#[doc(hidden)]
+pub type Hook = Arc<dyn Fn(Event<'_>) + Send + Sync>;
+
+// --------------------------------------------------------------------------------- queue
+
+/// What the engine thread sends back for a request.
+pub(crate) enum Msg {
+    /// A stream payload (an SSE `data:` line), or `[DONE]`.
+    Data(String),
+    /// The finished completion of a non-streaming request.
+    Final(Box<Completion>),
+    /// The request failed before anything was streamed.
+    Fail(ApiError),
+}
+
+pub(crate) struct Job {
+    pub req: ChatRequest,
+    pub tx: UnboundedSender<Msg>,
+}
+
+/// Starts the engine thread. It ends when every sender of the returned queue is dropped.
+pub(crate) fn spawn(
+    cfg: &ServerConfig,
+    source: Arc<dyn ModelSource>,
+    hook: Hook,
+) -> Result<Sender<Job>, ServeError> {
+    let (tx, rx) = channel();
+    let worker = Worker {
+        rx,
+        ctx: cfg.ctx,
+        kv: cfg.kv,
+        idle: cfg.idle_unload,
+        source,
+        hook,
+        loaded: None,
+    };
+    std::thread::Builder::new()
+        .name("torsion-engine".into())
+        .spawn(move || worker.run())
+        .map_err(|e| ServeError::Load(format!("cannot start the engine thread: {e}")))?;
+    Ok(tx)
+}
+
+// --------------------------------------------------------------------------------- worker
+
+struct Loaded {
+    /// Identifies the model: the same weights on the same engine are not reloaded.
+    key: (PathBuf, String),
+    name: String,
+    engine: NativeEngine,
+    tok: Tokenizer,
+    template: ChatTemplate,
+    cache: PrefixCache,
+    im_start: Option<i32>,
+    user: Vec<i32>,
+    tool_user: Vec<i32>,
+}
+
+struct Worker {
+    rx: Receiver<Job>,
+    ctx: usize,
+    kv: KvMode,
+    idle: Duration,
+    source: Arc<dyn ModelSource>,
+    hook: Hook,
+    loaded: Option<Loaded>,
+}
+
+/// Where a request's output goes.
+struct Out {
+    tx: UnboundedSender<Msg>,
+    stream: bool,
+    /// The first stream chunk went out, so a failure is reported inside the stream.
+    started: Cell<bool>,
+}
+
+impl Out {
+    fn data(&self, s: String) {
+        // A closed receiver means the client left; the generation notices through `gone`.
+        let _ = self.tx.send(Msg::Data(s));
+    }
+
+    fn gone(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    fn fail(&self, e: ApiError) {
+        if self.stream && self.started.get() {
+            self.data(e.body().to_string());
+            self.data("[DONE]".into());
+        } else {
+            let _ = self.tx.send(Msg::Fail(e));
+        }
+    }
+}
+
+impl Worker {
+    fn run(mut self) {
+        loop {
+            let job = if self.loaded.is_some() {
+                match self.rx.recv_timeout(self.idle) {
+                    Ok(j) => j,
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.unload();
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match self.rx.recv() {
+                    Ok(j) => j,
+                    Err(_) => break,
+                }
+            };
+            self.handle(job);
+        }
+    }
+
+    fn unload(&mut self) {
+        if self.loaded.take().is_some() {
+            (self.hook)(Event::Unloaded);
+        }
+    }
+
+    fn handle(&mut self, job: Job) {
+        let out = Out {
+            stream: job.req.stream.unwrap_or(false),
+            tx: job.tx,
+            started: Cell::new(false),
+        };
+        if out.gone() {
+            return;
+        }
+        (self.hook)(Event::Started);
+        let run = catch_unwind(AssertUnwindSafe(|| self.chat(&job.req, &out)));
+        match run {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => out.fail(e),
+            Err(_) => {
+                // Whatever state the engine is in, start the next request from a fresh load.
+                self.unload();
+                out.fail(ApiError::server("internal error while serving the request"));
+            }
+        }
+        (self.hook)(Event::Idle);
+    }
+
+    fn resolve(&self, req: &ChatRequest) -> Result<ModelSpec, ApiError> {
+        let name = match (&req.model, &self.loaded) {
+            (Some(n), _) if !n.is_empty() => n.clone(),
+            (_, Some(l)) => l.name.clone(),
+            _ => self.source.list().into_iter().next().ok_or_else(|| {
+                ApiError::model_not_found("the request names no model and none is available")
+            })?,
+        };
+        self.source.resolve(&name).map_err(|e| match e {
+            ServeError::UnknownModel(_) => ApiError::model_not_found(e.to_string()),
+            other => ApiError::server(other.to_string()),
+        })
+    }
+
+    fn ensure_loaded(&mut self, spec: &ModelSpec) -> Result<(), ApiError> {
+        let key = (spec.gguf.clone(), spec.engine.name());
+        if self.loaded.as_ref().is_some_and(|l| l.key == key) {
+            return Ok(());
+        }
+        self.unload();
+        let l = load(spec, key, self.ctx, self.kv).map_err(|m| {
+            let mut e = ApiError::server(m);
+            e.code = Some("model_load_failed");
+            e
+        })?;
+        self.loaded = Some(l);
+        (self.hook)(Event::Loaded);
+        Ok(())
+    }
+
+    fn chat(&mut self, req: &ChatRequest, out: &Out) -> Result<(), ApiError> {
+        let spec = self.resolve(req)?;
+        self.ensure_loaded(&spec)?;
+        let hook = self.hook.clone();
+        let ctx = self.ctx;
+        let l = self.loaded.as_mut().expect("loaded above");
+
+        let tools = req.active_tools();
+        let text = l
+            .template
+            .render(&req.messages, Some(&tools))
+            .map_err(|e| ApiError::invalid(format!("cannot render the conversation: {e}")))?;
+        let ids = l.tok.encode(&text);
+        let prompt = ids.len();
+        let max_new = match req.max_new() {
+            Some(0) => return Err(ApiError::invalid("max_tokens must be at least 1")),
+            Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
+            None => ctx.saturating_sub(prompt),
+        };
+        if prompt.saturating_add(max_new) > ctx || max_new == 0 {
+            return Err(ApiError::context_length(format!(
+                "this request needs {prompt} prompt tokens plus {max_new} completion tokens, but the \
+                 context is {ctx} tokens; shorten the conversation or lower max_tokens"
+            )));
+        }
+
+        let mut parser = if text.ends_with("<think>\n") {
+            OutputParser::starting_in_think()
+        } else {
+            OutputParser::new()
+        };
+        let stops = req.stop_strings();
+        let (id, created) = (new_id(), now());
+        let model = spec.name.clone();
+        let points = match l.im_start {
+            Some(im) => snap_points(&ids, im, &l.user, &l.tool_user),
+            None => Vec::new(),
+        };
+        if out.stream {
+            out.data(chunk(
+                &id,
+                created,
+                &model,
+                json!({"role": "assistant", "content": ""}),
+                None,
+            ));
+            out.started.set(true);
+        }
+
+        let send_delta = |d: &Delta| {
+            if !out.stream || (d.content.is_empty() && d.reasoning.is_empty()) {
+                return;
+            }
+            let mut delta = serde_json::Map::new();
+            if !d.reasoning.is_empty() {
+                delta.insert("reasoning_content".into(), json!(d.reasoning));
+            }
+            if !d.content.is_empty() {
+                delta.insert("content".into(), json!(d.content));
+            }
+            out.data(chunk(&id, created, &model, Value::Object(delta), None));
+        };
+
+        let mut detok = l.tok.detokenizer();
+        let mut total = 0;
+        let mut stopped = false;
+        let mut on_tokens = |toks: &[i32]| -> ControlFlow<()> {
+            total += toks.len();
+            let text = detok.feed(toks);
+            if !text.is_empty() {
+                let mut d = parser.feed(&text);
+                if !stops.is_empty() && !parser.in_tools {
+                    let hit = stops
+                        .iter()
+                        .filter_map(|s| parser.content.find(s.as_str()))
+                        .min();
+                    if let Some(hit) = hit {
+                        let cut = parser.content.len() - hit;
+                        d.content.truncate(d.content.len().saturating_sub(cut));
+                        parser.content.truncate(hit);
+                        stopped = true;
+                    }
+                }
+                send_delta(&d);
+            }
+            hook(Event::Tokens {
+                total,
+                gone: &|| out.gone(),
+            });
+            if stopped || out.gone() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        let gen_req = GenRequest {
+            prompt: &ids,
+            max_new,
+            stop: l.tok.stop_ids(),
+            reuse: None,
+        };
+        let run = l
+            .cache
+            .generate(&mut l.engine, &gen_req, &points, &mut on_tokens);
+        let gen_out = match run {
+            Ok(g) => g,
+            Err(e) => {
+                if matches!(&e, RuntimeError::Engine(x) if x.status == Status::Device) {
+                    self.unload();
+                }
+                return Err(match e {
+                    RuntimeError::ContextLength { .. } => ApiError::context_length(e.to_string()),
+                    RuntimeError::Invalid(_) => ApiError::invalid(e.to_string()),
+                    other => ApiError::server(other.to_string()),
+                });
+            }
+        };
+        if out.gone() {
+            return Ok(());
+        }
+
+        // The end of the text: bytes the detokenizer held back, then what the parser held back.
+        let mut tail = Delta::default();
+        if !stopped {
+            let rest = detok.finish();
+            if !rest.is_empty() {
+                let d = parser.feed(&rest);
+                tail.content.push_str(&d.content);
+                tail.reasoning.push_str(&d.reasoning);
+            }
+            let d = parser.flush();
+            tail.content.push_str(&d.content);
+            tail.reasoning.push_str(&d.reasoning);
+        }
+        let mut calls = Vec::new();
+        if parser.in_tools {
+            let parsed = extract_tool_calls(&parser.tool_text, &tools);
+            calls = parsed.calls;
+            // A malformed call comes back as plain content.
+            tail.content.push_str(&parsed.leftover);
+        }
+        send_delta(&tail);
+        parser.content.push_str(&tail.content);
+        let finish = if !calls.is_empty() {
+            "tool_calls"
+        } else if stopped || gen_out.out.finish == Finish::Stop {
+            "stop"
+        } else {
+            "length"
+        };
+        let done = Completion {
+            id,
+            created,
+            model,
+            content: parser.content.clone(),
+            reasoning: parser.reasoning.clone(),
+            tool_calls: calls,
+            finish,
+            prompt_tokens: prompt,
+            completion_tokens: gen_out.out.tokens.len(),
+            cached_tokens: gen_out.cached_tokens,
+        };
+        if out.stream {
+            for (i, c) in done.tool_calls.iter().enumerate() {
+                let delta = json!({"tool_calls": [tool_call_json(c, Some(i))]});
+                out.data(chunk(&done.id, created, &done.model, delta, None));
+            }
+            out.data(chunk(
+                &done.id,
+                created,
+                &done.model,
+                json!({}),
+                Some(finish),
+            ));
+            if req.stream_options.as_ref().is_some_and(|o| o.include_usage) {
+                out.data(usage_chunk(&done));
+            }
+            out.data("[DONE]".into());
+        } else {
+            let _ = out.tx.send(Msg::Final(Box::new(done)));
+        }
+        Ok(())
+    }
+}
+
+// --------------------------------------------------------------------------------- loading
+
+/// The tunable values for `kv`: the engine's defaults, with `kv8` set. `Fp16` needs nothing on
+/// an engine that has no `kv8` knob; `Kv8` on one is an error.
+fn tunable_values(desc: &EngineDesc, kv: KvMode) -> Result<Vec<i32>, String> {
+    let ts = desc.tunables();
+    let want = i32::from(kv == KvMode::Kv8);
+    let Some(i) = ts.iter().position(|t| t.name == "kv8") else {
+        return if kv == KvMode::Kv8 {
+            Err(format!(
+                "engine `{}` has no 8-bit KV cache (kv8)",
+                desc.name()
+            ))
+        } else {
+            Ok(Vec::new())
+        };
+    };
+    if want < ts[i].min || want > ts[i].max {
+        return Err(format!(
+            "engine `{}` takes kv8 in {}..={}, not {want}",
+            desc.name(),
+            ts[i].min,
+            ts[i].max
+        ));
+    }
+    let mut v: Vec<i32> = ts.iter().map(|t| t.default).collect();
+    v[i] = want;
+    Ok(v)
+}
+
+fn load(
+    spec: &ModelSpec,
+    key: (PathBuf, String),
+    ctx: usize,
+    kv: KvMode,
+) -> Result<Loaded, String> {
+    let show = |p: &Path| p.display().to_string();
+    let gguf = GgufFile::open(&spec.gguf).map_err(|e| format!("{}: {e}", show(&spec.gguf)))?;
+    let tok = Tokenizer::from_gguf(&gguf).map_err(|e| format!("{}: {e}", show(&spec.gguf)))?;
+    let template =
+        ChatTemplate::from_gguf(&gguf).map_err(|e| format!("{}: {e}", show(&spec.gguf)))?;
+    drop(gguf);
+    let tunables = tunable_values(&spec.engine, kv)?;
+    let engine = spec
+        .engine
+        .create(&spec.gguf, ctx, &tunables)
+        .map_err(|e| format!("cannot load `{}`: {e}", spec.name))?;
+    let info = engine.info();
+    eprintln!(
+        "[serve] loaded {} on {} (context {}, {} MiB of VRAM); decoding is greedy, so \
+         temperature, top_p and top_k are ignored",
+        spec.name,
+        spec.engine.name(),
+        info.max_seq,
+        info.vram_bytes >> 20
+    );
+    let cache = PrefixCache::new(info.n_snapshot_slots);
+    Ok(Loaded {
+        key,
+        name: spec.name.clone(),
+        engine,
+        im_start: tok.id("<|im_start|>"),
+        user: tok.encode("user"),
+        tool_user: tok.encode("user\n<tool_response>"),
+        tok,
+        template,
+        cache,
+    })
+}

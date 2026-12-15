@@ -201,6 +201,16 @@ enum Writer {
     Sending(tokio::task::JoinHandle<OwnedWriteHalf>),
 }
 
+/// The longest a read waits for the server (a GPU test's whole non-streamed answer included): a
+/// hung server fails the test instead of hanging the run.
+const READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+async fn read_some(sock: &mut OwnedReadHalf, buf: &mut [u8]) -> std::io::Result<usize> {
+    tokio::time::timeout(READ_TIMEOUT, sock.read(buf))
+        .await
+        .unwrap_or_else(|_| panic!("the server sent nothing for {READ_TIMEOUT:?}"))
+}
+
 fn find(hay: &[u8], pat: &[u8]) -> Option<usize> {
     hay.windows(pat.len()).position(|w| w == pat)
 }
@@ -265,7 +275,7 @@ async fn send(addr: SocketAddr, method: &str, path: &str, body: &str, head: &str
             break i;
         }
         let mut tmp = [0u8; 4096];
-        let n = sock.read(&mut tmp).await.unwrap();
+        let n = read_some(&mut sock, &mut tmp).await.unwrap();
         assert!(n > 0, "connection closed before the response head");
         buf.extend_from_slice(&tmp[..n]);
     };
@@ -290,7 +300,7 @@ async fn send(addr: SocketAddr, method: &str, path: &str, body: &str, head: &str
 impl Resp {
     async fn fill(&mut self) -> bool {
         let mut tmp = [0u8; 4096];
-        let n = self.sock.read(&mut tmp).await.unwrap_or(0);
+        let n = read_some(&mut self.sock, &mut tmp).await.unwrap_or(0);
         self.buf.extend_from_slice(&tmp[..n]);
         n > 0
     }

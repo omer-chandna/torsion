@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 use torsion_gguf::GgufFile;
 use torsion_runtime::{Finish, GenRequest, PrefixCache, RuntimeError, snap_points};
-use torsion_sys::engine::{Engine, EngineDesc, NativeEngine, Status};
+use torsion_sys::engine::{Engine, EngineDesc, ModelInfo, NativeEngine, Status};
 use torsion_tokenizer::{ChatTemplate, Tokenizer};
 
 use crate::openai::{
@@ -625,6 +625,22 @@ fn load_text(path: &Path) -> Result<Text, (Unusable, String)> {
     })
 }
 
+/// What a created engine must offer for the server to use it: an MTP head, since decoding is
+/// speculative.
+fn check_loaded(name: &str, info: &ModelInfo) -> Result<(), ApiError> {
+    if info.has_mtp {
+        Ok(())
+    } else {
+        Err(unusable(
+            Unusable::NoMtpHead,
+            format!(
+                "`{name}` has no MTP head, which decoding needs; use a GGUF that keeps the \
+                 model's MTP layer"
+            ),
+        ))
+    }
+}
+
 /// A 500 for a load that failed in a way that may not last (memory, the device, I/O).
 fn load_failed(message: String) -> ApiError {
     let mut e = ApiError::server(message);
@@ -653,6 +669,8 @@ fn load(
             }
         })?;
     let info = engine.info();
+    // On failure `engine` is dropped here, so nothing stays loaded.
+    check_loaded(&spec.name, info)?;
     eprintln!(
         "[serve] loaded {} on {} (context {}, {} MiB of VRAM); decoding is greedy, so \
          temperature, top_p and top_k are ignored",
@@ -668,4 +686,35 @@ fn load(
         engine,
         cache,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    fn info(has_mtp: bool) -> ModelInfo {
+        ModelInfo {
+            vocab: 64,
+            n_layers: 1,
+            d_model: 1,
+            max_seq: 4096,
+            has_mtp,
+            max_cols: 16,
+            n_snapshot_slots: 8,
+            vram_bytes: 0,
+        }
+    }
+
+    /// Decoding needs the MTP head: without one, the load fails with a 400 (every request would
+    /// fail anyway) instead of leaving a model loaded that answers each request with a 500.
+    #[test]
+    fn a_model_without_an_mtp_head_is_refused_at_load() {
+        let e = check_loaded("m", &info(false)).unwrap_err();
+        assert_eq!(e.status, StatusCode::BAD_REQUEST);
+        assert_eq!(e.code, Some("no_mtp_head"));
+        assert_eq!(e.param, Some("model"));
+        assert!(e.message.contains("MTP"), "{}", e.message);
+        assert!(check_loaded("m", &info(true)).is_ok());
+    }
 }

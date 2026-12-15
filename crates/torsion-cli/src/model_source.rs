@@ -71,12 +71,13 @@ impl Engines {
             return Ok(d.clone());
         }
         let mut msg = format!("no engine runs the architecture `{architecture}`");
+        // The architectures a plugin engine serves: only for these does the plugin matter.
         let gpu = matches!(architecture, "qwen35" | "qwen4exp");
         match &self.plugin_error {
-            Some(e) => {
+            Some(e) if gpu => {
                 msg.push_str(&format!(": {}", plugin_message(e)));
             }
-            None => {
+            _ => {
                 let have: Vec<String> = self.list.iter().map(EngineDesc::name).collect();
                 msg.push_str(&format!(" (engines: {})", have.join(", ")));
             }
@@ -92,6 +93,14 @@ impl Engines {
 
 /// `e`, with where the plugin is looked for and how to get it.
 fn plugin_message(e: &PluginError) -> String {
+    plugin_message_for(e, cfg!(target_os = "macos"))
+}
+
+/// [`plugin_message`] for macOS (`macos`), which has no CUDA to build for, or another system.
+fn plugin_message_for(e: &PluginError, macos: bool) -> String {
+    if macos {
+        return "CUDA is not available on macOS, so this build has no GPU engines".into();
+    }
     const BUILD: &str =
         "build torsion with `--features cuda` (and the CUDA toolkit) to get the GPU engines";
     match e {
@@ -753,8 +762,44 @@ mod tests {
         );
         let msg = s.resolve("q").unwrap_err().to_string();
         assert!(msg.contains("qwen35"), "{msg}");
-        assert!(msg.contains(&missing.display().to_string()), "{msg}");
-        assert!(msg.contains("--features cuda"), "{msg}");
+        if cfg!(target_os = "macos") {
+            assert!(msg.contains("CUDA is not available on macOS"), "{msg}");
+        } else {
+            assert!(msg.contains(&missing.display().to_string()), "{msg}");
+            assert!(msg.contains("--features cuda"), "{msg}");
+        }
+    }
+
+    /// Only the architectures a plugin engine serves get the CUDA hint; for others, more GPU
+    /// support would not help.
+    #[test]
+    fn an_architecture_no_plugin_serves_gets_no_cuda_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = toy_gguf(dir.path(), "q.gguf", "llama");
+        let s = source(
+            vec![entry("q", &path, "llama", &[])],
+            Some(PluginError::NotBuilt),
+        );
+        let msg = s.resolve("q").unwrap_err().to_string();
+        assert!(
+            msg.contains("`llama`") && msg.contains("engines: toy"),
+            "{msg}"
+        );
+        assert!(!msg.contains("cuda"), "{msg}");
+    }
+
+    /// macOS has no CUDA: the hint says so instead of suggesting a CUDA build.
+    #[test]
+    fn on_macos_the_hint_says_cuda_is_not_available() {
+        for e in [
+            PluginError::NotBuilt,
+            PluginError::NotFound(PathBuf::from("libtorsion_cuda.dylib")),
+        ] {
+            let msg = plugin_message_for(&e, true);
+            assert!(msg.contains("CUDA is not available on macOS"), "{msg}");
+            assert!(!msg.contains("--features cuda"), "{msg}");
+            assert!(plugin_message_for(&e, false).contains("--features cuda"));
+        }
     }
 
     #[test]
@@ -766,8 +811,12 @@ mod tests {
             Some(PluginError::NotBuilt),
         );
         let msg = s.resolve("q").unwrap_err().to_string();
-        assert!(msg.contains("torsion_cuda"), "{msg}");
-        assert!(msg.contains("--features cuda"), "{msg}");
+        if cfg!(target_os = "macos") {
+            assert!(msg.contains("CUDA is not available on macOS"), "{msg}");
+        } else {
+            assert!(msg.contains("torsion_cuda"), "{msg}");
+            assert!(msg.contains("--features cuda"), "{msg}");
+        }
     }
 
     #[test]

@@ -4,6 +4,8 @@ use crate::commands::models;
 use crate::config::Config;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use torsion_catalog::Catalog;
 use torsion_gguf::GgufFile;
 use torsion_server::{ModelSource, ModelSpec, ServeError, Unusable};
@@ -117,29 +119,51 @@ fn plugin_message(e: &PluginError) -> String {
     }
 }
 
+/// A request makes the source scan the disk at most this often.
+const RESCAN_EVERY: Duration = Duration::from_secs(5);
+
 pub struct CliModelSource {
     scan: Box<dyn Fn() -> Vec<Entry> + Send + Sync>,
-    /// What the last scan found. Scanning opens every GGUF on the machine and takes about a second, so
-    /// it happens once at construction and again only when a name is not in here.
-    entries: Mutex<Vec<Entry>>,
+    /// Scanning opens every GGUF on the machine and takes about a second, so it happens once at
+    /// construction, and again for a request only when the name is not known or its model looks
+    /// stale, at most once per [`RESCAN_EVERY`].
+    state: Mutex<Scanned>,
     engines: Engines,
+    clock: Box<dyn Fn() -> Instant + Send + Sync>,
+}
+
+struct Scanned {
+    /// What the last scan found.
+    entries: Vec<Entry>,
+    /// When a request last made the source scan.
+    last_rescan: Option<Instant>,
 }
 
 impl CliModelSource {
     /// Models from this machine's discovery roots and configuration, engines from the built-in
     /// set and the CUDA plugin.
     pub fn from_config(cfg: Config, catalog: Catalog) -> Self {
-        let scan = move || scan(&cfg, &catalog);
+        let scan = scanner(cfg, catalog, |w| eprintln!("warning: {w}"));
         Self::new(Box::new(scan), Engines::load())
     }
 
     pub fn new(scan: Box<dyn Fn() -> Vec<Entry> + Send + Sync>, engines: Engines) -> Self {
-        let entries = Mutex::new(scan());
+        let entries = scan();
         Self {
             scan,
-            entries,
+            state: Mutex::new(Scanned {
+                entries,
+                last_rescan: None,
+            }),
             engines,
+            clock: Box::new(Instant::now),
         }
+    }
+
+    #[cfg(test)]
+    fn with_clock(mut self, clock: Box<dyn Fn() -> Instant + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Why no GPU engine is available, if that is so.
@@ -147,17 +171,34 @@ impl CliModelSource {
         self.engines.plugin_error.as_ref().map(plugin_message)
     }
 
+    fn state(&self) -> std::sync::MutexGuard<'_, Scanned> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn cached(&self) -> Vec<Entry> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.state().entries.clone()
     }
 
     fn rescan(&self) -> Vec<Entry> {
         let found = (self.scan)();
-        *self.entries.lock().unwrap_or_else(|e| e.into_inner()) = found.clone();
+        self.state().entries = found.clone();
         found
+    }
+
+    /// A fresh scan, unless a request made one less than [`RESCAN_EVERY`] ago.
+    fn rescan_if_due(&self) -> Option<Vec<Entry>> {
+        let now = (self.clock)();
+        {
+            let mut st = self.state();
+            if st
+                .last_rescan
+                .is_some_and(|t| now.saturating_duration_since(t) < RESCAN_EVERY)
+            {
+                return None;
+            }
+            st.last_rescan = Some(now);
+        }
+        Some(self.rescan())
     }
 
     fn spec(&self, name: &str, path: &Path, architecture: &str) -> Result<ModelSpec, ServeError> {
@@ -173,8 +214,26 @@ impl CliModelSource {
     }
 }
 
-fn scan(cfg: &Config, catalog: &Catalog) -> Vec<Entry> {
-    models::discover_local(cfg)
+/// Scans with `cfg` and `catalog`. Only the first scan, at startup, passes discovery's warnings to
+/// `warn`: a rescan finds the same unreadable files and would repeat them.
+fn scanner(
+    cfg: Config,
+    catalog: Catalog,
+    warn: impl Fn(String) + Send + Sync + 'static,
+) -> impl Fn() -> Vec<Entry> + Send + Sync {
+    let first = AtomicBool::new(true);
+    move || {
+        let loud = first.swap(false, Ordering::SeqCst);
+        scan(&cfg, &catalog, &mut |w| {
+            if loud {
+                warn(w)
+            }
+        })
+    }
+}
+
+fn scan(cfg: &Config, catalog: &Catalog, warn: &mut dyn FnMut(String)) -> Vec<Entry> {
+    models::discover_local_with(cfg, warn)
         .iter()
         .map(|m| {
             let mut aliases = Vec::new();
@@ -245,12 +304,17 @@ impl ModelSource for CliModelSource {
         // Only this decides whether the request's string reaches the filesystem.
         let path = local_gguf_path(name, cfg!(windows));
         let mut found = self.cached();
-        let mut hits = matches(&found, name);
-        if hits.is_empty() && !path.is_some_and(Path::is_file) {
-            // Not known: a model pulled since the last scan may be there now.
-            found = self.rescan();
-            hits = matches(&found, name);
+        let hits = matches(&found, name);
+        // Not known: a model pulled since the last scan may be there now. Known but incomplete, or
+        // its file gone: the download may have finished, or a re-pull replaced the file.
+        let miss = hits.is_empty() && !path.is_some_and(Path::is_file);
+        let stale = hits.iter().any(|e| !e.complete || !e.path.is_file());
+        if (miss || stale)
+            && let Some(fresh) = self.rescan_if_due()
+        {
+            found = fresh;
         }
+        let hits = matches(&found, name);
         if hits.len() > 1 {
             let candidates: Vec<String> = hits.iter().map(|e| e.label()).collect();
             return Err(ServeError::Ambiguous(format!(
@@ -348,9 +412,13 @@ mod tests {
         )
     }
 
-    /// A source whose scanner counts its calls and returns what `entries` holds at the time.
+    type Shared<T> = std::sync::Arc<std::sync::Mutex<T>>;
+
+    /// A source whose scanner counts its calls and returns what `entries` holds at the time, and
+    /// whose clock is `clock`.
     fn counting_source(
-        entries: std::sync::Arc<std::sync::Mutex<Vec<Entry>>>,
+        entries: Shared<Vec<Entry>>,
+        clock: Shared<Instant>,
     ) -> (
         CliModelSource,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -363,52 +431,161 @@ mod tests {
                 entries.lock().unwrap().clone()
             }),
             Engines::new(builtin_engines(), None),
-        );
+        )
+        .with_clock(Box::new(move || *clock.lock().unwrap()));
         (s, calls)
+    }
+
+    fn shared<T>(v: T) -> Shared<T> {
+        std::sync::Arc::new(std::sync::Mutex::new(v))
+    }
+
+    fn count(calls: &std::sync::atomic::AtomicUsize) -> usize {
+        calls.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     #[test]
     fn repeated_resolves_of_a_known_name_do_not_rescan() {
         let dir = tempfile::tempdir().unwrap();
         let path = toy_gguf(dir.path(), "m.gguf", "toy");
-        let entries = std::sync::Arc::new(std::sync::Mutex::new(vec![entry(
-            "toy-model:1b",
-            &path,
-            "toy",
-            &["cat:q4"],
-        )]));
-        let (s, calls) = counting_source(entries);
-        let after_new = calls.load(std::sync::atomic::Ordering::SeqCst);
+        let entries = shared(vec![entry("toy-model:1b", &path, "toy", &["cat:q4"])]);
+        let (s, calls) = counting_source(entries, shared(Instant::now()));
+        let after_new = count(&calls);
         for _ in 0..3 {
             s.resolve("toy-model:1b").unwrap();
             s.resolve("cat:q4").unwrap();
             s.list();
         }
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), after_new);
+        assert_eq!(count(&calls), after_new);
     }
 
     #[test]
     fn a_miss_rescans_once_and_finds_a_model_added_since() {
         let dir = tempfile::tempdir().unwrap();
         let path = toy_gguf(dir.path(), "m.gguf", "toy");
-        let entries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (s, calls) = counting_source(entries.clone());
-        let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+        let entries = shared(Vec::new());
+        let clock = shared(Instant::now());
+        let (s, calls) = counting_source(entries.clone(), clock.clone());
+        let before = count(&calls);
         assert!(matches!(
             s.resolve("late"),
             Err(ServeError::UnknownModel(_))
         ));
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before + 1);
+        assert_eq!(count(&calls), before + 1);
         // pulled while the server runs
         entries
             .lock()
             .unwrap()
             .push(entry("late", &path, "toy", &[]));
+        *clock.lock().unwrap() += RESCAN_EVERY;
         assert_eq!(s.resolve("late").unwrap().gguf, path);
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before + 2);
+        assert_eq!(count(&calls), before + 2);
         assert_eq!(s.list(), vec!["late".to_string()]);
         s.resolve("late").unwrap();
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before + 2);
+        assert_eq!(count(&calls), before + 2);
+    }
+
+    /// Unknown names cannot make the server scan the disk more than once per `RESCAN_EVERY`:
+    /// inside that window they are answered from what the last scan found.
+    #[test]
+    fn miss_rescans_are_rate_limited() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = toy_gguf(dir.path(), "m.gguf", "toy");
+        let entries = shared(Vec::new());
+        let clock = shared(Instant::now());
+        let (s, calls) = counting_source(entries.clone(), clock.clone());
+        let before = count(&calls);
+        s.resolve("a").unwrap_err();
+        assert_eq!(count(&calls), before + 1);
+        entries
+            .lock()
+            .unwrap()
+            .push(entry("late", &path, "toy", &[]));
+        for name in ["b", "c", "late"] {
+            assert!(matches!(s.resolve(name), Err(ServeError::UnknownModel(_))));
+        }
+        assert_eq!(count(&calls), before + 1);
+        *clock.lock().unwrap() += RESCAN_EVERY;
+        assert_eq!(s.resolve("late").unwrap().gguf, path);
+        assert_eq!(count(&calls), before + 2);
+    }
+
+    /// A hit that is incomplete, or whose file is gone (Ollama prunes the old blob after a
+    /// re-pull), is checked once against a fresh scan.
+    #[test]
+    fn a_stale_hit_rescans_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = toy_gguf(dir.path(), "old.gguf", "toy");
+        let new = toy_gguf(dir.path(), "new.gguf", "toy");
+        let mut half = entry("half", &new, "toy", &[]);
+        half.complete = false;
+        let entries = shared(vec![half, entry("moved", &old, "toy", &[])]);
+        let clock = shared(Instant::now());
+        let (s, calls) = counting_source(entries.clone(), clock.clone());
+        let before = count(&calls);
+        // The download finished and the re-pull pruned the old blob.
+        std::fs::remove_file(&old).unwrap();
+        *entries.lock().unwrap() = vec![
+            entry("half", &new, "toy", &[]),
+            entry("moved", &new, "toy", &[]),
+        ];
+        assert_eq!(s.resolve("half").unwrap().gguf, new);
+        assert_eq!(count(&calls), before + 1);
+        assert_eq!(s.resolve("moved").unwrap().gguf, new);
+        assert_eq!(count(&calls), before + 1);
+
+        // Incomplete in the cache and on disk: refused. Inside the window since the rescan above,
+        // asking again answers from the cache; after it, one more scan.
+        let mut half = entry("half", &new, "toy", &[]);
+        half.complete = false;
+        *entries.lock().unwrap() = vec![half];
+        s.rescan();
+        let err = |s: &CliModelSource| match s.resolve("half") {
+            Err(ServeError::Unusable(Unusable::Incomplete, _)) => {}
+            other => panic!("{other:?}"),
+        };
+        let before = count(&calls);
+        err(&s);
+        err(&s);
+        assert_eq!(count(&calls), before);
+        *clock.lock().unwrap() += RESCAN_EVERY;
+        err(&s);
+        assert_eq!(count(&calls), before + 1);
+    }
+
+    /// Discovery warns about files it cannot read when the server starts, not on every rescan.
+    #[test]
+    fn discovery_warnings_print_only_at_startup() {
+        use crate::config::Config;
+        let tmp = tempfile::tempdir().unwrap();
+        let empty = |n: &str| {
+            let d = tmp.path().join(n);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        };
+        let models = empty("models");
+        std::fs::write(models.join("junk.gguf"), b"not a gguf").unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.models_dir = Some(models);
+        cfg.paths.ollama_dir = Some(empty("ollama"));
+        cfg.paths.lmstudio_dirs = vec![empty("lmstudio")];
+        cfg.paths.hf_hub_dir = Some(empty("hf"));
+        cfg.paths.llama_cpp_dir = Some(empty("llama"));
+        let warnings = shared(Vec::<String>::new());
+        let sink = warnings.clone();
+        let s = CliModelSource::new(
+            Box::new(scanner(cfg, Catalog { models: Vec::new() }, move |w| {
+                sink.lock().unwrap().push(w)
+            })),
+            Engines::new(builtin_engines(), None),
+        );
+        let seen = warnings.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].contains("junk.gguf"), "{seen:?}");
+        s.resolve("nope").unwrap_err();
+        s.rescan();
+        let seen = warnings.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
     }
 
     #[test]
@@ -772,7 +949,7 @@ mod tests {
         cfg.paths.llama_cpp_dir = Some(empty("llama"));
 
         let s = CliModelSource::new(
-            Box::new(move || scan(&cfg, &catalog)),
+            Box::new(move || scan(&cfg, &catalog, &mut |_| {})),
             Engines::new(builtin_engines(), None),
         );
         assert_eq!(s.list(), vec!["toy-cat:q4_k_m", "toy-cat:q6_k"]);

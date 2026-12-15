@@ -88,6 +88,11 @@ fn status(m: &LocalModel, catalog: &Catalog) -> &'static str {
 
 /// Every GGUF model found on this machine, warning on stderr about what cannot be read.
 pub fn discover_local(cfg: &Config) -> Vec<LocalModel> {
+    discover_local_with(cfg, &mut |w| eprintln!("warning: {w}"))
+}
+
+/// As [`discover_local`], giving each warning to `warn`.
+pub fn discover_local_with(cfg: &Config, warn: &mut dyn FnMut(String)) -> Vec<LocalModel> {
     let mut roots = DiscoveryRoots::default_for_user(&commands::models_dir(cfg));
     let p = &cfg.paths;
     if let Some(d) = &p.ollama_dir {
@@ -102,7 +107,7 @@ pub fn discover_local(cfg: &Config) -> Vec<LocalModel> {
     if let Some(d) = &p.llama_cpp_dir {
         roots.llama_cpp = Some(d.clone());
     }
-    discover(&roots, &mut |w| eprintln!("warning: {w}"))
+    discover(&roots, warn)
 }
 
 pub fn run(args: Args) -> Result<()> {

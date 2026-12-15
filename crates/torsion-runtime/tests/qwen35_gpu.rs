@@ -18,7 +18,9 @@ mod common;
 use common::{ModelText, read_json};
 use serde_json::json;
 use torsion_runtime::policy::DRAFT_VOCAB;
-use torsion_runtime::{Finish, GenOutput, GenRequest, PrefixCache, RuntimeError, generate};
+use torsion_runtime::{
+    Finish, GenOutput, GenRequest, PrefixCache, RuntimeError, generate, greedy_reference,
+};
 use torsion_sys::engine::{Engine, EngineDesc, NativeEngine, Prefill};
 use torsion_sys::plugin::CudaPlugin;
 
@@ -426,4 +428,124 @@ fn prefix_restore_equals_fresh() {
     assert_eq!(logit_diff, None, "first-token logits differ bitwise");
     assert_eq!(tok_diff, None, "the second turn's tokens differ");
     assert_eq!(reused.tokens.len(), fresh.tokens.len());
+}
+
+/// qwen-coder-kernel's `benchmarks/llama_match.py` prompts: plain text, no chat template.
+const LLAMA_PROMPTS: [&str; 6] = [
+    "The capital of France is",
+    "def quicksort(arr):\n    \"\"\"Sort a list.\"\"\"\n",
+    "Explain why the sky is blue in two sentences.",
+    "Write a short story about a robot learning to paint.",
+    "#include <vector>\n// Return the indices of the two numbers that add up to target.\nstd::vector<int> two_sum(",
+    "import json\n\ndef load_config(path):\n",
+];
+
+/// llama-completion's stdout as text: the colour escape it prints around the (hidden) prompt dropped, and
+/// the console's CRLF line ends as LF, as Python's text mode reads them.
+fn plain_text(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            for d in chars.by_ref() {
+                if d.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else if c != '\r' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The spec's agreement criterion, the same check as qwen-coder-kernel's `llama_match.py`: the first
+/// 64 greedy tokens of each prompt, decoded, equal `llama-completion --temp 0`'s text. Needs
+/// `LLAMA_CPP_BIN` (llama.cpp's `build/bin`); on Windows llama.cpp also needs its CUDA runtime DLLs
+/// on PATH, which `LLAMA_CPP_DLL_DIR` adds.
+#[test]
+#[ignore = "needs an NVIDIA GPU, TORSION_QWEN35_GGUF and LLAMA_CPP_BIN"]
+fn llama_agreement_on_reference_prompts() {
+    let (Some(bin), Some(model)) = (
+        std::env::var_os("LLAMA_CPP_BIN"),
+        std::env::var_os("TORSION_QWEN35_GGUF"),
+    ) else {
+        eprintln!("skipped: set LLAMA_CPP_BIN and TORSION_QWEN35_GGUF to run the llama.cpp check");
+        return;
+    };
+    const N: usize = 64;
+    let exe = Path::new(&bin).join(format!("llama-completion{}", std::env::consts::EXE_SUFFIX));
+    assert!(exe.is_file(), "{} not found", exe.display());
+    let text = ModelText::load();
+    let _gpu = gpu();
+    let mut e = create();
+    let mut ours = Vec::new();
+    for p in LLAMA_PROMPTS {
+        let ids = text.tok.encode(p);
+        let spec = run(&mut e, &ids, N);
+        let plain = greedy_reference(&mut e, &ids, N).expect("greedy reference");
+        assert_eq!(
+            spec.tokens, plain,
+            "speculative tokens differ from greedy for {p:?}"
+        );
+        ours.push(text.tok.decode(&spec.tokens));
+    }
+    // llama.cpp loads the model itself, so ours must give the GPU back first.
+    drop(e);
+    let mut path = std::env::var_os("PATH").unwrap_or_default();
+    if let Some(dll) = std::env::var_os("LLAMA_CPP_DLL_DIR") {
+        let mut v = std::env::split_paths(&dll).collect::<Vec<_>>();
+        v.extend(std::env::split_paths(&path));
+        path = std::env::join_paths(v).expect("PATH");
+    }
+    let mut total = 0;
+    let mut disagree = Vec::new();
+    for (p, ours) in LLAMA_PROMPTS.iter().zip(&ours) {
+        let out = std::process::Command::new(&exe)
+            .args(["-m"])
+            .arg(&model)
+            .args([
+                "-p", p, "-n", "64", "--temp", "0", "-ngl", "99", "-fa", "on",
+            ])
+            .args(["-no-cnv", "--no-warmup", "--no-display-prompt"])
+            .env("PATH", &path)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run llama-completion");
+        assert!(
+            out.status.success(),
+            "llama-completion failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let theirs = plain_text(&String::from_utf8_lossy(&out.stdout));
+        let n = ours
+            .chars()
+            .zip(theirs.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        total += n;
+        println!(
+            "{n:4} / {:4} chars agree (llama.cpp wrote {}) | {:?}",
+            ours.chars().count(),
+            theirs.chars().count(),
+            &p[..p.len().min(40)]
+        );
+        // llama-completion ends its output with a blank line of its own
+        let rest_is_blank = theirs.chars().skip(n).all(char::is_whitespace);
+        if n != ours.chars().count() || !rest_is_blank {
+            let at = |t: &str| {
+                t.chars()
+                    .skip(n.saturating_sub(20))
+                    .take(60)
+                    .collect::<String>()
+            };
+            println!("   Torsion: {:?}\n   llama:   {:?}", at(ours), at(&theirs));
+            disagree.push(*p);
+        }
+    }
+    println!("total agreeing chars: {total}");
+    assert!(
+        disagree.is_empty(),
+        "llama.cpp and Torsion differ on: {disagree:?}"
+    );
 }

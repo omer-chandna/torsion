@@ -104,7 +104,7 @@ __host__ __device__ inline int split_count(int seq) {  // slices covering keys [
 constexpr int kMaxCols = 12;     // widest decode / verify pass: 1 + 11 drafts
 constexpr int kSub = 8;          // delta-rule columns staged in shared memory at a time
 constexpr int kPfCols = 1024;    // default prefill chunk (tunable pf_cols); 512 -> 1024 cut TTFT 14-22% on coding prompts
-constexpr int kPfMin = 9;        // ranges of <= 9 tokens go through the GEMV path (measured crossover: GEMV 9 / 10 / 12
+constexpr int kPfMin = 9;        // sequences of <= 9 tokens go through the GEMV path (measured crossover: GEMV 9 / 10 / 12
                                  // columns 36 / 38 / 45 ms, a 13-token GEMM chunk 38 ms; it was 24, so 13-24 tokens took two
                                  // GEMV passes, >= 67 ms)
 
@@ -1838,7 +1838,26 @@ int splitk_choose(const ak_q35_model* m, int blocks, int per_sm, int K, int T, i
     return best;
 }
 
+// K splits of one matrix in prefill: the count splitk_choose picks for a full chunk of pf_cols columns, used for every
+// chunk. A column's sums then do not depend on the length of the chunk it ran in, which a restored prefix needs: the
+// prefix ran in the chunks of an earlier request, and the restored request must give the bits of a fresh prefill of
+// the whole sequence. Splits change the order of the K sum (k_splitk_sum adds the planes), the tile configuration does
+// not (k_mmq4 / k_mmq6 accumulate each output over K in the same order for every BN and stage count), so only the
+// split count has to be fixed. Long prompts split as qwen-coder-kernel split their full chunks; short chunks give up
+// the extra splits it took for them. The scratch check in splitk_choose at pf_cols covers every shorter chunk.
+int prefill_splits(const ak_q35_model* m, const QMat& W) {
+    using akd::qgemm::BM;
+    const int T = m->pf_cols;
+    const int cfg = T <= 64 ? m->mmq_short : m->mmq_long;
+    const int bn = cfg == 2 ? 128 : 64;
+    const int blocks = ((T + bn - 1) / bn) * ((W.rows + BM - 1) / BM);
+    return splitk_choose(m, blocks, cfg == 1 ? 2 : 1, W.K, T, W.rows);
+}
+
 // y = A (or [A; B]) x for T columns of b's activations.
+// Prefill (b.pf) is exact across chunkings only on the int8 path (prefill_splits). The fp16 fused kernel and cuBLAS
+// (Q8_0 matrices, or tunables that turn the int8 path off) still choose their kernels by T; with the default tunables
+// no matrix of the Qwen3.8 9B Q4_K_M reaches them (it has only Q4_K and Q6_K matrices).
 ak_status mm(ak_q35_model* m, const Bufs& b, const QMat& A, const QMat* B, Act a, float* y, int ystride, int T) {
     if (!b.pf) return gemv(A, B, a.q, a.d, y, ystride, T, m->stream);
     // Q6_K: rows must start 16-byte aligned for k_mmq6's 16-byte copies (K % 2048 == 0: every Q6_K matrix here)
@@ -1858,9 +1877,7 @@ ak_status mm(ak_q35_model* m, const Bufs& b, const QMat& A, const QMat* B, Act a
             };
             if (m->qdiag != 2) {  // pipelined cp.async kernels (qdiag 2: the plain register-staged ones)
                 const int cfg = T <= 64 ? m->mmq_short : m->mmq_long;
-                const int bn = cfg == 2 ? 128 : 64;
-                const int blocks = ((T + bn - 1) / bn) * ((W.rows + BM - 1) / BM);
-                const int z = splitk_choose(m, blocks, cfg == 1 ? 2 : 1, W.K, T, W.rows);
+                const int z = prefill_splits(m, W);
                 if (z == 1) {
                     mmq_dispatch(W, m->xq8, m->xd8, m->xsd8, yy, T, ystride, cfg, 1, s);
                 } else {
@@ -2304,26 +2321,30 @@ ak_status ensure_pf(ak_q35_model* m) {
     return AK_OK;
 }
 
-// Feed the prompt: chunks of up to pf_cols tokens through the GEMM path while more than kPfMin tokens remain, the
-// rest kMaxCols at a time through the GEMV path. Afterwards the greedy next token is d_arg[*last_col], its hidden is
-// dec.hbuf column *last_col and its logits m->logits column *last_col. With fill_mtp, the MTP KV cache gets every
-// prompt pair (h_i, t_{i+1}).
+// Feed the prompt: a sequence of more than kPfMin tokens runs in chunks of up to pf_cols tokens through the GEMM path,
+// a shorter one kMaxCols at a time through the GEMV path. Afterwards the greedy next token is d_arg[*last_col], its
+// hidden is dec.hbuf column *last_col and its logits m->logits column *last_col. With fill_mtp, the MTP KV cache gets
+// every prompt pair (h_i, t_{i+1}).
 // Only positions [begin, end) are processed (end < 0: n); MTP pairs still look ahead to prompt[end] when end < n.
 // snaps: {position, slot} pairs, increasing, in (begin, end]: the recurrent state after prompt[0, position) is saved
 // into the slot. Each is taken inside the pass that covers it (SnapReq), so snapshots do not split the prompt.
-// GEMM chunks are balanced (rem tokens -> ceil(rem / pf_cols) equal chunks), so no remainder of <= kPfMin tokens is
-// left for the GEMV path, which reads all weights once per kMaxCols tokens.
+// GEMM chunks are balanced (rem tokens -> ceil(rem / pf_cols) equal chunks).
+// The path follows the whole sequence length n, not the range left: after a restore (begin > 0) even a remainder of
+// one token takes the GEMM path when n does, because the two paths round differently (Q8_1 activations from fp32 and
+// split attention, against fp16 activations and unsplit attention) and the result must equal a fresh prefill of n.
+// Within a path a column's arithmetic does not depend on its chunk (prefill_splits; the GEMV kernels are bit-identical
+// across widths), so where the chunks fall does not matter either.
 ak_status prefill(ak_q35_model* m, const int32_t* prompt, int n, int use_graph, bool fill_mtp, int* last_col,
                   int begin = 0, int end = -1, const std::vector<std::pair<int, int>>* snaps = nullptr) {
     ak_status st = AK_OK;
     cudaStream_t s = m->stream;
     if (end < 0) end = n;
     size_t next_snap = 0;
+    const bool gemm = n > kPfMin && !m->no_pf;
+    if (gemm) st = ensure_pf(m);
     for (int s0 = begin; s0 < end && st == AK_OK;) {
         const int rem = end - s0;
         int T;
-        const bool gemm = rem > kPfMin && !m->no_pf && (st = ensure_pf(m)) == AK_OK;
-        if (st != AK_OK) break;
         if (gemm) {
             const int parts = (rem + m->pf_cols - 1) / m->pf_cols;
             T = std::min(m->pf_cols, (rem + parts - 1) / parts);
@@ -2779,11 +2800,12 @@ ak_status load(ak_q35_model* m, const char* path, const File& f, int interval) {
     return st;
 }
 
-// Whether a prefill chunk (kPfMin + 1 .. pf_cols columns) would expand some matrix to fp16 for cuBLAS, which
-// allocates pf_gemm's w16 scratch: mm takes the int8 path up to int8_max columns, pf_gemm the fused kernel up to
-// qgemm_max. (The fused gate + up path implies the int8 conditions, so pairs are judged as mm2 would run them.)
+// Whether a prefill chunk (1 .. pf_cols columns; a remainder after a restore may be a single column) would expand some
+// matrix to fp16 for cuBLAS, which allocates pf_gemm's w16 scratch: mm takes the int8 path up to int8_max columns,
+// pf_gemm the fused kernel up to qgemm_max. (The fused gate + up path implies the int8 conditions, so pairs are judged
+// as mm2 would run them.)
 bool needs_w16(const ak_q35_model* m) {
-    const int64_t lo = kPfMin + 1;
+    const int64_t lo = 1;
     const int64_t hi = std::max<int64_t>(lo, std::min(m->pf_cols, 4096));
     auto int8_ok = [](const QMat& W) { return (W.type == 1 && W.K % 256 == 0) || (W.type == 2 && W.K % 2048 == 0); };
     auto uses = [&](const QMat& A, const QMat* B) {

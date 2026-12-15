@@ -29,4 +29,42 @@ torsion config get recommend.quant
 torsion config path
 ```
 
+### Serve a model and measure it
+
+The GPU engines live in a plugin that is built only with the `cuda` feature (CUDA toolkit 12.8 or newer; set `TORSION_CUDA_PATH` to it if `CUDA_PATH` points at an older one). Without it, `torsion serve` and `torsion bench` answer a GPU model with an error that names the plugin path.
+
+```
+cargo build --release --features cuda
+torsion serve                  # OpenAI-compatible API on http://127.0.0.1:8090/v1
+torsion serve --port 8080 --ctx 16384 --kv kv8
+torsion bench eriktonon/qwen3.8-uncensored:9b --reps 2 --output bench.json
+```
+
+`torsion serve` takes no model argument. Each request's `model` field names one: a name printed by `torsion models`, a catalog id of a downloaded model (`qwen4-35b-a3b:q6_k`), or the path of a GGUF file. The model loads on its first request and unloads after an hour without any; requests run one at a time. Decoding is greedy and speculative, so `temperature`, `top_p` and `top_k` are ignored. Press Ctrl-C to stop it.
+
+A request whose prompt plus `max_tokens` is longer than `--ctx` gets a 400 `context_length_exceeded`, so give OpenCode a model limit that fits. In `opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "torsion": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Torsion",
+      "options": { "baseURL": "http://127.0.0.1:8090/v1" },
+      "models": {
+        "eriktonon/qwen3.8-uncensored:9b": {
+          "name": "Qwen3.8 9B",
+          "limit": { "context": 32768, "output": 8192 }
+        }
+      }
+    }
+  }
+}
+```
+
+Use the name `torsion models` prints for your own GGUF as the key under `models`, and keep `context` equal to `--ctx`.
+
+`torsion bench` runs six coding prompts (warm-up, then the best of `--reps` runs of 256 tokens each), prints decode and prompt tokens per second per task and their geometric mean, and with `--output` saves those numbers and the generated tokens as JSON.
+
 On Linux and macOS everything lives in `~/.torsion` (`config.toml`, `hw.json`, `models/`). On Windows the config file is `%APPDATA%\torsion\config.toml`, while the large data goes to `%LOCALAPPDATA%\torsion` (`models\` and `hw.json`), so roaming profiles never sync model files. `TORSION_HOME` overrides all of it: with it set, everything lives under that one directory.

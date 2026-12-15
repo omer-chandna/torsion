@@ -1,0 +1,11 @@
+[package]
+name = "torsion-server"
+description = "OpenAI-compatible server for Torsion: output parsing and tool calls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# `preserve_order` keeps argument keys in the order the model wrote them, as Python dicts do.
+serde_json = { version = "1", features = ["preserve_order"] }

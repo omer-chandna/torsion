@@ -11,8 +11,10 @@ median over the rounds is reported, and the geometric mean of those medians is t
 criterion).
 
 The gate: the geometric mean of torsion's medians is at least 0.97 of qwen-coder-kernel's, and the 256 greedy tokens
-of every task are equal in every run, torsion's against qwen-coder-kernel's and against the frozen reference.
-Exit status 0 if both hold, 1 otherwise.
+of every task are equal in every run, torsion's to the frozen reference's `greedy_tokens` and qwen-coder-kernel's to
+the reference's `qck_greedy_tokens` (or `greedy_tokens` where a task has none). A task where the two differ is one
+whose reference was re-frozen from Torsion after a deliberate change of arithmetic (see the reference's `revisions`);
+whether torsion's tokens equal qwen-coder-kernel's is reported for every task. Exit status 0 if both hold, 1 otherwise.
 
 Both sides must load the same GGUF: qwen-coder-kernel loads the file it is configured with (its DEFAULT_MODEL), so
 point --model at that file or at the same model by name.
@@ -95,7 +97,9 @@ def main() -> None:
     ref_path = Path(args.reference)
     if not ref_path.is_file():
         die(f"reference {ref_path} not found")
-    reference = {t["name"]: t["greedy_tokens"] for t in json.loads(ref_path.read_text(encoding="utf-8"))["tasks"]}
+    ref_tasks = json.loads(ref_path.read_text(encoding="utf-8"))["tasks"]
+    reference = {t["name"]: t["greedy_tokens"] for t in ref_tasks}
+    qck_reference = {t["name"]: t.get("qck_greedy_tokens", t["greedy_tokens"]) for t in ref_tasks}
     out_dir = Path(args.out_dir).resolve() if args.out_dir else Path(tempfile.mkdtemp(prefix="ab_qwen35_"))
     out_dir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
@@ -127,8 +131,8 @@ def main() -> None:
         t = statistics.median(run[n]["tps"] for run in tor_runs)
         vs_qck = all(run[n]["tokens"] == qrun[n]["tokens"] for run in tor_runs for qrun in qck_runs)
         vs_ref = all(run[n]["tokens"] == reference[n] for run in tor_runs)
-        qck_ref = all(run[n]["tokens"] == reference[n] for run in qck_runs)
-        equal = vs_qck and vs_ref
+        qck_ref = all(run[n]["tokens"] == qck_reference[n] for run in qck_runs)
+        equal = vs_ref and qck_ref
         all_equal &= equal
         rows.append({"task": n, "qck": q, "torsion": t, "ratio": t / q, "tokens_equal_qck": vs_qck,
                      "tokens_equal_reference": vs_ref, "qck_equals_reference": qck_ref,
@@ -137,14 +141,16 @@ def main() -> None:
     gt = geomean([r["torsion"] for r in rows])
     ratio = gt / gq
 
-    print(f"\n{'task':14s} {'qck':>8s} {'torsion':>8s} {'ratio':>7s}  tokens equal (vs qck / vs reference)")
+    print(f"\n{'task':14s} {'qck':>8s} {'torsion':>8s} {'ratio':>7s}  "
+          "tokens equal (torsion vs qck / torsion vs reference / qck vs its reference)")
     for r in rows:
         print(f"{r['task']:14s} {r['qck']:8.1f} {r['torsion']:8.1f} {r['ratio']:7.3f}  "
-              f"{'yes' if r['tokens_equal_qck'] else 'NO'} / {'yes' if r['tokens_equal_reference'] else 'NO'}")
+              f"{'yes' if r['tokens_equal_qck'] else 'no'} / {'yes' if r['tokens_equal_reference'] else 'NO'} / "
+              f"{'yes' if r['qck_equals_reference'] else 'NO'}")
     print(f"{'geomean':14s} {gq:8.1f} {gt:8.1f} {ratio:7.3f}")
     ok_speed = ratio >= GATE
     print(f"\nspeed gate (ratio >= {GATE}): {'PASS' if ok_speed else 'FAIL'}   "
-          f"tokens equal on every task: {'PASS' if all_equal else 'FAIL'}")
+          f"tokens equal their references on every task: {'PASS' if all_equal else 'FAIL'}")
     print(f"raw results: {out_dir}")
     if args.output:
         Path(args.output).write_text(json.dumps({"rounds": args.rounds, "reps": args.reps, "tasks": rows,

@@ -1,6 +1,6 @@
 # Torsion: agent connect and the local coder
 
-Status: draft for the author's review · 2026-12-16
+Status: for the author's approval · 2026-12-16
 
 Extends `docs/specs/2026-12-12-torsion-design.md` (the main spec). Section numbers like "main §2" point there.
 
@@ -30,10 +30,12 @@ IDE, chat UI or agent of its own.
 ### Goals
 
 1. `torsion connect claude-code | opencode` writes that agent's config (backup first) and installs the
-   `torsion-coder` subagent; `torsion connect <agent> --undo` restores the backup; `torsion connect --status`
+   `torsion-coder` subagent and a marked delegation block in the agent's global instructions (5.5);
+   `torsion connect <agent> --undo` restores the backup; `torsion connect --status`
    shows what is connected.
 2. In each agent, the main conversation keeps working on the user's existing frontier login, **including
-   subscription logins** (Claude Pro/Max), unchanged in behaviour and billing.
+   subscription logins** (Claude Pro/Max), unchanged in billing and, apart from features Claude Code itself turns off for a non-Anthropic base URL
+   (5.9), in behaviour.
 3. The coder subagent is **default-on**: the frontier model hands off substantial implementation work on its own,
    with a self-contained task, the way it would to a cheaper-model subagent. Tiny edits it makes itself.
 4. Review is part of the protocol: the frontier model reviews the coder's diff; it sends work back with specific
@@ -118,6 +120,7 @@ $ torsion connect claude-code
   model for torsion-coder: qwen35-9b:q4_k_m   (change with --model)
   ✓ ~/.claude/settings.json: env ANTHROPIC_BASE_URL=http://127.0.0.1:8090, CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768
   ✓ ~/.claude/agents/torsion-coder.md
+  ✓ ~/.claude/CLAUDE.md: added the torsion delegation block
   ✓ backup: ~/.torsion/connect/claude-code/2026-12-16T22-41-07/
   Claude models pass through to Anthropic unchanged. Keep `torsion serve` running while you use Claude Code.
   Undo: torsion connect claude-code --undo
@@ -147,6 +150,7 @@ $ torsion usage --since 7d
 | Frontier traffic | forwarded by Torsion to `https://api.anthropic.com` | direct from OpenCode; Torsion never sees it |
 | Settings written | `~/.claude/settings.json` `env`: `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (= `--ctx`) | `~/.config/opencode/opencode.json(c)`: `providers.torsion` (openai-compatible package, `settings.baseURL`, the model with `limit.context`/`limit.output`) |
 | Coder definition | `~/.claude/agents/torsion-coder.md` (`model: <local id>`, description, system prompt) | `~/.config/opencode/agents/torsion-coder.md` (`mode: subagent`, `model: torsion/<local id>`) |
+| Delegation block | `~/.claude/CLAUDE.md` | `~/.config/opencode/AGENTS.md` |
 
 The local model id the agent sends is Torsion's model name (as `torsion models` prints it, or the catalog id).
 Routing (5.3) needs no special prefix, because frontier model names never resolve to a local model.
@@ -237,6 +241,15 @@ One canonical text lives in the repo (`crates/torsion-cli/assets/coder/`), rende
 > they fall short, send it back with specific, concrete notes; after two rounds, finish the work yourself. Make
 > one- or two-line edits yourself instead of delegating.
 
+**Delegation block** (approved by the author, 2026-12-16): frontier models often ignore a custom subagent's
+description and skip reviews nothing reminds them of, so connect also appends a short block to the agent's global
+instructions file (table in 5.2), between `<!-- torsion-connect:begin -->` and `<!-- torsion-connect:end -->`
+markers. It states the same protocol as the description in imperative form: delegate substantial implementation
+to `torsion-coder` by default, one at a time, with a self-contained task; review its diff before accepting or
+reporting done; send back with notes at most twice, then finish yourself; do small edits yourself. With
+`--project`, the block goes into the project's `CLAUDE.md` / `AGENTS.md` instead. (Builder's call: no
+review-reminder hook for now; add a Claude Code `SubagentStop` hook only if the live run shows reviews skipped.)
+
 **Coder system prompt** (what the local model reads): implement exactly the task given; read the relevant code
 first; follow existing conventions; do not expand scope or refactor beyond the task; run the given check and fix
 what fails; finish with a short report — files changed, what was run and its result, anything left undone or
@@ -274,6 +287,29 @@ frontier traffic does not pass through Torsion, so its frontier columns stay emp
   gateway) stop the connect with a message; `--force` overrides. A corporate upstream can then be kept by
   setting `connect.anthropic_upstream` to it.
 - Running connect twice is idempotent (no new backup if nothing would change).
+- The delegation block is handled by its markers, not by whole-file restore: connect replaces an existing block in
+  place, and `--undo` removes exactly the block (and a file connect created, if it is otherwise empty), so the
+  user's own edits to the rest of `CLAUDE.md` / `AGENTS.md` survive undo.
+
+### 5.9 Claude Code features that change behind a gateway
+
+Claude Code turns some first-party features off by default when `ANTHROPIC_BASE_URL` is not Anthropic's (MCP
+tool search is the known example; the spike, section 7, lists them all). Torsion forwards everything unchanged,
+so where Claude Code has a setting that turns a feature back on, connect sets it in the same `env` block. For
+features it cannot restore, connect (approved by the author, 2026-12-16):
+
+```
+  ! Claude Code turns these off when it talks to a gateway, and Torsion cannot turn them back on:
+      - <feature>: <what the user loses>
+  Continue without them? [y]es / [n]o / [a]lways (don't ask again): _
+```
+
+- `n` (the default) stops without changing anything. `y` continues. `a` continues and stores
+  `connect.accept_feature_loss = true` in Torsion's config, so later connects only print the list.
+- `--yes` answers `y` for scripts; without a terminal and without `--yes`, connect stops with the list and says
+  to rerun with `--yes`.
+- The list lives in one table in the connect code, with the Claude Code version each entry was checked against,
+  so it is updated in one place when Claude Code changes.
 
 ## 6. Testing
 
@@ -312,6 +348,8 @@ are built and tested against it.
 - Agents: Claude Code and OpenCode; Codex dropped because its subagents cannot use another provider.
 - Default-on delegation of substantial work, written like a delegation to a cheaper-model subagent.
 - One coder at a time.
+- Connect adds a marked delegation block to the agent's global instructions (`CLAUDE.md` / `AGENTS.md`).
+- Claude Code features lost behind the gateway: warn and ask to continue, with a "don't ask again" option.
 - Review loop: back to the coder up to twice, then the frontier model finishes; tiny edits stay with the frontier
   model.
 

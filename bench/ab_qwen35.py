@@ -73,13 +73,16 @@ def main() -> None:
                     help="qwen-coder-kernel checkout, built (default: $QCK_DIR)")
     ap.add_argument("--torsion", default=None, help="torsion binary (default: target/release/torsion)")
     ap.add_argument("--python", default=sys.executable, help="python that runs qwen-coder-kernel")
-    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--rounds", type=int, default=3, help="interleaved rounds, at least 3 (default 3)")
     ap.add_argument("--reps", type=int, default=2, help="runs per task inside one bench run; the best counts")
     ap.add_argument("--ctx", type=int, default=32768)
     ap.add_argument("--reference", default=str(ROOT / "bench" / "data" / "qwen38_9b_reference.json"))
     ap.add_argument("--out-dir", default=None, help="keep the raw JSON of every run here (default: a temp folder)")
     ap.add_argument("--output", default=None, help="write the summary as JSON")
     args = ap.parse_args()
+    if args.rounds < 3:
+        # A median of one or two rounds is one run or a mean, which a single slow run moves.
+        ap.error(f"--rounds must be at least 3, not {args.rounds}: each task's speed is the median over the rounds")
 
     if not args.qck_dir:
         die("give --qck-dir or set QCK_DIR to the qwen-coder-kernel checkout")

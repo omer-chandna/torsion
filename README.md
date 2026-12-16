@@ -44,6 +44,8 @@ torsion bench <name from torsion models> --reps 2 --output bench.json
 
 `GET /v1/models` lists the complete models that an engine in this build runs. A request for a model that cannot run here gets a 400 whose `code` says why (`unsupported_architecture`, `engine_unavailable`, `incomplete_model`, `invalid_gguf`, `no_mtp_head` or `unsupported_model`), so clients do not retry it; running out of GPU memory and other engine failures are 500s.
 
+The server reuses the previous request's prompt: when a conversation grows by a turn, only the new part is prefilled. It holds one conversation at a time, so an unrelated request in between (OpenCode's request for a session title, for example) costs the next step of the conversation a full prefill. Text in messages that spells a special token, such as `<|im_start|>`, is read as that token, as llama.cpp reads it.
+
 The API has no authentication. It reads a POST body only when it is sent as `Content-Type: application/json` (else 415), and on a loopback address (the default is 127.0.0.1) it answers only requests addressed to `localhost`, `127.0.0.1` or `[::1]` (else 403), so web pages open in your browser cannot use it. A `--host` that is not a loopback address lets every machine that can reach it use the API; `torsion serve` warns when it starts that way.
 
 A request whose prompt plus `max_tokens` is longer than `--ctx` gets a 400 `context_length_exceeded`, so give OpenCode a model limit that fits. In `opencode.json`:

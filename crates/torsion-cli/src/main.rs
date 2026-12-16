@@ -1,5 +1,8 @@
 mod commands;
 mod config;
+// Wired into the `connect` command in a later commit; until then only its tests use it.
+#[cfg_attr(not(test), allow(dead_code))]
+mod connect;
 mod model_source;
 mod paths;
 mod table;

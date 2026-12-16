@@ -30,6 +30,7 @@ serde_json = "1"
 toml = "1"
 dirs = "6"
 indicatif = "0.17"
+jsonc-parser = { version = "0.34", features = ["cst", "serde"] }
 
 [dev-dependencies]
 assert_cmd = "2"

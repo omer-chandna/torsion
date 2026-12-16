@@ -66,6 +66,8 @@ cargo test --release -p torsion-tokenizer --test qwen35_model -- --ignored --tes
 `cargo test --release --features cuda -- --ignored --test-threads=1` runs all of them, including
 the hardware measurements in `torsion-hw`, whose thresholds are for the author's machine.
 
+Prompt-reading speed: `cargo run --release --features cuda -p torsion-sys --example prompt_timing -- [--reps N] [--set name=value]...` prints Torsion's prefill times as JSON, and `python bench/prompt_speed.py --model <gguf> --llama-bin <llama.cpp build/bin>` compares them with `llama-bench` in interleaved rounds.
+
 ## Test hooks
 
 These environment variables exist so tests and developers can control the environment:

@@ -467,7 +467,7 @@ header (2026-12-12):
   (Q8_0, ~0.86 GB). MTP is in the main file; Unsloth also ships separate MTP-only files and a small `dflash`
   drafter (not used in v1).
 - Shard 1 (29.2 GB): routed experts `ffn_{gate,up,down}_exps` — down Q6_K on all 40 layers, gate/up Q6_K on 24
-  layers and Q5_K on 16 (25.3 GB of experts); attention / DeltaNet / shared expert / hyper-connection weights Q8_0;
+  layers and Q5_K on 16 (26.1 GB of experts); attention / DeltaNet / shared expert / hyper-connection weights Q8_0;
   router `ffn_gate_inp` F32; indexer projections BF16; `token_embd` Q6_K; `output` Q8_0.
 - Shard 2 (21.8 GB): one tensor, `per_layer_token_embd` [128 × 160,003,584] Q8_0 — the n-gram / per-layer embedding
   table (16 hashed heads of ~10M rows over token 3-grams, used at layer 1 with `ple_key` / `ple_value` /

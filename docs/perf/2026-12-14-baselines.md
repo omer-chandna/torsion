@@ -101,7 +101,7 @@ Two workarounds were needed to build `b13259` against the user-local CUDA 12.8 t
 
 **Placement:**
 - 50.9 GB of weights against 8 GB of VRAM and 31 GB of RAM, about 10 GB of it free.
-- The 25.3 GB of routed experts that are not on the GPU are paged from the NVMe drive through llama.cpp's mmap and
+- Routed experts (26.1 GB in all) that are not on the GPU are paged from the NVMe drive through llama.cpp's mmap and
   the OS page cache.
 - `--n-cpu-moe N` keeps the experts of the first N of 40 layers on the CPU. The rest of each layer is always on the
   GPU (`-ngl 99`).

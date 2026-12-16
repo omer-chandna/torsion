@@ -73,6 +73,7 @@ struct Task {
     name: String,
     prompt: Vec<i32>,
     greedy: Vec<i32>,
+    prefill_logits_sha256: String,
 }
 
 struct Reference {
@@ -116,6 +117,10 @@ fn reference() -> Reference {
                 name: t["name"].as_str().expect("task name").to_string(),
                 prompt: ids(&t["prompt_ids"]),
                 greedy: ids(&t["greedy_tokens"]),
+                prefill_logits_sha256: t["prefill_logits_sha256"]
+                    .as_str()
+                    .expect("prefill_logits_sha256")
+                    .to_string(),
             })
             .collect(),
     }
@@ -123,6 +128,15 @@ fn reference() -> Reference {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// sha256 of the little-endian f32 logits after prefilling all of `ids` from position 0.
+fn prefill_sha(e: &mut NativeEngine, ids: &[i32]) -> String {
+    let pf = e.prefill(ids, 0, &[], true).expect("prefill");
+    let logits = pf.logits.expect("logits were asked for");
+    assert_eq!(logits.len(), e.info().vocab);
+    let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+    hex(&Sha256::digest(&bytes))
 }
 
 /// Columns of a round the target accepted: column 0 always, then every draft its predecessor's target
@@ -320,6 +334,66 @@ fn logits_hash_matches_reference() {
     assert_eq!(logits.len(), e.info().vocab);
     let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
     assert_eq!(hex(&Sha256::digest(&bytes)), r.logits_sha256);
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN35_GGUF"]
+fn prefill_logits_match_reference() {
+    let _gpu = gpu();
+    let r = reference();
+    let desc = qwen35();
+    let mut e = create(&desc, &[]);
+    for t in &r.tasks {
+        assert_eq!(
+            prefill_sha(&mut e, &t.prompt),
+            t.prefill_logits_sha256,
+            "{} ({} ids)",
+            t.name,
+            t.prompt.len()
+        );
+    }
+}
+
+/// Every override set prefills every prompt to the reference bits: chunk size, tile configuration and the
+/// fused or unfused gate + up path must not change a single logit.
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN35_GGUF"]
+fn prefill_is_bit_identical_across_tunables() {
+    let _gpu = gpu();
+    let r = reference();
+    let desc = qwen35();
+    let range = |name: &str| {
+        let t = desc
+            .tunables()
+            .into_iter()
+            .find(|t| t.name == name)
+            .unwrap_or_else(|| panic!("no tunable {name}"));
+        t.min..=t.max
+    };
+    let mut sets: Vec<Vec<(&str, i32)>> = Vec::new();
+    for v in range("mmq_short") {
+        sets.push(vec![("pf_cols", 64), ("mmq_short", v)]);
+    }
+    for v in range("mmq_long") {
+        sets.push(vec![("mmq_long", v)]);
+    }
+    sets.push(vec![("glu_fused", 0)]);
+    for cols in [1000, 512, 4096] {
+        sets.push(vec![("pf_cols", cols)]);
+    }
+    for set in &sets {
+        // One qwen35 engine per process: it is dropped at the end of each iteration.
+        let mut e = create(&desc, set);
+        for t in &r.tasks {
+            assert_eq!(
+                prefill_sha(&mut e, &t.prompt),
+                t.prefill_logits_sha256,
+                "{set:?}: {} ({} ids)",
+                t.name,
+                t.prompt.len()
+            );
+        }
+    }
 }
 
 #[test]

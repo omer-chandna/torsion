@@ -59,6 +59,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -67,6 +68,10 @@
 #include <vector>
 
 namespace {
+
+// Paths in the engine ABI are UTF-8 (engine.h). On Windows a narrow path given to a stream is read in
+// the ANSI code page, so every file opens through std::filesystem::path, which MSVC opens as UTF-16.
+std::filesystem::path utf8_path(const char* path) { return std::filesystem::u8path(path); }
 
 enum { kF32 = 0, kQ8 = 8, kQ4K = 12, kQ6K = 14 };
 
@@ -180,7 +185,7 @@ struct Rd {
 
 ak_status parse(const char* path, File* f) {
     Rd r;
-    r.in.open(path, std::ios::binary);
+    r.in.open(utf8_path(path), std::ios::binary);
     if (!r.in) {
         (void)torsion_fail(TORSION_ERR_IO, "qwen35: cannot open %s", path);
         return TORSION_ERR_IO;
@@ -2451,7 +2456,7 @@ ak_status upload(ak_q35_model* m, const char* path, const File& f, const std::ve
     ak_status st = dalloc(m, &blob, total);
     if (st != AK_OK || m->plan_only) return st;
     m->blob = static_cast<uint8_t*>(blob);
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(utf8_path(path), std::ios::binary);
     const size_t chunk = 64ull << 20;
     void* pinned = nullptr;
     st = ck(cudaHostAlloc(&pinned, chunk, cudaHostAllocDefault));
@@ -2663,7 +2668,7 @@ ak_status load(ak_q35_model* m, const char* path, const File& f, int interval) {
         if (st == AK_OK && !m->plan_only) {
             st = ck(cudaHostAlloc(reinterpret_cast<void**>(&m->embd_host), eb, cudaHostAllocMapped));
             if (st == AK_OK) {
-                std::ifstream in(path, std::ios::binary);
+                std::ifstream in(utf8_path(path), std::ios::binary);
                 in.seekg(static_cast<std::streamoff>(f.data_offset + te->offset));
                 in.read(reinterpret_cast<char*>(m->embd_host), static_cast<std::streamsize>(eb));
                 if (!in) {
@@ -2829,7 +2834,7 @@ constexpr double kMiB = 1024.0 * 1024.0;
 
 // Tensor data must lie inside the file: a truncated download fails here, not as a short read halfway through.
 ak_status check_data(const char* path, const File& f, const std::vector<std::string>& names) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    std::ifstream in(utf8_path(path), std::ios::binary | std::ios::ate);
     const uint64_t size = in ? static_cast<uint64_t>(in.tellg()) : 0;
     auto inside = [&](const std::string& name) {
         const Tensor& t = f.tensors.at(name);

@@ -729,3 +729,32 @@ fn rejects_matrix_shape_mismatch() {
     assert_eq!(err.status, Status::Invalid, "{err}");
     assert!(err.message.contains("ffn_up"), "{err}");
 }
+
+/// A model under a path with non-ASCII characters (a Windows user name such as `Ömer`) loads: paths
+/// cross the ABI as UTF-8, and the engine must not read them in the ANSI code page. The GGUF is
+/// hard-linked into a temp directory with such a name; the temp directory must be on the GGUF's
+/// volume.
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN35_GGUF"]
+fn loads_a_model_from_a_non_ascii_path() {
+    let _gpu = gpu();
+    let src = model_path();
+    let dir = tempfile::Builder::new()
+        .prefix("torsion-Ömer-é-")
+        .tempdir()
+        .unwrap();
+    let link = dir.path().join("Qwen-ü.gguf");
+    if let Err(e) = std::fs::hard_link(&src, &link) {
+        panic!(
+            "cannot hard-link {} into {} ({e}); put the temp folder on the GGUF's volume",
+            src.display(),
+            dir.path().display()
+        );
+    }
+    let desc = qwen35();
+    let made = desc.create(&link, MAX_SEQ, &tunables(&desc, &[]));
+    // Remove the link before asserting, so a failure leaves nothing behind.
+    std::fs::remove_file(&link).unwrap();
+    let e = made.unwrap_or_else(|e| panic!("{}: {e}", link.display()));
+    assert!(e.info().has_mtp);
+}

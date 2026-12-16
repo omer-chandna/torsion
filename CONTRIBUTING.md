@@ -36,8 +36,35 @@ Enable it with the `cuda` cargo feature (`cargo build --features cuda`); it need
   CI and releases use `80-real;86-real;89-real;90-real;120-real;120-virtual`. Pre-Ampere GPUs
   (sm_75 and older) are not built.
 
-The plugin is copied next to the `torsion` binary in `target/<profile>/`. GPU tests are `#[ignore]`d;
-run them with `cargo test --features cuda -- --ignored`. CI has a compile-only CUDA job (no GPU).
+The plugin is copied next to the `torsion` binary in `target/<profile>/`. CI has a compile-only CUDA
+job (no GPU).
+
+## GPU and model tests
+
+Tests that need an NVIDIA GPU, a real model or llama.cpp are `#[ignore]`d, so `cargo test` skips
+them. They read these environment variables:
+
+| Variable | Purpose |
+| --- | --- |
+| `TORSION_QWEN35_GGUF` | Path to the Qwen3.8 9B Q4_K_M GGUF that the `qwen35` tests and the frozen reference in `bench/data/qwen38_9b_reference.json` use (GGUF sha256 `c7f6915f1d9c…`). Tests that need it panic naming it when it is unset. |
+| `LLAMA_CPP_BIN` | llama.cpp's `build/bin` folder. The tokenizer test compares with `llama-tokenize` and the runtime test with `llama-completion`; both skip that comparison when it is unset. |
+| `LLAMA_CPP_DLL_DIR` | On Windows, the folder of the CUDA runtime DLLs that llama.cpp was built against. The runtime test puts it on `llama-completion`'s PATH. `llama-tokenize` does not get it, so put the folder on PATH yourself too. |
+| `TORSION_TEST_GGUF` | Any GGUF file, for `torsion-gguf`'s `reads_real_model_header`. |
+
+Run them with the `cuda` feature, in release, one test at a time (the `qwen35` engine allows one
+live instance per process, and the 9B model fills most of an 8 GB card, so run one suite at a time
+too):
+
+```
+cargo test --release --features cuda -p torsion-sys --test qwen35_gpu -- --ignored --test-threads=1
+cargo test --release --features cuda -p torsion-runtime --test qwen35_gpu -- --ignored --test-threads=1
+cargo test --release -p torsion-runtime --test prefix -- --ignored --test-threads=1
+cargo test --release --features cuda -p torsion-server --test qwen35_gpu -- --ignored --test-threads=1
+cargo test --release -p torsion-tokenizer --test qwen35_model -- --ignored --test-threads=1
+```
+
+`cargo test --release --features cuda -- --ignored --test-threads=1` runs all of them, including
+the hardware measurements in `torsion-hw`, whose thresholds are for the author's machine.
 
 ## Test hooks
 

@@ -1817,6 +1817,10 @@ void glu_launch(const QMat& G, const QMat& U, const int8_t* xq, const float* xd,
 // Splitting K into z parts makes z times as many blocks, each 1/z as long: time ~ ceil(z * blocks / slots) / z.
 // Pick the z in 1..max that minimizes it (ties: fewer splits), with z dividing the super-blocks of K, at least 4
 // super-blocks (1024 K) per split, the partial sums fitting the scratch buffer, and a predicted gain of >= 20%.
+// Floats of split-K partials the split choice budgets for a chunk of kPfCols columns (4 splits of a d-row matrix over
+// 256 tokens). prefill_splits chooses against this fixed budget; ensure_pf scales the scratch to the real chunk length.
+size_t splitk_budget(const ak_q35_model* m) { return static_cast<size_t>(4) * 256 * m->d; }
+
 int splitk_choose(const ak_q35_model* m, int blocks, int per_sm, int K, int T, int rows) {
     if (m->splitk_max <= 1 || m->n_sm <= 0) return 1;
     const int sb = K / 256;
@@ -1826,7 +1830,7 @@ int splitk_choose(const ak_q35_model* m, int blocks, int per_sm, int K, int T, i
     double best_t = t1;
     for (int z = 2; z <= m->splitk_max; ++z) {
         if (sb % z != 0 || sb / z < 4) continue;
-        if (static_cast<size_t>(z) * T * rows > m->splitk_n) continue;
+        if (static_cast<size_t>(z) * T * rows > splitk_budget(m)) continue;
         const double t = std::ceil(static_cast<double>(z) * blocks / slots) / z;
         // Measured (benchmarks/gemm_bench.cu): the wave model overstates small gains (the reduction pass and the
         // shorter per-block K loops cost something), so only split when it predicts at least 20% less time.
@@ -1838,20 +1842,19 @@ int splitk_choose(const ak_q35_model* m, int blocks, int per_sm, int K, int T, i
     return best;
 }
 
-// K splits of one matrix in prefill: the count splitk_choose picks for a full chunk of pf_cols columns, used for every
-// chunk. A column's sums then do not depend on the length of the chunk it ran in, which a restored prefix needs: the
-// prefix ran in the chunks of an earlier request, and the restored request must give the bits of a fresh prefill of
-// the whole sequence. Splits change the order of the K sum (k_splitk_sum adds the planes), the tile configuration does
-// not (k_mmq4 / k_mmq6 accumulate each output over K in the same order for every BN and stage count), so only the
-// split count has to be fixed. Long prompts split as qwen-coder-kernel split their full chunks; short chunks give up
-// the extra splits it took for them. The scratch check in splitk_choose at pf_cols covers every shorter chunk.
+// K splits of one matrix in prefill, a function of the matrix shape and the SM count only: the count splitk_choose
+// picks for a full chunk of kPfCols columns with the 128-wide tile and one block per SM (the default configuration),
+// whatever pf_cols, mmq_short and mmq_long are. A column's sums then depend neither on the length of the chunk it ran
+// in (a restored prefix ran in the chunks of an earlier request and must give the bits of a fresh prefill of the whole
+// sequence) nor on a tunable (every value of pf_cols and the mmq configurations is arithmetic-preserving). Splits
+// change the order of the K sum (k_splitk_sum adds the planes); the tile configuration does not (k_mmq4 / k_mmq6
+// accumulate each output over K in the same order for every BN and stage count). The scratch is sized for the chosen
+// splits at the largest chunk (ensure_pf): z * T * rows <= splitk_budget * pf_cols / kPfCols for every T <= pf_cols.
 int prefill_splits(const ak_q35_model* m, const QMat& W) {
     using akd::qgemm::BM;
-    const int T = m->pf_cols;
-    const int cfg = T <= 64 ? m->mmq_short : m->mmq_long;
-    const int bn = cfg == 2 ? 128 : 64;
+    constexpr int T = kPfCols, bn = 128;
     const int blocks = ((T + bn - 1) / bn) * ((W.rows + BM - 1) / BM);
-    return splitk_choose(m, blocks, cfg == 1 ? 2 : 1, W.K, T, W.rows);
+    return splitk_choose(m, blocks, 1, W.K, T, W.rows);
 }
 
 // y = A (or [A; B]) x for T columns of b's activations.
@@ -2306,8 +2309,9 @@ ak_status ensure_pf(ak_q35_model* m) {
         if (st == AK_OK) st = dalloc_n(m, &m->xq8, kmax * cols);
         if (st == AK_OK) st = dalloc_n(m, &m->xd8, kmax / 32 * cols);
         if (st == AK_OK) st = dalloc_n(m, &m->xsd8, kmax / 32 * cols);
-        // split-K partials: room for 4 splits of a d-row matrix over 256 tokens (16 MB); larger cases do not split
-        m->splitk_n = static_cast<size_t>(4) * 256 * m->d;
+        // split-K partials: prefill_splits chooses within splitk_budget (4 splits of a d-row matrix over 256 tokens)
+        // for kPfCols columns, so a chunk of up to `cols` columns needs that budget scaled by cols / kPfCols
+        m->splitk_n = (splitk_budget(m) * static_cast<size_t>(cols) + kPfCols - 1) / kPfCols;
         if (st == AK_OK) st = dalloc_n(m, &m->splitk, m->splitk_n);
     }
     if (st == AK_OK && !m->plan_only) {

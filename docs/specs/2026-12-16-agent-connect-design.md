@@ -1,0 +1,367 @@
+# Torsion: agent connect and the local coder
+
+Status: for the author's approval · 2026-12-16
+
+Extends `docs/specs/2026-12-12-torsion-design.md` (the main spec). Section numbers like "main §2" point there.
+
+## 1. Intent
+
+Two features, one goal: let people keep frontier-level results from their coding agent while most of the tokens
+that agent generates come from a model running on their own PC through Torsion.
+
+1. **One-command connect.** `torsion connect <agent>` points an existing coding agent at `torsion serve`, the way
+   Magnitude's one-click connect does: no hand-edited config files.
+2. **Frontier plans, local codes.** The agent's main conversation stays on a frontier model (Claude Opus/Sonnet,
+   GPT): it talks to the user, plans, and reviews. Substantial implementation work is handed to a `torsion-coder`
+   subagent that runs on a local model through Torsion and uses the agent's own tools (read, edit, shell). The
+   frontier model reviews the coder's diff before accepting it.
+
+Agents: **Claude Code** (primary) and **OpenCode**. Codex is out of scope (section 2, non-goals).
+
+Why: frontier output tokens are the expensive part of agentic coding and most of them are code. Moving the
+writing to local hardware cuts frontier spend and usage-limit burn, while planning and review keep frontier
+judgment. It also gives Torsion's speed work (main §2) a reason to exist inside the agents people already use.
+
+The user works in the agent they already use (Claude Code first). Torsion stays a background server: no Torsion
+IDE, chat UI or agent of its own.
+
+## 2. Goals, non-goals, anti-goals
+
+### Goals
+
+1. `torsion connect claude-code | opencode` writes that agent's config (backup first) and installs the
+   `torsion-coder` subagent and a marked delegation block in the agent's global instructions (5.5);
+   `torsion connect <agent> --undo` restores the backup; `torsion connect --status`
+   shows what is connected.
+2. In each agent, the main conversation keeps working on the user's existing frontier login, **including
+   subscription logins** (Claude Pro/Max), unchanged in billing and, apart from features Claude Code itself turns off for a non-Anthropic base URL
+   (5.9), in behaviour.
+3. The coder subagent is **default-on**: the frontier model hands off substantial implementation work on its own,
+   with a self-contained task, the way it would to a cheaper-model subagent. Tiny edits it makes itself.
+4. Review is part of the protocol: the frontier model reviews the coder's diff; it sends work back with specific
+   notes up to twice, then fixes the rest itself.
+5. Coders run **one at a time** (Torsion holds one conversation's state; see 5.6).
+6. `torsion usage` reports tokens generated locally against tokens sent to and received from frontier providers.
+
+### Non-goals (this design)
+
+- **Codex.** Its agent roles may change `model` but are forbidden from changing `model_provider`,
+  `openai_base_url` or `chatgpt_base_url` (`codex-rs/core/src/agent/role_tests.rs`), so a Codex subagent cannot
+  reach Torsion on its own. Supporting it would mean Torsion serving the Responses API and carrying all of Codex's
+  traffic, including the ChatGPT backend. Dropped by the author on 2026-12-16; revisit if Codex roles gain a
+  provider setting.
+- A Torsion IDE, GUI, chat client or agent loop of its own (rejected approach 2, section 4).
+- Running Torsion as an OS service that starts at login (worth doing later; see 9).
+- Parallel coders, i.e. holding several conversations' KV state at once (see 5.6).
+- Editor extensions without per-subagent models (Continue, Cline, ...): `torsion connect` may later switch them
+  wholesale to a local model, but the frontier/local split does not apply to them.
+- Choosing which frontier model the user runs, or pricing their usage in currency.
+
+### Anti-goals (failure even if it "works")
+
+- Torsion breaking, slowing or altering the user's frontier traffic: dropped or rewritten headers, buffered
+  streams, a frontier request waiting behind local generation, changed error bodies.
+- Torsion storing, logging or printing credentials, prompts or completions of pass-through traffic.
+- A connect that leaves an agent's config in a state `--undo` cannot restore, or that silently overwrites the
+  user's own settings.
+- The coder shipping unreviewed work: a local result reaches the user's tree only through the agent's normal
+  edit tools and permission prompts, and is reviewed by the frontier model before it is reported as done.
+
+### Success criteria
+
+- In Claude Code and OpenCode on the author's machine: a multi-file task where the frontier model
+  delegates to `torsion-coder`, the coder edits files and runs tests with the agent's tools, the frontier model
+  reviews and accepts (or sends back once) — with the main conversation on a subscription login.
+- Frontier output tokens for the task drop by at least half against a baseline run of the same task with the
+  coder disconnected (same agent, same frontier model, same settings), as reported by `torsion usage` and the
+  agent's own usage display. (Builder's call: a counterfactual run, because frontier output also holds planning,
+  thinking and review tokens that no local model replaces, so "local > frontier" would not measure delegation.)
+- Pass-through adds no visible latency: time to first byte through Torsion within 20 ms of direct, streams
+  arriving chunk by chunk (measured with a local fake upstream in tests, and by eye in the live run).
+- Connect → undo on each agent leaves its config byte-identical to before.
+
+## 3. Constraints
+
+- Everything in main §3 holds (Rust host, feature branches, PRs, CI green; commits carry no AI co-author
+  trailers).
+- **Amendment to main §2 "Phoning home":** Torsion may open network connections for (a) model downloads the user
+  asked for and (b) **forwarding a connected agent's own frontier requests**, only to that agent's provider
+  (Anthropic, for Claude Code), only while the user has connected that
+  agent, adding nothing and storing nothing but token counts. Still no telemetry.
+- Each agent fixes how a subagent can reach a different model (researched 2026-12-16):
+  - **Claude Code**: a subagent's `model` field takes an alias or a full model ID; base URL and provider are
+    global per session (no per-subagent endpoint). So all of Claude Code's traffic goes to `ANTHROPIC_BASE_URL`,
+    and Torsion must serve local model IDs and forward everything else to Anthropic. Claude Code's gateway
+    protocol requires forwarding `anthropic-version`, `anthropic-beta` and `Authorization` unchanged (subscription
+    logins depend on it), forwarding error bodies unmodified, and streaming without buffering.
+  - **OpenCode**: agents are Markdown files (`~/.config/opencode/agents/<name>.md`) with `mode: subagent` and
+    `model: provider/model`; a subagent may use a different provider than the primary agent. So OpenCode needs no
+    pass-through: Torsion is just one more provider. OpenCode's provider config format has changed since the
+    README was written (`providers.<id>.package` / `settings.baseURL`, not `provider.<id>.npm` / `options`).
+- Torsion's server runs one generation at a time on one engine thread (main §2 non-goal "serving many users").
+
+## 4. Approaches considered — **chosen: 1**
+
+| | Approach | Trade-off |
+|---|---|---|
+| **1** | **Torsion as the agent's gateway**: Torsion serves the agent's API format for local models and forwards every other request to the real provider. Connect writes the agent's settings and a coder subagent definition. | The coder is a real subagent in the user's agent: its tools, permission prompts, transcript and review flow. Costs: Torsion carries frontier traffic (spec amendment, section 3), and the agent fails if Torsion is not running. |
+| 2 | Torsion as an MCP tool ("implement this task") running its own coding loop on the local model | No frontier traffic through Torsion, agent works without Torsion. But Torsion must build its own file and shell tools; the coder's edits bypass the agent's permission prompts and transcript. That is a second agent hidden inside a tool — what the author does not want. |
+| 3 | A third-party router (e.g. claude-code-router) in front of Torsion | Less code, but a second program to install and keep working; "one command" becomes two installs. |
+
+Chosen by the author on 2026-12-16. For OpenCode, approach 1 degenerates to "Torsion is a provider": no
+forwarding is needed (section 3).
+
+## 5. Design
+
+### 5.1 What the user sees
+
+```
+$ torsion connect claude-code
+  model for torsion-coder: qwen35-9b:q4_k_m   (change with --model)
+  ✓ ~/.claude/settings.json: env ANTHROPIC_BASE_URL=http://127.0.0.1:8090, CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768
+  ✓ ~/.claude/agents/torsion-coder.md
+  ✓ ~/.claude/CLAUDE.md: added the torsion delegation block
+  ✓ backup: ~/.torsion/connect/claude-code/2026-12-16T22-41-07/
+  Claude models pass through to Anthropic unchanged. Keep `torsion serve` running while you use Claude Code.
+  Undo: torsion connect claude-code --undo
+
+$ torsion connect --status
+  AGENT        CONNECTED   CODER MODEL          SERVER
+  claude-code  yes         qwen35-9b:q4_k_m     running on 127.0.0.1:8090
+  opencode     no
+
+$ torsion usage --since 7d
+  AGENT        LOCAL OUT   LOCAL IN    FRONTIER OUT   FRONTIER IN
+  claude-code  412,880     3.1M        96,204         2.4M
+```
+
+- `--model <name>`: the local model for the coder (a name from `torsion models` or a catalog id). Default: the
+  downloaded model that `torsion recommend` ranks first among those an engine in this build runs; if none,
+  connect stops and says what to `torsion pull`.
+- `--project`: write the agent's project-level config in the current directory instead of the user-level one.
+- `--port`: the port `torsion serve` uses (default 8090; also read from config `serve.port` if set).
+- Connect checks that a `torsion serve` answers on that port and warns (does not fail) if not.
+
+### 5.2 Wiring per agent
+
+| | Claude Code | OpenCode |
+|---|---|---|
+| API Torsion serves locally | Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`) | OpenAI Chat Completions (exists) |
+| Frontier traffic | forwarded by Torsion to `https://api.anthropic.com` | direct from OpenCode; Torsion never sees it |
+| Settings written | `~/.claude/settings.json` `env`: `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (= `--ctx`) | `~/.config/opencode/opencode.json(c)`: `providers.torsion` (openai-compatible package, `settings.baseURL`, the model with `limit.context`/`limit.output`) |
+| Coder definition | `~/.claude/agents/torsion-coder.md` (`model: <local id>`, description, system prompt) | `~/.config/opencode/agents/torsion-coder.md` (`mode: subagent`, `model: torsion/<local id>`) |
+| Delegation block | `~/.claude/CLAUDE.md` | `~/.config/opencode/AGENTS.md` |
+
+The local model id the agent sends is Torsion's model name (as `torsion models` prints it, or the catalog id).
+Routing (5.3) needs no special prefix, because frontier model names never resolve to a local model.
+
+### 5.3 Server: front doors, routing, pass-through
+
+`torsion-server` gains an Anthropic Messages front door next to Chat Completions. It translates its wire format into the
+existing internal request (OpenAI-shaped `messages` + `tools`, the shape `ChatTemplate::render` and the
+engine thread already take) and translates the engine's events back. The engine thread, tokenizer, prefix cache
+and tool-call parser are unchanged and shared.
+
+**Routing** (Messages only; Chat Completions stays local-only): the request body's `model` is resolved with `ModelSource::resolve`.
+If it resolves, the request is served locally. If the name is not a local model, the request is forwarded
+upstream. Resolution errors other than "no such model" (ambiguous name, unusable model) are answered by Torsion
+as today, in Anthropic's error format. Resolution must not touch the engine thread (it runs on the HTTP
+side, against the same model list), so a forwarded request never waits for local generation. It must not trigger
+the disk rescan `ModelSource::resolve` does on a miss today (every frontier request is a miss): the front door
+looks names up in the cached list, and only the local path may rescan. The 2 MiB body limit applies to local
+requests only; forwarded bodies pass at any size.
+
+**Pass-through rules** (from Claude Code's gateway protocol):
+
+- Forward method, path and query, body bytes unchanged, and every request header except hop-by-hop headers and
+  `Host`. Never allowlist `anthropic-beta` values.
+- Stream the response back as it arrives: status, headers (except hop-by-hop) and body chunks, no buffering,
+  `ping` events and error bodies untouched.
+- Other paths the agent sends to the base URL that Torsion does not serve (e.g. Claude Code's `HEAD /api/hello`)
+  are forwarded too; `GET /v1/models` answers with the local list merged ahead of the upstream list (upstream
+  failure → local list only).
+- Never log headers or bodies. Record token counts only (5.7).
+- Forwarding is refused (403 in Anthropic's error format) when `torsion serve` is bound to a non-loopback address,
+  so Torsion is never an open relay on a LAN.
+- The upstream base URL defaults to `https://api.anthropic.com`, overridable in config
+  (`connect.anthropic_upstream`) for users behind a corporate gateway.
+- Upstream connection errors become a 502 in Anthropic's error format with `x-should-retry: true`.
+
+Forwarded requests run on the async HTTP side with their own HTTPS client (reqwest with rustls, already in the
+workspace via `torsion-fetch`), concurrently with each other and with local generation.
+
+### 5.4 Translation
+
+**Anthropic Messages → internal**
+
+- `system` (string or text blocks) → a `system` message. `messages[].content` blocks: `text` → text;
+  `tool_use` → an assistant `tool_calls` entry (id, name, input as arguments); `tool_result` → a `tool`
+  message with `tool_call_id` (content blocks flattened to text; images replaced by `[image omitted]`);
+  `thinking` / `redacted_thinking` → dropped; `image` / `document` in user turns → `[image omitted]` /
+  `[document omitted]`. `cache_control` and unknown fields ignored.
+- `tools[]` (`name`, `description`, `input_schema`) → OpenAI function tools. Server tools and tool types with no
+  `input_schema` are dropped. `tool_choice` `{type: none}` → no tools; others ignored as today.
+- `max_tokens` → `max_new`, **clamped** to the context left after the prompt (Builder's call: Claude Code has no
+  per-model output cap and sends its usual output budget to every model, so refusing prompt + `max_tokens` >
+  `--ctx` as Chat Completions does would fail every coder request). The too-long error is returned only when the
+  prompt plus a 1,024-token output floor does not fit. Chat Completions keeps today's rule. `stop_sequences` → stop strings; `temperature`, `top_p`, `top_k`, `thinking`,
+  `metadata`, `output_config`, `context_management` accepted and ignored (decoding is greedy, main §6.9).
+
+**internal → Anthropic Messages response**
+
+- Non-streaming: `{id: "msg_…", type: "message", role: "assistant", model, content: [text block?, tool_use
+  blocks…], stop_reason: end_turn | max_tokens | stop_sequence | tool_use, stop_sequence, usage: {input_tokens,
+  output_tokens, cache_read_input_tokens (prefix-cache reuse), cache_creation_input_tokens: 0}}`.
+- Streaming (`text/event-stream`): `message_start`; for each block `content_block_start` /
+  `content_block_delta` (`text_delta`, or `input_json_delta` for tool input) / `content_block_stop`;
+  `message_delta` (stop_reason, usage); `message_stop`; `ping` at least every 10 s while prefill runs.
+  Tool-use blocks are emitted when the parser has a complete call (the existing parser's behaviour).
+- The model's reasoning (Qwen `<think>`) is not sent to the agent (it is the subagent's scratchpad; the frontier
+  reviewer sees the result and the diff). The builder may emit it as a `thinking` block if Claude Code accepts
+  unsigned thinking from a gateway; default is to drop it.
+- `count_tokens`: render and tokenize the prompt exactly as generation would, return `{input_tokens}`.
+- Errors use Anthropic's shape `{type: "error", error: {type, message}}`: `invalid_request_error` (400),
+  `not_found_error` (404), `overloaded_error` (529) for a queue that is shutting down, `api_error` (500). A prompt
+  plus `max_tokens` longer than `--ctx` is a 400 `invalid_request_error` whose message is the wording Claude Code
+  recognizes for too-long prompts ("prompt is too long: N tokens > M maximum"), so it compacts the subagent's
+  context; verified in the spike (section 7).
+
+### 5.5 The coder subagent
+
+One canonical text lives in the repo (`crates/torsion-cli/assets/coder/`), rendered into each agent's format.
+
+**Description** (what the frontier model reads when deciding to delegate):
+
+> Local implementation agent running on the user's own GPU through Torsion; its tokens are free. Use it
+> proactively for any substantial implementation: writing or changing more than a few lines, new files,
+> refactors, writing tests, fixing failing tests. Give it a self-contained task, as you would a junior engineer
+> who has not seen this conversation: the goal, the files and functions involved, constraints and conventions to
+> follow, and how to check the result (the exact test or command). Run one torsion-coder at a time, never in
+> parallel. When it returns, review its changes (read the diff) before you accept them or report them as done. If
+> they fall short, send it back with specific, concrete notes; after two rounds, finish the work yourself. Make
+> one- or two-line edits yourself instead of delegating.
+
+**Delegation block** (approved by the author, 2026-12-16): frontier models often ignore a custom subagent's
+description and skip reviews nothing reminds them of, so connect also appends a short block to the agent's global
+instructions file (table in 5.2), between `<!-- torsion-connect:begin -->` and `<!-- torsion-connect:end -->`
+markers. It states the same protocol as the description in imperative form: delegate substantial implementation
+to `torsion-coder` by default, one at a time, with a self-contained task; review its diff before accepting or
+reporting done; send back with notes at most twice, then finish yourself; do small edits yourself. With
+`--project`, the block goes into the project's `CLAUDE.md` / `AGENTS.md` instead. (Builder's call: no
+review-reminder hook for now; add a Claude Code `SubagentStop` hook only if the live run shows reviews skipped.)
+
+**Coder system prompt** (what the local model reads): implement exactly the task given; read the relevant code
+first; follow existing conventions; do not expand scope or refactor beyond the task; run the given check and fix
+what fails; finish with a short report — files changed, what was run and its result, anything left undone or
+uncertain. Tools: the agent's default edit, read, search and shell tools; no subagent-spawning tool (no nesting).
+
+### 5.6 One coder at a time
+
+The engine holds one conversation's KV and recurrent state, plus prefix snapshots within it (main §6.7, 6.8). Two
+coders interleaving would each force a full prefill of the other's context every step. Parallel coders are
+prevented by the description text (5.5) and, if they happen anyway, served in order by the existing queue —
+correct, only slower. Back-to-back coders share their long common prefix (the agent's system prompt and tool
+definitions, typically 10K+ tokens), which the prefix cache already reuses, so each new coder task prefills only
+its task text. Holding several conversations at once is a later engine change, not part of this design.
+
+### 5.7 Usage accounting
+
+Torsion appends one line per request to `~/.torsion/usage.jsonl` (under `TORSION_HOME` / the platform data dir as
+other data): time, agent (from the front door: messages → claude-code, chat → opencode or "other"), model name, local or upstream, input tokens, cached input tokens, output tokens. For forwarded
+requests the counts are read from the response as it streams past (Anthropic `message_start` / `message_delta`
+usage) without delaying it; a response with no usage records nothing.
+No prompts, completions, headers or credentials. `torsion usage [--since <dur>] [--json]` sums it. OpenCode's
+frontier traffic does not pass through Torsion, so its frontier columns stay empty (documented).
+
+### 5.8 Config editing, backup and undo
+
+- Before the first change to an agent, connect copies every file it will touch into
+  `~/.torsion/connect/<agent>/<timestamp>/` with a manifest (path, existed or not, SHA-256 after Torsion's
+  write). `--undo` restores the newest backup: files that did not exist are deleted, others restored — but only
+  if the current file still matches the SHA-256 Torsion wrote; otherwise it stops and prints what to remove by
+  hand, so later user edits are never lost.
+- Edits are minimal and structural: JSON via a parse–modify–write that keeps key order; JSONC (OpenCode) via an
+  edit that preserves comments, or if the builder finds no reliable way, connect prints the snippet and asks the
+  user to paste it; TOML via `toml_edit` (keeps comments and layout).
+- Existing user values that connect would change (e.g. an `ANTHROPIC_BASE_URL` already set to a corporate
+  gateway) stop the connect with a message; `--force` overrides. A corporate upstream can then be kept by
+  setting `connect.anthropic_upstream` to it.
+- Running connect twice is idempotent (no new backup if nothing would change).
+- The delegation block is handled by its markers, not by whole-file restore: connect replaces an existing block in
+  place, and `--undo` removes exactly the block (and a file connect created, if it is otherwise empty), so the
+  user's own edits to the rest of `CLAUDE.md` / `AGENTS.md` survive undo.
+
+### 5.9 Claude Code features that change behind a gateway
+
+Claude Code turns some first-party features off by default when `ANTHROPIC_BASE_URL` is not Anthropic's (MCP
+tool search is the known example; the spike, section 7, lists them all). Torsion forwards everything unchanged,
+so where Claude Code has a setting that turns a feature back on, connect sets it in the same `env` block. For
+features it cannot restore, connect (approved by the author, 2026-12-16):
+
+```
+  ! Claude Code turns these off when it talks to a gateway, and Torsion cannot turn them back on:
+      - <feature>: <what the user loses>
+  Continue without them? [y]es / [n]o / [a]lways (don't ask again): _
+```
+
+- `n` (the default) stops without changing anything. `y` continues. `a` continues and stores
+  `connect.accept_feature_loss = true` in Torsion's config, so later connects only print the list.
+- `--yes` answers `y` for scripts; without a terminal and without `--yes`, connect stops with the list and says
+  to rerun with `--yes`.
+- The list lives in one table in the connect code, with the Claude Code version each entry was checked against,
+  so it is updated in one place when Claude Code changes.
+
+## 6. Testing
+
+- **Translation**: fixture pairs for the Messages front door (request JSON → internal messages/tools; engine event sequences →
+  response JSON and exact SSE byte streams), including tool use, tool results with images, stop reasons, the
+  too-long error. Each test shown to fail on a broken mapping (main §3).
+- **Routing and pass-through**: a fake upstream (`tiny_http`, as in `torsion-fetch` tests) asserts headers and
+  body arrive byte-identical (including `anthropic-beta`, `Authorization`), that a slow streamed response reaches
+  the client chunk by chunk before it ends, that error statuses and bodies pass unchanged, that a forwarded
+  request completes while a local generation is in progress (fake engine hook), that a non-loopback bind refuses
+  forwarding, and that nothing is logged.
+- **Connect**: on a temp `HOME` / `TORSION_HOME` for each agent: fresh install, existing configs with comments
+  and unrelated keys, conflicting values (refused without `--force`), idempotence, connect → undo byte-identical,
+  undo after a user edit refuses.
+- **Usage**: counts extracted from recorded upstream streams; summing and `--since`.
+- **Live, author's machine** (not CI): the success-criteria task in each agent, recorded in a short report under
+  `docs/perf/` like the M2 OpenCode session.
+
+## 7. Delivery
+
+A track alongside the engine milestones M3–M6, branch per phase, PR each, CI green:
+
+| Phase | Work | Done when |
+|---|---|---|
+| C0 | **Spike** (throwaway). Protocol checks run in a dev container with a fake gateway that scripts both the main model and the coder (no GPU or Anthropic account needed): (a) Claude Code accepts a non-Claude model id in a subagent's `model` and sends it to `ANTHROPIC_BASE_URL`; `CLAUDE_CODE_MAX_CONTEXT_TOKENS` applies to that subagent and not to the main model; the too-long wording that triggers compaction; the `max_tokens` it sends the coder; which Claude Code features change when `ANTHROPIC_BASE_URL` is not Anthropic's (e.g. MCP tool search) and which env settings restore them when Torsion forwards everything. (b) OpenCode: a subagent on a `torsion/…` model under a primary agent on another provider. A checklist then goes to the author for the live run on their machine (GPU, subscription login). | Findings written into this spec; open points in section 9 closed or re-scoped |
+| C1 | `torsion connect opencode` (+ README's OpenCode section updated to the current format), backup/undo, `--status` | Success-criteria task passes in OpenCode |
+| C2 | Anthropic Messages front door, routing, pass-through, `torsion connect claude-code` | Success-criteria task passes in Claude Code on a subscription login |
+| C3 | Usage accounting and `torsion usage` | Counts match the agents' own reports within 1% for a recorded session |
+
+The coder's quality depends on the local model. Until `qwen4exp` lands (M3+), the only engine is `qwen35`; C1–C2
+are built and tested against it.
+
+## 8. Decided by the author
+
+- Approach 1 (2026-12-16). Claude Code is the primary host; no Torsion IDE.
+- Agents: Claude Code and OpenCode; Codex dropped because its subagents cannot use another provider.
+- Default-on delegation of substantial work, written like a delegation to a cheaper-model subagent.
+- One coder at a time.
+- Connect adds a marked delegation block to the agent's global instructions (`CLAUDE.md` / `AGENTS.md`).
+- Claude Code features lost behind the gateway: warn and ask to continue, with a "don't ask again" option.
+- Review loop: back to the coder up to twice, then the frontier model finishes; tiny edits stay with the frontier
+  model.
+
+## 9. Left to the builder (and the spike)
+
+- Everything section 7's C0 lists; if a finding breaks an assumption here (e.g. Claude Code rejects unknown model
+  ids in subagents, in which case the fallback is remapping the `haiku` alias with
+  `ANTHROPIC_DEFAULT_HAIKU_MODEL` and accepting that Claude Code's background haiku calls run locally), update
+  this spec before building.
+- Crate layout: whether the front doors live in `torsion-server` modules (`anthropic.rs`,
+  `proxy.rs`) or a new crate; the connect writers in `torsion-cli` (`commands/connect.rs`, one module per agent).
+- Exact SSE event sequences, checked against each agent's real parser in the spike.
+- The JSONC editing method for OpenCode.
+- How `torsion serve` learns the config override for the upstream (config file keys, flags).
+- A later, separate design: running `torsion serve` as a login service so connected agents never find it down.

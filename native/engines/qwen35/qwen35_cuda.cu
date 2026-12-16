@@ -1812,15 +1812,15 @@ void glu_launch(const QMat& G, const QMat& U, const int8_t* xq, const float* xd,
                                                                      G.rows, G.K, T, G.rows, 1, U.w);
 }
 
+// Floats of split-K partials the split choice budgets for a chunk of kPfCols columns (4 splits of a d-row matrix over
+// 256 tokens). prefill_splits chooses against this fixed budget; ensure_pf scales the scratch to the real chunk length.
+size_t splitk_budget(const ak_q35_model* m) { return static_cast<size_t>(4) * 256 * m->d; }
+
 // K splits for one int8 GEMM launch. Blocks run one per SM, so a grid of `blocks` takes ceil(blocks / n_sm) waves;
 // with 4096-row matrices and short chunks that is 1.33 or 2.67 waves, and the last wave leaves most SMs idle.
 // Splitting K into z parts makes z times as many blocks, each 1/z as long: time ~ ceil(z * blocks / slots) / z.
 // Pick the z in 1..max that minimizes it (ties: fewer splits), with z dividing the super-blocks of K, at least 4
 // super-blocks (1024 K) per split, the partial sums fitting the scratch buffer, and a predicted gain of >= 20%.
-// Floats of split-K partials the split choice budgets for a chunk of kPfCols columns (4 splits of a d-row matrix over
-// 256 tokens). prefill_splits chooses against this fixed budget; ensure_pf scales the scratch to the real chunk length.
-size_t splitk_budget(const ak_q35_model* m) { return static_cast<size_t>(4) * 256 * m->d; }
-
 int splitk_choose(const ak_q35_model* m, int blocks, int per_sm, int K, int T, int rows) {
     if (m->splitk_max <= 1 || m->n_sm <= 0) return 1;
     const int sb = K / 256;
@@ -1884,6 +1884,10 @@ ak_status mm(ak_q35_model* m, const Bufs& b, const QMat& A, const QMat* B, Act a
                 if (z == 1) {
                     mmq_dispatch(W, m->xq8, m->xd8, m->xsd8, yy, T, ystride, cfg, 1, s);
                 } else {
+                    if (static_cast<size_t>(z) * T * W.rows > m->splitk_n) {  // scratch sized by ensure_pf
+                        ak_set_error("qwen35: split-K partial sums exceed the scratch buffer");
+                        return AK_ERR_INVALID;
+                    }
                     mmq_dispatch(W, m->xq8, m->xd8, m->xsd8, m->splitk, T, W.rows, cfg, z, s);
                     k_splitk_sum<<<dim3((W.rows + 255) / 256, T), 256, 0, s>>>(m->splitk, z, W.rows, T, yy, ystride);
                 }
@@ -2325,6 +2329,16 @@ ak_status ensure_pf(ak_q35_model* m) {
     return AK_OK;
 }
 
+// Next GEMM chunk length for `rem` tokens left: the balanced share ceil(rem / parts), parts = ceil(rem / pf_cols),
+// rounded up to a whole token tile (the BN of the configuration the chunk will use: 128 for config 2, else 64) so the
+// last tile of every chunk but the final one is full, and never past the remainder or pf_cols.
+int pf_chunk_len(const ak_q35_model* m, int rem) {
+    const int parts = (rem + m->pf_cols - 1) / m->pf_cols;
+    const int share = (rem + parts - 1) / parts;
+    const int tile = (share <= 64 ? m->mmq_short : m->mmq_long) == 2 ? 128 : 64;
+    return std::min(rem, std::min(m->pf_cols, (share + tile - 1) / tile * tile));
+}
+
 // Feed the prompt: a sequence of more than kPfMin tokens runs in chunks of up to pf_cols tokens through the GEMM path,
 // a shorter one kMaxCols at a time through the GEMV path. Afterwards the greedy next token is d_arg[*last_col], its
 // hidden is dec.hbuf column *last_col and its logits m->logits column *last_col. With fill_mtp, the MTP KV cache gets
@@ -2332,7 +2346,8 @@ ak_status ensure_pf(ak_q35_model* m) {
 // Only positions [begin, end) are processed (end < 0: n); MTP pairs still look ahead to prompt[end] when end < n.
 // snaps: {position, slot} pairs, increasing, in (begin, end]: the recurrent state after prompt[0, position) is saved
 // into the slot. Each is taken inside the pass that covers it (SnapReq), so snapshots do not split the prompt.
-// GEMM chunks are balanced (rem tokens -> ceil(rem / pf_cols) equal chunks).
+// GEMM chunks are balanced (rem tokens -> ceil(rem / pf_cols) near-equal chunks) and whole token tiles except the last
+// (pf_chunk_len).
 // The path follows the whole sequence length n, not the range left: after a restore (begin > 0) even a remainder of
 // one token takes the GEMM path when n does, because the two paths round differently (Q8_1 activations from fp32 and
 // split attention, against fp16 activations and unsplit attention) and the result must equal a fresh prefill of n.
@@ -2350,8 +2365,7 @@ ak_status prefill(ak_q35_model* m, const int32_t* prompt, int n, int use_graph, 
         const int rem = end - s0;
         int T;
         if (gemm) {
-            const int parts = (rem + m->pf_cols - 1) / m->pf_cols;
-            T = std::min(m->pf_cols, (rem + parts - 1) / parts);
+            T = pf_chunk_len(m, rem);
         } else {
             T = std::min(kMaxCols, rem);
         }

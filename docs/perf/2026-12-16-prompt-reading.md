@@ -45,6 +45,8 @@ Torsion restored-prefix TTFT of the "refactor" prompt (1138 ids), prefill of the
 
 ### Where the time goes (Nsight Compute, "refactor", 1,138 tokens, GPU time)
 
+Measured on 2026-12-16 for the design (`docs/specs/2026-12-16-prompt-reading-design.md`), at 1070b2f plus the restore fix; not re-measured since.
+
 | Component | Torsion | llama.cpp (`llama-bench -p 1138 -fa 1`) |
 |---|---:|---:|
 | FFN gate + up | 231 ms | 179 ms |

@@ -378,7 +378,7 @@ fn prefill_is_bit_identical_across_tunables() {
         sets.push(vec![("mmq_long", v)]);
     }
     sets.push(vec![("glu_fused", 0)]);
-    for cols in [1000, 512, 4096] {
+    for cols in [1000, 512, 4096, 200, 130] {
         sets.push(vec![("pf_cols", cols)]);
     }
     for set in &sets {

@@ -1,0 +1,55 @@
+# Agent connect: live checklist (author's machine)
+
+For the live gates of `docs/specs/2026-12-16-agent-connect-design.md` (C1: OpenCode; C2: Claude Code). Fill in the
+blanks and commit this file with the results. Machine: RTX 4060 8 GB, Ryzen 5 7600X, 32 GB DDR5, 980 PRO.
+
+## Common setup
+
+- Torsion build (commit): ______
+- Coder model (`torsion models` name): ______ (until `qwen4exp` lands: the `qwen35` 9B model)
+- Server: `torsion serve --ctx 32768` (or the `serve.ctx` you set; it must be well above the coder's fixed prefix:
+  ~4K tokens in OpenCode, ~7K in Claude Code)
+
+### The task
+
+Use the same task in every run, in a scratch copy of a real repository (reset with `git checkout . && git clean -fd`
+between runs):
+
+> Add a `--json` flag to `torsion connect --status` that prints the connections as a JSON array of objects with
+> keys `agent`, `scope`, `model`, `port`, `ctx`, `server`. Add a CLI test for it.
+
+(Or any multi-file change of similar size; write the chosen task here: ______)
+
+### What to record per run
+
+| | Delegated to torsion-coder? (how many times) | Coder tasks ran one at a time? | Frontier read the diff before "done"? | Sent back? (rounds) | Tests pass at the end? | Frontier output tokens | Frontier input tokens | Wall time | Notes |
+|---|---|---|---|---|---|---|---|---|---|
+| OpenCode, coder connected | | | | | | | | | |
+| OpenCode, baseline (`--undo`) | — | — | — | — | | | | | |
+| Claude Code, coder connected | | | | | | | | | |
+| Claude Code, baseline (`--undo`) | — | — | — | — | | | | | |
+
+Pass (spec section 2): frontier output tokens with the coder connected ≤ half of the baseline's, the frontier model
+delegated and reviewed, and the tests pass.
+
+## C1: OpenCode
+
+1. `torsion serve` running; `torsion connect opencode` (note what it printed): ______
+2. Start OpenCode with the primary agent on your frontier model; run the task. Token counts: OpenCode's session
+   usage display.
+3. `torsion connect opencode --undo`; check `~/.config/opencode` is back as before (`git diff` if you keep it in
+   git, else by eye): ______
+4. Baseline run of the same task.
+
+## C2: Claude Code (after the C2 plan lands)
+
+1. `torsion connect claude-code` on your subscription login; note any feature warning: ______
+2. Claude Code works as usual for a plain question (no coder): ______
+3. The task. Token counts: `/cost` or `/status`, and `torsion usage` once C3 lands.
+4. Over a long coder task, does the coder compact before hitting `--ctx` (with `CLAUDE_CODE_MAX_CONTEXT_TOKENS` set
+   by connect)? ______
+5. `torsion connect claude-code --undo`, then the baseline run.
+
+## Anything that broke
+
+______

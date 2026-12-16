@@ -121,7 +121,7 @@ Pure functions on strings; no I/O.
   - `jsonc::get(text: &str, keys: &[&str]) -> Result<Option<serde_json::Value>, String>`
   - `jsonc::set(text: &str, keys: &[&str], value: &serde_json::Value) -> Result<String, String>`
     (empty or whitespace-only `text` is treated as `{}`; missing parent objects are created; error text names
-    the problem, e.g. "`providers` is not an object")
+    the problem, e.g. "`provider` is not an object")
 
 - [ ] **Step 1: Write the failing tests** (in each file's `#[cfg(test)] mod tests`)
 
@@ -156,15 +156,15 @@ Pure functions on strings; no I/O.
 // jsonc.rs
 #[test] fn jsonc_set_keeps_comments() {
     let src = "{\n  // my theme\n  \"theme\": \"dark\", /* keep */\n}\n";
-    let out = set(src, &["providers", "torsion"], &serde_json::json!({"name": "Torsion"})).unwrap();
+    let out = set(src, &["provider", "torsion"], &serde_json::json!({"name": "Torsion"})).unwrap();
     assert!(out.contains("// my theme") && out.contains("/* keep */"));
-    assert_eq!(get(&out, &["providers", "torsion", "name"]).unwrap(), Some(serde_json::json!("Torsion")));
+    assert_eq!(get(&out, &["provider", "torsion", "name"]).unwrap(), Some(serde_json::json!("Torsion")));
     assert_eq!(get(&out, &["theme"]).unwrap(), Some(serde_json::json!("dark")));
 }
 #[test] fn jsonc_set_replaces_an_existing_member() { /* set twice with different values; get returns the second */ }
 #[test] fn jsonc_set_on_empty_text_creates_an_object() { /* set("", ["a","b"], 1) then get == Some(1) */ }
 #[test] fn jsonc_set_refuses_a_non_object_parent() {
-    assert!(set("{\"providers\": 3}", &["providers", "torsion"], &serde_json::json!({})).unwrap_err().contains("providers"));
+    assert!(set("{\"provider\": 3}", &["provider", "torsion"], &serde_json::json!({})).unwrap_err().contains("provider"));
 }
 #[test] fn jsonc_get_on_invalid_text_is_an_error() { assert!(get("{", &["a"]).is_err()); }
 ```
@@ -272,7 +272,7 @@ Rules (each is a test below):
 #[test] fn second_identical_connect_is_unchanged()           // Outcome::Unchanged, manifest mtime unchanged
 #[test] fn reconnect_updates_in_place_and_undo_returns_to_original() // connect model A, then B: one manifest, files show B; undo → originals
 #[test] fn foreign_file_is_a_conflict_and_nothing_is_written() // File target exists with other bytes → Conflict naming the path; the JsonMember file untouched
-#[test] fn foreign_json_member_is_a_conflict_unless_forced()  // providers.torsion = {"x":1} preexisting → Conflict; force → Applied; undo restores {"x":1} file bytes
+#[test] fn foreign_json_member_is_a_conflict_unless_forced()  // provider.torsion = {"x":1} preexisting → Conflict; force → Applied; undo restores {"x":1} file bytes
 #[test] fn adding_a_member_to_a_users_file_is_not_a_conflict()
 #[test] fn undo_keeps_a_file_the_user_changed()               // edit the agent .md after connect → kept with reason; JSON file still restored; store dir remains
 #[test] fn undo_removes_only_the_block_when_the_user_edited_around_it()
@@ -352,13 +352,14 @@ is available:
 **OpenCode edits.** Config dir `C` = `<home>/.config/opencode` (user scope) or `<dir>` (project scope); agents dir =
 `C/agents` (user) or `<dir>/.opencode/agents` (project).
 
-1. `JsonMember` in `C/opencode.jsonc` if it exists, else `C/opencode.json`; keys `["providers", "torsion"]`; value:
+1. `JsonMember` in `C/opencode.jsonc` if it exists, else `C/opencode.json`; keys `["provider", "torsion"]` (the V1
+   shape: OpenCode 1.19 ignores V2's `providers`, and V2 reads V1 — spec section 10); value:
 
 ```json
 {
   "name": "Torsion",
-  "package": "@opencode/ai/providers/openai-compatible",
-  "settings": { "baseURL": "http://127.0.0.1:<port>/v1" },
+  "npm": "@ai-sdk/openai-compatible",
+  "options": { "baseURL": "http://127.0.0.1:<port>/v1" },
   "models": { "<model>": { "name": "<model> (Torsion)", "limit": { "context": <ctx>, "output": <min(8192, ctx / 4)> } } }
 }
 ```
@@ -386,8 +387,8 @@ model: torsion/<model>
 ```rust
 #[test] fn provider_entry_matches_the_spike() {
     let e = edits(&Scope::User { home: "/h".into() }, "qwen35-9b:q4_k_m", 8090, 32768);
-    // the JsonMember: path /h/.config/opencode/opencode.json, keys ["providers","torsion"],
-    // value["settings"]["baseURL"] == "http://127.0.0.1:8090/v1",
+    // the JsonMember: path /h/.config/opencode/opencode.json, keys ["provider","torsion"],
+    // value["npm"] == "@ai-sdk/openai-compatible", value["options"]["baseURL"] == "http://127.0.0.1:8090/v1",
     // value["models"]["qwen35-9b:q4_k_m"]["limit"] == {"context":32768,"output":8192}
 }
 #[test] fn output_limit_is_a_quarter_of_a_small_context() // ctx 16384 → output 4096
@@ -487,7 +488,8 @@ Expected: all pass.
 
 - [ ] **Step 5: README.** Replace the hand-written `opencode.json` section with `torsion connect opencode` (what
   it writes, `--undo`, `--status`, `--project`, keeping `--ctx` in step with `torsion serve`), and show the
-  current OpenCode provider format (`providers` / `package` / `settings.baseURL`) for manual setup. Add
+  V1 provider format (`provider` / `npm` / `options.baseURL`, which OpenCode 1.x and 2.x both read) for manual
+  setup, plus a troubleshooting line: offline, OpenCode needs `OPENCODE_DISABLE_MODELS_FETCH=1`. Add
   `serve.port` and `serve.ctx` to the config keys shown in the quickstart.
 
 - [ ] **Step 6: Commit and open the PR**

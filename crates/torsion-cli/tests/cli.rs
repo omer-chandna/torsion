@@ -90,7 +90,7 @@ fn version_flag_prints_package_and_native_abi_version() {
         .assert()
         .success()
         .stdout(predicates::str::starts_with(format!(
-            "torsion {} (native abi 1)",
+            "torsion {} (native abi 2)",
             env!("CARGO_PKG_VERSION")
         )));
 }
@@ -269,6 +269,22 @@ fn hw_prints_machine_and_pcie_link() {
         .stdout(predicate::str::contains("RTX 4060"))
         .stdout(predicate::str::contains("PCIe 4.0 x8"))
         .stdout(predicate::str::contains("8.9"));
+}
+
+#[test]
+fn hw_warns_but_works_with_a_malformed_config() {
+    let e = Env::new();
+    std::fs::create_dir_all(&e.home).unwrap();
+    std::fs::write(e.home.join("config.toml"), "this is = = not toml [").unwrap();
+    for extra in [&[][..], &["--json"][..]] {
+        e.cmd()
+            .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+            .arg("hw")
+            .args(extra)
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("warning:"));
+    }
 }
 
 #[test]
@@ -563,4 +579,257 @@ fn hw_without_measurements_prints_no_link_comparison() {
         .success()
         .stdout(predicate::str::contains("well below").not())
         .stdout(predicate::str::contains("measured host").not());
+}
+
+#[test]
+fn min_speed_rejects_bad_values() {
+    let e = Env::new();
+    for bad in ["-1", "NaN", "inf"] {
+        e.cmd()
+            .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+            .args(["recommend", "--min-speed", bad])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("invalid speed"));
+    }
+}
+
+#[test]
+fn pull_unknown_quant_of_known_model() {
+    let e = Env::new();
+    e.cmd()
+        .args(["pull", "qwen4-35b-a3b:q8_0"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("has no quant 'q8_0'"))
+        .stderr(predicate::str::contains("UD-Q6_K, UD-Q5_K_M, UD-Q4_K_M"));
+}
+
+/// The ENGINE cell of the first table row (the last column).
+fn first_engine_cell(e: &Env, profile: &str, extra: &[&str]) -> String {
+    let out = e
+        .cmd()
+        .env("TORSION_HW_PROFILE", fixture(profile))
+        .arg("recommend")
+        .args(extra)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8(out).unwrap();
+    let row = text
+        .lines()
+        .find(|l| l.starts_with("qwen4-35b-a3b"))
+        .unwrap_or_else(|| panic!("no row in:\n{text}"));
+    row.split_whitespace().last().unwrap().to_string()
+}
+
+#[test]
+fn engine_column_follows_the_gpu_backend() {
+    let e = Env::new();
+    assert_eq!(first_engine_cell(&e, "rtx4060.json", &[]), "qwen4exp/cuda");
+    assert_eq!(
+        first_engine_cell(&e, "no_gpu.json", &["--fit", "any"]),
+        "qwen4exp"
+    );
+}
+
+#[test]
+fn unknown_config_keys_warn_once_and_commands_still_succeed() {
+    let e = Env::new();
+    fs::create_dir_all(&e.home).unwrap();
+    fs::write(
+        e.home.join("config.toml"),
+        "[recommend]\nquantt = \"q4_k_m\"\n",
+    )
+    .unwrap();
+    let out = e
+        .cmd()
+        .env("TORSION_HW_PROFILE", fixture("rtx4060.json"))
+        .arg("recommend")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("warning:"))
+        .get_output()
+        .stderr
+        .clone();
+    let stderr = String::from_utf8(out).unwrap();
+    assert_eq!(stderr.matches("recommend.quantt").count(), 1, "{stderr}");
+    assert!(stderr.contains("unknown key 'recommend.quantt' ignored"));
+    e.cmd().args(["config", "path"]).assert().success();
+}
+
+#[test]
+fn config_set_warns_that_unknown_keys_are_removed() {
+    let e = Env::new();
+    fs::create_dir_all(&e.home).unwrap();
+    let file = e.home.join("config.toml");
+    fs::write(&file, "[recommend]\nquantt = \"q4_k_m\"\n").unwrap();
+    let out = e
+        .cmd()
+        .args(["config", "set", "recommend.quant", "q4_k_m"])
+        .assert()
+        .success()
+        .get_output()
+        .stderr
+        .clone();
+    let stderr = String::from_utf8(out).unwrap();
+    assert!(
+        stderr.contains("unknown key 'recommend.quantt' will be removed when the file is saved"),
+        "{stderr}"
+    );
+    assert!(!fs::read_to_string(&file).unwrap().contains("quantt"));
+}
+
+#[test]
+fn config_save_is_atomic() {
+    let e = Env::new();
+    e.cmd()
+        .args(["config", "set", "recommend.family", "qwen4"])
+        .assert()
+        .success();
+    e.cmd()
+        .args(["config", "set", "recommend.family", "qwen5"])
+        .assert()
+        .success();
+    assert!(e.home.join("config.toml").is_file());
+    let leftovers: Vec<_> = fs::read_dir(&e.home)
+        .unwrap()
+        .map(|f| f.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("config.toml.") && n.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn config_set_stores_absolute_paths() {
+    let e = Env::new();
+    let cwd = e.empty_dir("cwd");
+    e.cmd()
+        .current_dir(&cwd)
+        .args(["config", "set", "paths.models_dir", "rel/dir"])
+        .assert()
+        .success();
+    let out = e
+        .cmd()
+        .args(["config", "get", "paths.models_dir"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let got = String::from_utf8(out).unwrap();
+    let got = got.trim();
+    assert!(Path::new(got).is_absolute(), "{got}");
+    assert!(
+        got.ends_with("rel/dir") || got.ends_with("rel\\dir"),
+        "{got}"
+    );
+
+    // Every entry of a list is made absolute, and `none` still clears.
+    e.cmd()
+        .current_dir(&cwd)
+        .args(["config", "set", "paths.lmstudio_dirs", "a, b/c"])
+        .assert()
+        .success();
+    let out = e
+        .cmd()
+        .args(["config", "get", "paths.lmstudio_dirs"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let got = String::from_utf8(out).unwrap();
+    for p in got.trim().split(',') {
+        assert!(Path::new(p).is_absolute(), "{p}");
+    }
+    e.cmd()
+        .args(["config", "set", "paths.lmstudio_dirs", "none"])
+        .assert()
+        .success();
+    e.cmd()
+        .args(["config", "get", "paths.lmstudio_dirs"])
+        .assert()
+        .stdout("none\n");
+}
+
+#[test]
+fn min_ctx_help_explains_it_hides_rows_that_do_not_fit() {
+    let e = Env::new();
+    e.cmd()
+        .args(["recommend", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "rows that don't fit have no context and are hidden by this filter",
+        ));
+}
+
+#[test]
+fn serve_help_lists_flags() {
+    let out = Command::cargo_bin("torsion")
+        .unwrap()
+        .args(["serve", "--help"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8(out).unwrap();
+    for flag in ["--host", "--port", "--ctx", "--kv"] {
+        assert!(text.contains(flag), "serve --help lacks {flag}:\n{text}");
+    }
+    for default in ["127.0.0.1", "8090", "32768", "fp16"] {
+        assert!(text.contains(default), "no default {default}:\n{text}");
+    }
+}
+
+#[test]
+fn serve_takes_no_model_argument() {
+    Command::cargo_bin("torsion")
+        .unwrap()
+        .args(["serve", "some-model"])
+        .assert()
+        .failure();
+}
+
+/// 192.0.2.1 (TEST-NET-1) is on no interface, so the bind fails after the warning.
+#[test]
+fn serve_warns_when_the_host_is_not_loopback() {
+    let e = Env::new();
+    e.isolate_model_roots("");
+    e.cmd()
+        .args(["serve", "--host", "192.0.2.1", "--port", "0"])
+        .timeout(std::time::Duration::from_secs(60))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "warning: --host 192.0.2.1 is not a loopback address",
+        ));
+}
+
+#[test]
+fn bench_unknown_model_errors_with_hint() {
+    let e = Env::new();
+    e.isolate_model_roots("");
+    e.cmd()
+        .args(["bench", "no-such-model"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unknown model `no-such-model`"))
+        .stderr(predicate::str::contains("torsion models"));
+}
+
+#[test]
+fn bench_help_lists_flags() {
+    Command::cargo_bin("torsion")
+        .unwrap()
+        .args(["bench", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--suite"))
+        .stdout(predicate::str::contains("--reps"))
+        .stdout(predicate::str::contains("--output"));
 }

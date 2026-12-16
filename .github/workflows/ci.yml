@@ -11,6 +11,7 @@ jobs:
   check:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -24,3 +25,30 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+
+  cuda-compile:
+    name: cuda-compile (ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container: nvidia/cuda:12.8.1-devel-ubuntu24.04
+    env:
+      CUDA_PATH: /usr/local/cuda
+      TORSION_CUDA_ARCHS: "80-real;86-real;89-real;90-real;120-real;120-virtual"
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends curl ca-certificates git cmake ninja-build build-essential
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build with CUDA (compile only, no GPU on the runner)
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --workspace --features cuda
+      - name: Clippy with CUDA
+        run: cargo clippy --workspace --all-targets --features cuda -- -D warnings
+      - name: Compile CUDA-gated tests
+        run: cargo test --workspace --features cuda --no-run

@@ -1,0 +1,28 @@
+[package]
+name = "torsion-server"
+description = "OpenAI-compatible HTTP server for Torsion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Builds the torsion_cuda plugin, so the GPU smoke test can load it (see torsion-sys).
+cuda = ["torsion-sys/cuda"]
+
+[dependencies]
+torsion-sys = { path = "../torsion-sys" }
+torsion-gguf = { path = "../torsion-gguf" }
+torsion-tokenizer = { path = "../torsion-tokenizer" }
+torsion-runtime = { path = "../torsion-runtime" }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+tokio-stream = "0.1"
+serde = { version = "1", features = ["derive"] }
+# `preserve_order` keeps argument keys in the order the model wrote them, as Python dicts do.
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+torsion-gguf = { path = "../torsion-gguf", features = ["testutil"] }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util"] }

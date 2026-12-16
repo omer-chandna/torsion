@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use torsion_catalog::{FitFilter, known_quants, quant_rank};
@@ -134,12 +135,41 @@ pub fn parse_fit(s: &str) -> Result<FitFilter> {
     FitFilter::from_str(s).map_err(|e| anyhow!(e))
 }
 
-fn parse_speed(s: &str) -> Result<f64> {
+pub fn parse_speed(s: &str) -> Result<f64> {
     s.trim()
         .parse::<f64>()
         .ok()
         .filter(|v| v.is_finite() && *v >= 0.0)
         .ok_or_else(|| anyhow!("invalid speed '{s}' (expected a non-negative number)"))
+}
+
+/// The dotted keys in `text` that [`KEYS`] does not list (misspellings, removed keys).
+/// Text that is not valid TOML has none; loading reports that error.
+pub fn unknown_keys(text: &str) -> Vec<String> {
+    fn walk(prefix: &str, table: &toml::Table, out: &mut Vec<String>) {
+        for (k, v) in table {
+            let key = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{prefix}.{k}")
+            };
+            match v {
+                toml::Value::Table(t) if !KEYS.contains(&key.as_str()) => walk(&key, t, out),
+                _ if KEYS.contains(&key.as_str()) => {}
+                _ => out.push(key),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Ok(table) = text.parse::<toml::Table>() {
+        walk("", &table, &mut out);
+    }
+    out
+}
+
+/// `p` made absolute against the current directory, without touching the file system.
+fn absolute(p: &str) -> Result<PathBuf> {
+    std::path::absolute(p).with_context(|| format!("making '{p}' absolute"))
 }
 
 impl Config {
@@ -160,7 +190,25 @@ impl Config {
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
         let text = toml::to_string_pretty(self)?;
-        std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+        // Write beside the file, then rename over it, so a crash never leaves a half-written config.
+        let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+        tmp_name.push(format!(".{}.tmp", std::process::id()));
+        let tmp = path.with_file_name(tmp_name);
+        let result = (|| -> Result<()> {
+            let mut f = std::fs::File::create(&tmp)
+                .with_context(|| format!("creating {}", tmp.display()))?;
+            f.write_all(text.as_bytes())
+                .with_context(|| format!("writing {}", tmp.display()))?;
+            // Flush to disk before the rename, so a power loss cannot leave an empty config.
+            f.sync_all()
+                .with_context(|| format!("syncing {}", tmp.display()))?;
+            drop(f);
+            std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
 
     /// Sets `key`; the value `none` clears it (`recommend.quant` is cleared to `any`).
@@ -168,7 +216,13 @@ impl Config {
         let value = value.trim();
         let none = value.eq_ignore_ascii_case("none");
         let opt = |v: &str| (!none).then(|| v.to_string());
-        let opt_path = |v: &str| (!none).then(|| PathBuf::from(v));
+        let opt_path = |v: &str| -> Result<Option<PathBuf>> {
+            if none {
+                Ok(None)
+            } else {
+                absolute(v).map(Some)
+            }
+        };
         match key {
             "recommend.quant" => {
                 if none {
@@ -209,10 +263,10 @@ impl Config {
                 }
                 self.recommend.min_ctx = opt(value);
             }
-            "paths.models_dir" => self.paths.models_dir = opt_path(value),
-            "paths.ollama_dir" => self.paths.ollama_dir = opt_path(value),
-            "paths.hf_hub_dir" => self.paths.hf_hub_dir = opt_path(value),
-            "paths.llama_cpp_dir" => self.paths.llama_cpp_dir = opt_path(value),
+            "paths.models_dir" => self.paths.models_dir = opt_path(value)?,
+            "paths.ollama_dir" => self.paths.ollama_dir = opt_path(value)?,
+            "paths.hf_hub_dir" => self.paths.hf_hub_dir = opt_path(value)?,
+            "paths.llama_cpp_dir" => self.paths.llama_cpp_dir = opt_path(value)?,
             "paths.lmstudio_dirs" => {
                 self.paths.lmstudio_dirs = if none {
                     Vec::new()
@@ -221,8 +275,8 @@ impl Config {
                         .split(',')
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(PathBuf::from)
-                        .collect()
+                        .map(absolute)
+                        .collect::<Result<_>>()?
                 };
             }
             "memory.ram_safety_gb" => {
@@ -304,6 +358,23 @@ mod tests {
         assert_eq!(back, c);
         c.set("recommend.family", "none").unwrap();
         assert_eq!(c.get("recommend.family"), None);
+    }
+
+    #[test]
+    fn unknown_keys_are_dotted_and_known_ones_pass() {
+        let text = "[recommend]\nquantt = \"x\"\nfit = \"any\"\n[paths]\nlmstudio_dirs = [\"a\"]\n\
+                    [extra]\nk = 1\n[extra.deep]\nz = 2\nroot = true\n";
+        assert_eq!(
+            unknown_keys(text),
+            [
+                "extra.deep.root",
+                "extra.deep.z",
+                "extra.k",
+                "recommend.quantt"
+            ]
+        );
+        assert!(unknown_keys("not = = toml [").is_empty());
+        assert!(unknown_keys(&toml::to_string_pretty(&Config::default()).unwrap()).is_empty());
     }
 
     #[test]

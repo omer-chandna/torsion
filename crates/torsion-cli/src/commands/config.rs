@@ -23,7 +23,7 @@ pub fn run(args: Args) -> Result<()> {
     match args.action {
         Action::Set { key, value } => {
             let path = paths::config_path();
-            let mut cfg = commands::load_config()?;
+            let mut cfg = commands::load_config_for_save()?;
             cfg.set(&key, &value)?;
             cfg.save(&path)?;
         }

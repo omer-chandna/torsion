@@ -60,17 +60,20 @@ impl fmt::Display for FitClass {
 /// Resources available on this machine.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Budget {
+    /// Free VRAM of the first GPU, in bytes (0 with no GPU).
     pub vram_bytes: u64,
+    /// Available RAM minus the safety margin, in bytes.
     pub ram_bytes: u64,
-    /// Free bytes where models are stored. Informational: it does not affect fit.
-    pub disk_free_bytes: u64,
+    /// Effective GPU memory bandwidth in bytes per second (0 with no GPU).
     pub gpu_bw: f64,
+    /// Effective RAM copy bandwidth in bytes per second.
     pub ram_bw: f64,
+    /// Sequential SSD read bandwidth in bytes per second.
     pub ssd_bw: f64,
 }
 
 impl Budget {
-    pub fn from_profile(p: &HardwareProfile, disk_free_bytes: u64, ram_safety_bytes: u64) -> Self {
+    pub fn from_profile(p: &HardwareProfile, ram_safety_bytes: u64) -> Self {
         let gpu = p.gpus.first();
         let vram_bytes = gpu.map_or(0, |g| {
             g.vram_free_bytes
@@ -78,14 +81,18 @@ impl Budget {
         });
         let gpu_bw = gpu.map_or(0.0, |g| 0.8 * g.theoretical_bandwidth());
         let m = p.measured.as_ref();
-        let ram_bw = m.map_or(40e9, |m| 0.7 * m.ram_copy_bytes_per_s);
+        let ram_bw = m
+            .map(|m| m.ram_copy_bytes_per_s)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(40e9, |v| 0.7 * v);
         let ssd_bw = m
             .and_then(|m| m.disk.as_ref())
-            .map_or(3e9, |d| d.seq_read_bytes_per_s);
+            .map(|d| d.seq_read_bytes_per_s)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(3e9);
         Budget {
             vram_bytes,
             ram_bytes: p.ram.available_bytes.saturating_sub(ram_safety_bytes),
-            disk_free_bytes,
             gpu_bw,
             ram_bw,
             ssd_bw,
@@ -96,8 +103,11 @@ impl Budget {
 /// Expert bytes per tier.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Placement {
+    /// Expert bytes held in VRAM.
     pub expert_vram: u64,
+    /// Expert bytes held in RAM.
     pub expert_ram: u64,
+    /// Expert bytes streamed from the SSD.
     pub expert_ssd: u64,
 }
 

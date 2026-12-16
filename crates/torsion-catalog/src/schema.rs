@@ -60,12 +60,15 @@ impl Catalog {
         Self::parse(&std::fs::read_to_string(path)?)
     }
 
-    /// Find `<id>:<quant>`; the id is case-insensitive, the quant matches by
+    /// Find `<id>:<quant>`; the id is trimmed and case-insensitive, the quant matches by
     /// normalized name or by label (case-insensitive).
     pub fn find(&self, spec: &str) -> Option<(&CatalogModel, &CatalogQuant)> {
         let (id, quant) = spec.split_once(':')?;
         let want = normalize_quant(quant);
-        let model = self.models.iter().find(|m| m.id.eq_ignore_ascii_case(id))?;
+        let model = self
+            .models
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(id.trim()))?;
         let q = model.quants.iter().find(|q| {
             normalize_quant(&q.name) == want || q.label.eq_ignore_ascii_case(quant.trim())
         })?;

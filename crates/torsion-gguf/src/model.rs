@@ -1,5 +1,6 @@
 //! One model view over a GGUF file or all shards of a split GGUF model.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::error::GgufError;
@@ -21,9 +22,12 @@ pub struct ShardTensor {
 pub struct GgufModel {
     pub shards: Vec<PathBuf>,
     pub shard_sizes: Vec<u64>,
-    /// Shard 0's parsed file; it carries the model metadata.
+    /// Shard 0's parsed file; it carries the model metadata. Its `tensors`
+    /// list is empty: the tensor infos of every shard, shard 0's included,
+    /// live in [`GgufModel::tensors`].
     pub header: GgufFile,
     pub tensors: Vec<ShardTensor>,
+    index: HashMap<String, usize>,
 }
 
 const SUFFIX_LEN: usize = "-00001-of-00001".len();
@@ -75,16 +79,17 @@ impl GgufModel {
 
     /// Open a model from any of its shards (or a plain single-file model).
     pub fn open(path: &Path) -> Result<Self, GgufError> {
-        let shards = Self::split_paths(path).unwrap_or_else(|| vec![path.to_path_buf()]);
+        let split = Self::split_paths(path);
+        let named_split = split.is_some();
+        let shards = split.unwrap_or_else(|| vec![path.to_path_buf()]);
         let count = shards.len();
-        let is_split = count > 1 || Self::split_paths(path).is_some();
 
         let mut files = Vec::with_capacity(count);
         let mut shard_sizes = Vec::with_capacity(count);
         for (i, p) in shards.iter().enumerate() {
             let size = match std::fs::metadata(p) {
                 Ok(m) => m.len(),
-                Err(e) if is_split && e.kind() == std::io::ErrorKind::NotFound => {
+                Err(e) if named_split && e.kind() == std::io::ErrorKind::NotFound => {
                     let name = p.file_name().map_or_else(
                         || p.display().to_string(),
                         |n| n.to_string_lossy().into_owned(),
@@ -94,6 +99,24 @@ impl GgufModel {
                 Err(e) => return Err(e.into()),
             };
             let file = GgufFile::open(p)?;
+            // A lone `-00001-of-00001` shard without split keys is a plain file.
+            let is_split = if count == 1 {
+                named_split && file.get("split.count").is_some()
+            } else {
+                true
+            };
+            if !named_split
+                && let Some(n) = int(&file, "split.count")
+                && n > 1
+            {
+                let name = p.file_name().map_or_else(
+                    || p.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                return Err(bad(format!(
+                    "{name} declares split.count {n} but is not named <prefix>-NNNNN-of-MMMMM.gguf"
+                )));
+            }
             if is_split {
                 let no = int(&file, "split.no");
                 let cnt = int(&file, "split.count");
@@ -115,20 +138,27 @@ impl GgufModel {
         }
 
         let mut tensors = Vec::new();
-        for (shard, f) in files.iter().enumerate() {
-            for info in &f.tensors {
+        let mut index = HashMap::new();
+        for (shard, f) in files.iter_mut().enumerate() {
+            for info in std::mem::take(&mut f.tensors) {
                 let file_offset = f
                     .data_offset
                     .checked_add(info.offset)
                     .ok_or_else(|| bad(format!("tensor {} offset overflows", info.name)))?;
+                if index.insert(info.name.clone(), tensors.len()).is_some() {
+                    return Err(bad(format!(
+                        "tensor {} appears in more than one shard",
+                        info.name
+                    )));
+                }
                 tensors.push(ShardTensor {
                     file_offset,
-                    info: info.clone(),
+                    info,
                     shard,
                 });
             }
         }
-        if is_split
+        if (count > 1 || named_split && files[0].get("split.count").is_some())
             && let Some(expected) = int(&files[0], "split.tensors.count")
             && expected != tensors.len() as i64
         {
@@ -144,6 +174,7 @@ impl GgufModel {
             shard_sizes,
             header,
             tensors,
+            index,
         })
     }
 
@@ -152,7 +183,7 @@ impl GgufModel {
     }
 
     pub fn tensor(&self, name: &str) -> Option<&ShardTensor> {
-        self.tensors.iter().find(|t| t.info.name == name)
+        self.index.get(name).map(|&i| &self.tensors[i])
     }
 
     pub fn architecture(&self) -> Option<&str> {

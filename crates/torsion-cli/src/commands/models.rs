@@ -1,8 +1,9 @@
+use crate::config::Config;
 use crate::{commands, table};
 use anyhow::Result;
 use clap::Parser;
 use serde::Serialize;
-use torsion_catalog::Catalog;
+use torsion_catalog::{Catalog, CatalogModel, CatalogQuant};
 use torsion_fetch::{DiscoveryRoots, LocalModel, LocalSource, discover};
 
 #[derive(Parser)]
@@ -33,7 +34,8 @@ fn source_name(s: &LocalSource) -> &'static str {
     }
 }
 
-fn display_name(m: &LocalModel) -> String {
+/// The name `torsion models` prints for `m`, and the one a request's `model` field uses.
+pub fn display_name(m: &LocalModel) -> String {
     match &m.source {
         LocalSource::Ollama { name } => name.clone(),
         _ => m.name.clone().unwrap_or_else(|| {
@@ -45,30 +47,53 @@ fn display_name(m: &LocalModel) -> String {
 }
 
 /// `incomplete` > `catalog` > `untested` > `unsupported`.
-fn status(m: &LocalModel, catalog: &Catalog) -> &'static str {
-    if !m.complete {
-        return "incomplete";
-    }
-    let file = m.path.file_name().and_then(|f| f.to_str());
-    let in_catalog = catalog.models.iter().flat_map(|c| &c.quants).any(|q| {
-        q.total_bytes() == m.total_bytes
-            && q.files
-                .first()
-                .is_some_and(|f| f.path.rsplit('/').next() == file)
-    });
-    if in_catalog {
+fn classify(complete: bool, in_catalog: bool, architecture: &str) -> &'static str {
+    if !complete {
+        "incomplete"
+    } else if in_catalog {
         "catalog"
-    } else if matches!(m.architecture.as_str(), "qwen35" | "qwen4exp") {
+    } else if matches!(architecture, "qwen35" | "qwen4exp") {
         "untested"
     } else {
         "unsupported"
     }
 }
 
-pub fn run(args: Args) -> Result<()> {
-    let cfg = commands::load_config()?;
-    let catalog = commands::load_catalog()?;
-    let mut roots = DiscoveryRoots::default_for_user(&commands::models_dir(&cfg));
+/// The catalog model and quant that `m` is a download of: same first file name and total size.
+pub fn catalog_match<'a>(
+    m: &LocalModel,
+    catalog: &'a Catalog,
+) -> Option<(&'a CatalogModel, &'a CatalogQuant)> {
+    let file = m.path.file_name().and_then(|f| f.to_str());
+    catalog.models.iter().find_map(|c| {
+        c.quants
+            .iter()
+            .find(|q| {
+                q.total_bytes() == m.total_bytes
+                    && q.files
+                        .first()
+                        .is_some_and(|f| f.path.rsplit('/').next() == file)
+            })
+            .map(|q| (c, q))
+    })
+}
+
+fn status(m: &LocalModel, catalog: &Catalog) -> &'static str {
+    classify(
+        m.complete,
+        catalog_match(m, catalog).is_some(),
+        &m.architecture,
+    )
+}
+
+/// Every GGUF model found on this machine, warning on stderr about what cannot be read.
+pub fn discover_local(cfg: &Config) -> Vec<LocalModel> {
+    discover_local_with(cfg, &mut |w| eprintln!("warning: {w}"))
+}
+
+/// As [`discover_local`], giving each warning to `warn`.
+pub fn discover_local_with(cfg: &Config, warn: &mut dyn FnMut(String)) -> Vec<LocalModel> {
+    let mut roots = DiscoveryRoots::default_for_user(&commands::models_dir(cfg));
     let p = &cfg.paths;
     if let Some(d) = &p.ollama_dir {
         roots.ollama = Some(d.clone());
@@ -82,7 +107,13 @@ pub fn run(args: Args) -> Result<()> {
     if let Some(d) = &p.llama_cpp_dir {
         roots.llama_cpp = Some(d.clone());
     }
-    let found = discover(&roots, &mut |w| eprintln!("warning: {w}"));
+    discover(&roots, warn)
+}
+
+pub fn run(args: Args) -> Result<()> {
+    let cfg = commands::load_config()?;
+    let catalog = commands::load_catalog()?;
+    let found = discover_local(&cfg);
     let rows: Vec<Row> = found
         .iter()
         .map(|m| Row {
@@ -125,4 +156,20 @@ pub fn run(args: Args) -> Result<()> {
         )
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify;
+
+    #[test]
+    fn status_precedence() {
+        // Incomplete wins over everything, even a catalog match.
+        assert_eq!(classify(false, true, "qwen4exp"), "incomplete");
+        assert_eq!(classify(false, false, "llama"), "incomplete");
+        assert_eq!(classify(true, true, "qwen4exp"), "catalog");
+        assert_eq!(classify(true, false, "qwen35"), "untested");
+        assert_eq!(classify(true, false, "qwen4exp"), "untested");
+        assert_eq!(classify(true, false, "llama"), "unsupported");
+    }
 }

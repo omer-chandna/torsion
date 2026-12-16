@@ -37,6 +37,15 @@ pub enum GpuBackend {
     Cuda,
 }
 
+impl GpuBackend {
+    /// The lowercase name used in engine labels (`qwen4exp/cuda`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GpuBackend::Cuda => "cuda",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct GpuInfo {
     pub index: u32,
@@ -85,5 +94,8 @@ pub enum HwError {
 }
 
 pub trait NvidiaApi {
-    fn devices(&self) -> Result<Vec<GpuInfo>, HwError>;
+    /// Lists the NVIDIA devices. The outer error means the driver is unusable;
+    /// an inner error is a single device that failed (its message names the
+    /// device index) while the others are still listed.
+    fn devices(&self) -> Result<Vec<Result<GpuInfo, HwError>>, HwError>;
 }

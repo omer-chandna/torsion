@@ -1,4 +1,4 @@
-use crate::config::{check_quant, parse_ctx, parse_fit};
+use crate::config::{check_quant, parse_ctx, parse_fit, parse_speed};
 use crate::{commands, table};
 use anyhow::Result;
 use clap::Parser;
@@ -19,7 +19,7 @@ pub struct Args {
     #[arg(long)]
     fit: Option<String>,
     /// Minimum estimated tokens per second.
-    #[arg(long)]
+    #[arg(long, value_parser = parse_speed, allow_negative_numbers = true)]
     min_speed: Option<f64>,
     /// Only this model family.
     #[arg(long)]
@@ -27,7 +27,8 @@ pub struct Args {
     /// Only this license.
     #[arg(long)]
     license: Option<String>,
-    /// Minimum context: a number, `128K` or `1M`.
+    /// Minimum context: a number, `128K` or `1M`; rows that don't fit have no context and are
+    /// hidden by this filter.
     #[arg(long)]
     min_ctx: Option<String>,
     /// Print JSON instead of a table.
@@ -71,10 +72,9 @@ fn filters(args: &Args, cfg: &crate::config::Config) -> Result<Filters> {
 pub fn run(args: Args) -> Result<()> {
     let cfg = commands::load_config()?;
     let filters = filters(&args, &cfg)?;
-    let (profile, _) = commands::load_profile()?;
+    let (profile, _) = commands::load_profile(&commands::models_dir(&cfg))?;
     let catalog = commands::load_catalog()?;
-    let disk_free = commands::disk_free_near(&commands::models_dir(&cfg))?;
-    let budget = Budget::from_profile(&profile, disk_free, cfg.ram_safety_bytes());
+    let budget = Budget::from_profile(&profile, cfg.ram_safety_bytes());
     let rows = recommend(&catalog, &budget, &filters);
 
     const NO_GPU: &str =
@@ -105,7 +105,10 @@ pub fn run(args: Args) -> Result<()> {
                 r.est_tok_s
                     .map_or("-".to_string(), |s| format!("~{s:.0} tok/s*")),
                 table::context(r.context),
-                format!("{}/cuda", r.engine),
+                match profile.gpus.first() {
+                    Some(g) => format!("{}/{}", r.engine, g.backend.as_str()),
+                    None => r.engine.clone(),
+                },
             ]
         })
         .collect();

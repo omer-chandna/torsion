@@ -110,3 +110,32 @@ fn one_handle_per_thread_reads_correct_bytes_concurrently() {
         }
     });
 }
+
+#[test]
+fn read_range_with_huge_len_returns_the_tail() {
+    let (_dir, path) = pattern_file();
+    let data = pattern();
+    let f = DirectFile::open(&path).unwrap();
+    let mut scratch = AlignedBuf::new(4096);
+    let got = f.read_range(100, usize::MAX, &mut scratch).unwrap();
+    assert_eq!(got, &data[100..]);
+}
+
+#[test]
+fn read_range_past_the_end_is_empty() {
+    let (_dir, path) = pattern_file();
+    let f = DirectFile::open(&path).unwrap();
+    let mut scratch = AlignedBuf::new(4096);
+    assert!(
+        f.read_range(u64::MAX - 10, 100, &mut scratch)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn try_new_reports_impossible_sizes() {
+    let e = AlignedBuf::try_new(usize::MAX).err().unwrap();
+    assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory);
+    assert!(AlignedBuf::try_new(4096).is_ok());
+}

@@ -2,8 +2,17 @@ use torsion_hw::{GpuBackend, GpuInfo, HardwareProfile, HwError, NvidiaApi, detec
 
 struct NoDriver;
 impl NvidiaApi for NoDriver {
-    fn devices(&self) -> Result<Vec<GpuInfo>, HwError> {
+    fn devices(&self) -> Result<Vec<Result<GpuInfo, HwError>>, HwError> {
         Err(HwError::DriverNotFound)
+    }
+}
+
+type Devices = Result<Vec<Result<GpuInfo, HwError>>, HwError>;
+
+struct Fake(fn() -> Devices);
+impl NvidiaApi for Fake {
+    fn devices(&self) -> Devices {
+        (self.0)()
     }
 }
 
@@ -36,6 +45,41 @@ fn profile_without_nvidia_driver_has_no_gpus_and_a_note() {
     let p = detect_with(&NoDriver);
     assert!(p.gpus.is_empty());
     assert!(p.notes.iter().any(|n| n == "NVIDIA driver not found"));
+}
+
+#[test]
+fn one_failing_gpu_keeps_the_others() {
+    let p = detect_with(&Fake(|| {
+        Ok(vec![
+            Ok(rtx_4060()),
+            Err(HwError::Driver("device 1: boom".into())),
+        ])
+    }));
+    assert_eq!(p.gpus.len(), 1);
+    let skipped: Vec<_> = p
+        .notes
+        .iter()
+        .filter(|n| n.contains("device 1: boom"))
+        .collect();
+    assert_eq!(skipped.len(), 1, "{:?}", p.notes);
+    assert!(
+        skipped[0].starts_with("NVIDIA GPU skipped: "),
+        "{skipped:?}"
+    );
+}
+
+#[test]
+fn driver_without_devices_notes_no_gpu() {
+    let p = detect_with(&Fake(|| Ok(vec![])));
+    assert!(p.gpus.is_empty());
+    assert_eq!(p.notes, ["no NVIDIA GPU found"]);
+}
+
+#[test]
+fn driver_error_is_noted() {
+    let p = detect_with(&Fake(|| Err(HwError::Driver("x".into()))));
+    assert!(p.gpus.is_empty());
+    assert!(p.notes.iter().any(|n| n.contains('x')), "{:?}", p.notes);
 }
 
 #[test]

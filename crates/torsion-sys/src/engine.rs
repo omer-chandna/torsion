@@ -1,0 +1,772 @@
+//! Safe view of the engine C ABI (`native/include/torsion/engine.h`).
+//!
+//! An [`EngineDesc`] describes one engine (the built-in CPU toy engine, or one from the CUDA
+//! plugin) and creates [`NativeEngine`] instances. Anything obtained from a plugin keeps the
+//! plugin library alive, so the library is never unloaded while an engine exists.
+
+use std::cell::Cell;
+use std::ffi::{CStr, CString, c_char};
+use std::fmt;
+use std::marker::PhantomData;
+use std::path::Path;
+use std::ptr;
+use std::sync::Arc;
+
+use libloading::Library;
+
+/// Most columns in one round (`target[16]` / `draft[16]`).
+pub const MAX_ROUND_COLS: usize = 16;
+
+/// Kinds reported by [`Engine::profile`].
+pub const PROFILE_KINDS: usize = 8;
+
+// ---------------------------------------------------------------------------------------------
+// C layout
+
+#[repr(C)]
+struct RawTunable {
+    name: *const c_char,
+    kind: i32,
+    min: i32,
+    max: i32,
+    def: i32,
+    enum_names: *const *const c_char,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct RawModelInfo {
+    vocab: i32,
+    n_layers: i32,
+    d_model: i32,
+    max_seq: i32,
+    has_mtp: i32,
+    max_cols: i32,
+    n_snapshot_slots: i32,
+    vram_bytes: u64,
+}
+
+#[repr(C)]
+struct RawSnap {
+    pos: i32,
+    slot: i32,
+}
+
+#[repr(C)]
+struct RawRoundIn {
+    g: i32,
+    kind: i32,
+    k: i32,
+    k_mtp: i32,
+    lookup: *const i32,
+}
+
+#[repr(C)]
+struct RawRoundOut {
+    k: i32,
+    gate_rejected: i32,
+    target: [i32; MAX_ROUND_COLS],
+    draft: [i32; MAX_ROUND_COLS],
+    first_ms: f32,
+    chain_ms: f32,
+    verify_ms: f32,
+}
+
+#[repr(C)]
+struct RawEngine {
+    _private: [u8; 0],
+}
+
+type RawStatus = i32;
+
+#[repr(C)]
+struct RawDesc {
+    name: *const c_char,
+    backend: *const c_char,
+    architectures: *const *const c_char,
+    n_architectures: i32,
+    min_compute: i32,
+    tunables: *const RawTunable,
+    n_tunables: i32,
+    vram_bytes: unsafe extern "C" fn(*const c_char, i32, *const i32, *mut u64) -> RawStatus,
+    create: unsafe extern "C" fn(
+        *const c_char,
+        i32,
+        *const i32,
+        *mut *mut RawEngine,
+        *mut RawModelInfo,
+    ) -> RawStatus,
+    destroy: unsafe extern "C" fn(*mut RawEngine),
+    prefill: unsafe extern "C" fn(
+        *mut RawEngine,
+        *const i32,
+        i32,
+        i32,
+        *const RawSnap,
+        i32,
+        *mut i32,
+        *mut f32,
+    ) -> RawStatus,
+    forward: unsafe extern "C" fn(*mut RawEngine, *const i32, i32, i32, *mut i32) -> RawStatus,
+    round: unsafe extern "C" fn(*mut RawEngine, *const RawRoundIn, *mut RawRoundOut) -> RawStatus,
+    commit: unsafe extern "C" fn(*mut RawEngine, i32) -> RawStatus,
+    snapshot: unsafe extern "C" fn(*mut RawEngine, i32) -> RawStatus,
+    restore: unsafe extern "C" fn(*mut RawEngine, i32) -> RawStatus,
+    drop_slot: unsafe extern "C" fn(*mut RawEngine, i32) -> RawStatus,
+    profile: unsafe extern "C" fn(*mut RawEngine, *mut f32, *mut i32, i32) -> RawStatus,
+}
+
+type LastErrorFn = unsafe extern "C" fn() -> *const c_char;
+type EnginesFn = unsafe extern "C" fn(*mut i32) -> *const RawDesc;
+
+unsafe extern "C" {
+    fn torsion_last_error() -> *const c_char;
+    fn torsion_builtin_engines(n: *mut i32) -> *const RawDesc;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+
+/// Failure status of an engine call (`torsion_status` other than `TORSION_OK`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Invalid,
+    Oom,
+    Device,
+    Io,
+    Unsupported,
+    /// A status code this host does not know.
+    Unknown(i32),
+}
+
+impl Status {
+    fn from_raw(raw: i32) -> Self {
+        match raw {
+            1 => Self::Invalid,
+            2 => Self::Oom,
+            3 => Self::Device,
+            4 => Self::Io,
+            5 => Self::Unsupported,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+/// An engine call failed: its status and the engine's message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineError {
+    pub status: Status,
+    pub message: String,
+}
+
+impl EngineError {
+    fn host(status: Status, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "engine error ({:?}): {}", self.status, self.message)
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+// ---------------------------------------------------------------------------------------------
+// Plain data
+
+/// What the engine reports about a created model (`torsion_model_info`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub vocab: usize,
+    pub n_layers: usize,
+    pub d_model: usize,
+    pub max_seq: usize,
+    pub has_mtp: bool,
+    /// Most columns one `forward` or `round` call takes.
+    pub max_cols: usize,
+    pub n_snapshot_slots: usize,
+    pub vram_bytes: u64,
+}
+
+/// A snapshot taken during prefill: the prefix `[0, pos)` goes into `slot`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Snap {
+    pub pos: usize,
+    pub slot: usize,
+}
+
+/// Result of [`Engine::prefill`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prefill {
+    /// Argmax after the last column.
+    pub first: i32,
+    /// The last column's logits (`vocab` floats) when asked for.
+    pub logits: Option<Vec<f32>>,
+}
+
+/// Where a round's drafts come from (`TORSION_ROUND_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundKind {
+    Mtp,
+    Lookup,
+    LookupGated,
+}
+
+impl RoundKind {
+    fn raw(self) -> i32 {
+        match self {
+            Self::Mtp => 0,
+            Self::Lookup => 1,
+            Self::LookupGated => 2,
+        }
+    }
+}
+
+/// One speculative round (`torsion_round_in`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoundIn {
+    /// The last chosen token, not yet fed to the engine.
+    pub g: i32,
+    pub kind: RoundKind,
+    /// Lookup drafts to use (`lookup.len()` must be at least `k`).
+    pub k: usize,
+    /// MTP drafts to make.
+    pub k_mtp: usize,
+    pub lookup: Vec<i32>,
+}
+
+/// Outcome of a round (`torsion_round_out`); `target` and `draft` hold `k + 1` entries.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoundOut {
+    pub k: usize,
+    pub gate_rejected: bool,
+    /// `target[i]`: argmax of column `i`.
+    pub target: Vec<i32>,
+    /// `draft[i]`: token fed at column `i` (`draft[0]` is `g`).
+    pub draft: Vec<i32>,
+    pub first_ms: f32,
+    pub chain_ms: f32,
+    pub verify_ms: f32,
+}
+
+/// What kind of value a tunable takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunableKind {
+    Int,
+    Bool,
+    /// Value `i` is `names[i]`.
+    Enum(Vec<String>),
+}
+
+/// A knob the engine exposes (`torsion_tunable`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tunable {
+    pub name: String,
+    pub kind: TunableKind,
+    pub min: i32,
+    pub max: i32,
+    pub default: i32,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Engine trait
+
+/// The operations every engine offers. See `engine.h` for the exact contracts.
+pub trait Engine {
+    fn info(&self) -> &ModelInfo;
+    /// `tokens` is the whole sequence; columns `[start, len)` are computed. `start == 0` resets
+    /// the engine; otherwise the caller has just restored a slot holding `[0, start)`, and
+    /// `tokens[..start]` must equal the sequence the engine holds.
+    fn prefill(
+        &mut self,
+        tokens: &[i32],
+        start: usize,
+        snaps: &[Snap],
+        want_logits: bool,
+    ) -> Result<Prefill, EngineError>;
+    /// Plain greedy over `tokens` at `pos..`: the argmax per column (reference only). `pos` must be
+    /// the committed end; going back means `restore`.
+    fn forward(&mut self, tokens: &[i32], pos: usize) -> Result<Vec<i32>, EngineError>;
+    fn round(&mut self, r: &RoundIn) -> Result<RoundOut, EngineError>;
+    /// `n` = accepted drafts + 1; required after every `round`.
+    fn commit(&mut self, n: usize) -> Result<(), EngineError>;
+    fn snapshot(&mut self, slot: usize) -> Result<(), EngineError>;
+    /// The next pass must be `prefill` (start = the slot's position) or `forward`; a `round`
+    /// before either is `Status::Invalid`. Fails with `Status::Invalid` once the KV cache no
+    /// longer holds the slot's prefix (a later pass rewrote part of it).
+    fn restore(&mut self, slot: usize) -> Result<(), EngineError>;
+    fn drop_slot(&mut self, slot: usize) -> Result<(), EngineError>;
+    /// `(total ms, count)` per profile kind ([`PROFILE_KINDS`] entries).
+    fn profile(&mut self) -> Result<Vec<(f32, i32)>, EngineError>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Descriptors
+
+unsafe extern "C" fn no_last_error() -> *const c_char {
+    ptr::null()
+}
+
+/// Safe view of one engine descriptor. Cheap to clone; holds the plugin library (if any) alive.
+#[derive(Clone)]
+pub struct EngineDesc {
+    raw: *const RawDesc,
+    last_error: LastErrorFn,
+    /// The plugin this descriptor came from; `None` for built-in engines.
+    _lib: Option<Arc<Library>>,
+}
+
+// SAFETY: a descriptor is immutable static data plus function pointers into code that
+// stays loaded for as long as `_lib` (or the executable) lives; the engine functions
+// taking a descriptor are required to be callable from any thread.
+unsafe impl Send for EngineDesc {}
+// SAFETY: as above; nothing behind `raw` is ever mutated.
+unsafe impl Sync for EngineDesc {}
+
+impl fmt::Debug for EngineDesc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineDesc")
+            .field("name", &self.name())
+            .field("backend", &self.backend())
+            .finish()
+    }
+}
+
+fn cstr(p: *const c_char) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    // SAFETY: the engine contract says descriptor strings are static NUL-terminated.
+    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+}
+
+impl EngineDesc {
+    fn d(&self) -> &RawDesc {
+        // SAFETY: `raw` points at a descriptor that outlives `self` (static, or kept
+        // alive by `_lib`).
+        unsafe { &*self.raw }
+    }
+
+    pub fn name(&self) -> String {
+        cstr(self.d().name)
+    }
+
+    pub fn backend(&self) -> String {
+        cstr(self.d().backend)
+    }
+
+    /// GGUF architectures the engine can run.
+    pub fn architectures(&self) -> Vec<String> {
+        let d = self.d();
+        (0..d.n_architectures.max(0) as usize)
+            // SAFETY: the array holds `n_architectures` string pointers.
+            .map(|i| cstr(unsafe { *d.architectures.add(i) }))
+            .collect()
+    }
+
+    /// Minimum compute capability (e.g. 80 for sm_80); 0 when it does not apply.
+    pub fn min_compute(&self) -> i32 {
+        self.d().min_compute
+    }
+
+    pub fn tunables(&self) -> Vec<Tunable> {
+        let d = self.d();
+        (0..d.n_tunables.max(0) as usize)
+            .map(|i| {
+                // SAFETY: the array holds `n_tunables` entries.
+                let t = unsafe { &*d.tunables.add(i) };
+                let kind = match t.kind {
+                    0 => TunableKind::Int,
+                    1 => TunableKind::Bool,
+                    _ => TunableKind::Enum(
+                        (0..=(t.max - t.min).max(0) as usize)
+                            // SAFETY: an enum tunable has `max + 1` names.
+                            .map(|j| cstr(unsafe { *t.enum_names.add(j) }))
+                            .collect(),
+                    ),
+                };
+                Tunable {
+                    name: cstr(t.name),
+                    kind,
+                    min: t.min,
+                    max: t.max,
+                    default: t.def,
+                }
+            })
+            .collect()
+    }
+
+    fn error(&self, status: RawStatus) -> EngineError {
+        // SAFETY: returns a thread-local NUL-terminated string valid until the next call.
+        let msg = cstr(unsafe { (self.last_error)() });
+        EngineError {
+            status: Status::from_raw(status),
+            message: if msg.is_empty() {
+                "no error message".to_string()
+            } else {
+                msg
+            },
+        }
+    }
+
+    fn check(&self, status: RawStatus) -> Result<(), EngineError> {
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(self.error(status))
+        }
+    }
+
+    /// `tunables` as the engine reads them: NULL (empty: the defaults) or one value per
+    /// tunable. Any other length is refused here, because the engine would read past it.
+    fn tunables_ptr(&self, tunables: &[i32]) -> Result<*const i32, EngineError> {
+        let n = self.d().n_tunables.max(0) as usize;
+        if !tunables.is_empty() && tunables.len() != n {
+            return Err(EngineError::host(
+                Status::Invalid,
+                format!(
+                    "{} tunable values for engine {}, which has {n} tunables",
+                    tunables.len(),
+                    self.name()
+                ),
+            ));
+        }
+        Ok(slice_ptr(tunables))
+    }
+
+    /// VRAM the engine would need for this model and context length. `tunables` holds one
+    /// value per [`EngineDesc::tunables`] entry, or nothing for the defaults.
+    pub fn vram_bytes(
+        &self,
+        gguf: &Path,
+        max_seq: usize,
+        tunables: &[i32],
+    ) -> Result<u64, EngineError> {
+        let path = c_path(gguf)?;
+        let max_seq = to_i32(max_seq, "max_seq")?;
+        let tunables = self.tunables_ptr(tunables)?;
+        let mut out = 0u64;
+        // SAFETY: `path` is NUL-terminated, `tunables` is NULL or holds one value per tunable
+        // (`tunables_ptr`) and `out` is a valid u64.
+        let st = unsafe { (self.d().vram_bytes)(path.as_ptr(), max_seq, tunables, &mut out) };
+        self.check(st)?;
+        Ok(out)
+    }
+
+    /// Loads `gguf` and creates an engine with room for `max_seq` positions. `tunables` as in
+    /// [`EngineDesc::vram_bytes`]. An engine type may limit how many instances live at once:
+    /// `qwen35` allows one per process, so drop one before creating the next (`engine.h`).
+    pub fn create(
+        &self,
+        gguf: &Path,
+        max_seq: usize,
+        tunables: &[i32],
+    ) -> Result<NativeEngine, EngineError> {
+        let path = c_path(gguf)?;
+        let max_seq = to_i32(max_seq, "max_seq")?;
+        let tunables = self.tunables_ptr(tunables)?;
+        let mut raw: *mut RawEngine = ptr::null_mut();
+        let mut info = RawModelInfo::default();
+        // SAFETY: arguments as in `vram_bytes`; `raw` and `info` are valid out-parameters.
+        let st =
+            unsafe { (self.d().create)(path.as_ptr(), max_seq, tunables, &mut raw, &mut info) };
+        self.check(st)?;
+        if raw.is_null() {
+            return Err(EngineError::host(
+                Status::Invalid,
+                "engine create returned no engine",
+            ));
+        }
+        let info = ModelInfo {
+            vocab: info.vocab.max(0) as usize,
+            n_layers: info.n_layers.max(0) as usize,
+            d_model: info.d_model.max(0) as usize,
+            max_seq: info.max_seq.max(0) as usize,
+            has_mtp: info.has_mtp != 0,
+            max_cols: info.max_cols.max(0) as usize,
+            n_snapshot_slots: info.n_snapshot_slots.max(0) as usize,
+            vram_bytes: info.vram_bytes,
+        };
+        Ok(NativeEngine {
+            desc: self.clone(),
+            raw,
+            info,
+            _not_sync: PhantomData,
+        })
+    }
+}
+
+fn slice_ptr(s: &[i32]) -> *const i32 {
+    if s.is_empty() {
+        ptr::null()
+    } else {
+        s.as_ptr()
+    }
+}
+
+fn to_i32(v: usize, what: &str) -> Result<i32, EngineError> {
+    i32::try_from(v)
+        .map_err(|_| EngineError::host(Status::Invalid, format!("{what} {v} does not fit in i32")))
+}
+
+fn c_path(p: &Path) -> Result<CString, EngineError> {
+    let s = p.to_str().ok_or_else(|| {
+        EngineError::host(
+            Status::Invalid,
+            format!("path {} is not valid UTF-8", p.display()),
+        )
+    })?;
+    CString::new(s)
+        .map_err(|_| EngineError::host(Status::Invalid, format!("path {s:?} contains a NUL byte")))
+}
+
+fn collect(
+    f: unsafe extern "C" fn(*mut i32) -> *const RawDesc,
+    last_error: LastErrorFn,
+    lib: Option<&Arc<Library>>,
+) -> Vec<EngineDesc> {
+    let mut n = 0i32;
+    // SAFETY: the export writes the descriptor count to `n` and returns that many descriptors.
+    let first = unsafe { f(&mut n) };
+    if first.is_null() {
+        return Vec::new();
+    }
+    (0..n.max(0) as usize)
+        .map(|i| EngineDesc {
+            // SAFETY: `first` points at `n` consecutive descriptors.
+            raw: unsafe { first.add(i) },
+            last_error,
+            _lib: lib.cloned(),
+        })
+        .collect()
+}
+
+/// The engines built into the static library (the CPU toy engine).
+pub fn builtin_engines() -> Vec<EngineDesc> {
+    collect(torsion_builtin_engines, torsion_last_error, None)
+}
+
+/// Engines of a loaded plugin. Each descriptor keeps the plugin library loaded.
+pub(crate) fn plugin_engines(lib: &Arc<Library>) -> Vec<EngineDesc> {
+    // SAFETY: both symbols have the C signatures declared in `engine.h`; the function
+    // pointers are only used while a clone of `lib` is held (in the descriptor).
+    let (engines, last_error) = unsafe {
+        let engines = lib
+            .get::<EnginesFn>(b"torsion_plugin_engines\0")
+            .map(|s| *s);
+        let last_error = lib
+            .get::<LastErrorFn>(b"torsion_last_error\0")
+            .map(|s| *s)
+            .unwrap_or(no_last_error);
+        (engines, last_error)
+    };
+    match engines {
+        Ok(f) => collect(f, last_error, Some(lib)),
+        Err(_) => Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Engine instance
+
+/// A live engine instance. `Send` (it can move to another thread) but not `Sync`.
+pub struct NativeEngine {
+    /// Keeps the plugin library loaded for as long as the engine lives.
+    desc: EngineDesc,
+    raw: *mut RawEngine,
+    info: ModelInfo,
+    _not_sync: PhantomData<Cell<()>>,
+}
+
+// SAFETY: an engine instance has no thread affinity (the ABI forbids thread-local state
+// tied to creation); it is used from one thread at a time because it is not `Sync`.
+unsafe impl Send for NativeEngine {}
+
+impl Drop for NativeEngine {
+    fn drop(&mut self) {
+        // SAFETY: `raw` came from this descriptor's `create` and is destroyed exactly once.
+        unsafe { (self.desc.d().destroy)(self.raw) };
+    }
+}
+
+impl fmt::Debug for NativeEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeEngine")
+            .field("engine", &self.desc.name())
+            .field("info", &self.info)
+            .finish()
+    }
+}
+
+impl NativeEngine {
+    fn slot(&self, slot: usize) -> Result<i32, EngineError> {
+        to_i32(slot, "slot")
+    }
+}
+
+impl Engine for NativeEngine {
+    fn info(&self) -> &ModelInfo {
+        &self.info
+    }
+
+    fn prefill(
+        &mut self,
+        tokens: &[i32],
+        start: usize,
+        snaps: &[Snap],
+        want_logits: bool,
+    ) -> Result<Prefill, EngineError> {
+        let n = to_i32(tokens.len(), "token count")?;
+        let start = to_i32(start, "start")?;
+        let raw_snaps = snaps
+            .iter()
+            .map(|s| {
+                Ok(RawSnap {
+                    pos: to_i32(s.pos, "snapshot pos")?,
+                    slot: to_i32(s.slot, "slot")?,
+                })
+            })
+            .collect::<Result<Vec<_>, EngineError>>()?;
+        let n_snaps = to_i32(raw_snaps.len(), "snapshot count")?;
+        let mut first = 0i32;
+        let mut logits = if want_logits {
+            vec![0f32; self.info.vocab]
+        } else {
+            Vec::new()
+        };
+        let logits_ptr = if want_logits {
+            logits.as_mut_ptr()
+        } else {
+            ptr::null_mut()
+        };
+        let snaps_ptr = if raw_snaps.is_empty() {
+            ptr::null()
+        } else {
+            raw_snaps.as_ptr()
+        };
+        // SAFETY: `tokens` holds `n` ints, `raw_snaps` holds `n_snaps` entries, `first` is a
+        // valid out-parameter and `logits` holds `vocab` floats when its pointer is non-NULL.
+        let st = unsafe {
+            (self.desc.d().prefill)(
+                self.raw,
+                tokens.as_ptr(),
+                n,
+                start,
+                snaps_ptr,
+                n_snaps,
+                &mut first,
+                logits_ptr,
+            )
+        };
+        self.desc.check(st)?;
+        Ok(Prefill {
+            first,
+            logits: want_logits.then_some(logits),
+        })
+    }
+
+    fn forward(&mut self, tokens: &[i32], pos: usize) -> Result<Vec<i32>, EngineError> {
+        let n = to_i32(tokens.len(), "column count")?;
+        let pos = to_i32(pos, "pos")?;
+        let mut out = vec![0i32; tokens.len()];
+        // SAFETY: `tokens` and `out` both hold `n` ints.
+        let st =
+            unsafe { (self.desc.d().forward)(self.raw, tokens.as_ptr(), n, pos, out.as_mut_ptr()) };
+        self.desc.check(st)?;
+        Ok(out)
+    }
+
+    fn round(&mut self, r: &RoundIn) -> Result<RoundOut, EngineError> {
+        let k = to_i32(r.k, "k")?;
+        let k_mtp = to_i32(r.k_mtp, "k_mtp")?;
+        if r.kind != RoundKind::Mtp && r.lookup.len() < r.k {
+            return Err(EngineError::host(
+                Status::Invalid,
+                format!("lookup holds {} tokens but k is {}", r.lookup.len(), r.k),
+            ));
+        }
+        let input = RawRoundIn {
+            g: r.g,
+            kind: r.kind.raw(),
+            k,
+            k_mtp,
+            lookup: slice_ptr(&r.lookup),
+        };
+        let mut out = RawRoundOut {
+            k: 0,
+            gate_rejected: 0,
+            target: [0; MAX_ROUND_COLS],
+            draft: [0; MAX_ROUND_COLS],
+            first_ms: 0.0,
+            chain_ms: 0.0,
+            verify_ms: 0.0,
+        };
+        // SAFETY: `input` and `out` are valid; `input.lookup` holds at least `k` ints.
+        let st = unsafe { (self.desc.d().round)(self.raw, &input, &mut out) };
+        self.desc.check(st)?;
+        let k = usize::try_from(out.k)
+            .ok()
+            .filter(|k| *k < MAX_ROUND_COLS)
+            .ok_or_else(|| {
+                EngineError::host(Status::Invalid, format!("engine returned k = {}", out.k))
+            })?;
+        Ok(RoundOut {
+            k,
+            gate_rejected: out.gate_rejected != 0,
+            target: out.target[..=k].to_vec(),
+            draft: out.draft[..=k].to_vec(),
+            first_ms: out.first_ms,
+            chain_ms: out.chain_ms,
+            verify_ms: out.verify_ms,
+        })
+    }
+
+    fn commit(&mut self, n: usize) -> Result<(), EngineError> {
+        let n = to_i32(n, "accepted count")?;
+        // SAFETY: plain call on a live engine.
+        let st = unsafe { (self.desc.d().commit)(self.raw, n) };
+        self.desc.check(st)
+    }
+
+    fn snapshot(&mut self, slot: usize) -> Result<(), EngineError> {
+        let slot = self.slot(slot)?;
+        // SAFETY: plain call on a live engine.
+        let st = unsafe { (self.desc.d().snapshot)(self.raw, slot) };
+        self.desc.check(st)
+    }
+
+    fn restore(&mut self, slot: usize) -> Result<(), EngineError> {
+        let slot = self.slot(slot)?;
+        // SAFETY: plain call on a live engine.
+        let st = unsafe { (self.desc.d().restore)(self.raw, slot) };
+        self.desc.check(st)
+    }
+
+    fn drop_slot(&mut self, slot: usize) -> Result<(), EngineError> {
+        let slot = self.slot(slot)?;
+        // SAFETY: plain call on a live engine.
+        let st = unsafe { (self.desc.d().drop_slot)(self.raw, slot) };
+        self.desc.check(st)
+    }
+
+    fn profile(&mut self) -> Result<Vec<(f32, i32)>, EngineError> {
+        let mut ms = [0f32; PROFILE_KINDS];
+        let mut count = [0i32; PROFILE_KINDS];
+        // SAFETY: both arrays hold `PROFILE_KINDS` entries.
+        let st = unsafe {
+            (self.desc.d().profile)(
+                self.raw,
+                ms.as_mut_ptr(),
+                count.as_mut_ptr(),
+                PROFILE_KINDS as i32,
+            )
+        };
+        self.desc.check(st)?;
+        Ok(ms.into_iter().zip(count).collect())
+    }
+}

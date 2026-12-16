@@ -1,8 +1,7 @@
 use crate::{commands, paths};
 use anyhow::{Result, bail};
 use clap::Parser;
-use std::time::Duration;
-use torsion_hw::{GpuInfo, HardwareProfile, Measurements};
+use torsion_hw::{GpuInfo, HardwareProfile, MeasureOptions, Measurements};
 
 #[derive(Parser)]
 pub struct Args {
@@ -80,12 +79,17 @@ fn print_measurements(m: &Measurements) {
     println!("Measured:");
     println!("  RAM copy: {}", gb_s(m.ram_copy_bytes_per_s));
     match &m.disk {
-        Some(d) => println!(
-            "  Disk: {} sequential, {} random ({})",
-            gb_s(d.seq_read_bytes_per_s),
-            gb_s(d.rand_read_bytes_per_s),
-            d.path.display()
-        ),
+        Some(d) => {
+            println!(
+                "  Disk: {} sequential, {} random ({})",
+                gb_s(d.seq_read_bytes_per_s),
+                gb_s(d.rand_read_bytes_per_s),
+                d.path.display()
+            );
+            if !d.direct {
+                println!("        (buffered read, page cache may inflate this)");
+            }
+        }
         None => match &m.disk_error {
             Some(why) => println!("  Disk: not measured ({why})"),
             None => println!("  Disk: not measured"),
@@ -136,20 +140,29 @@ fn print_profile(p: &HardwareProfile) {
 }
 
 pub fn run(args: Args) -> Result<()> {
-    let (mut profile, fixture) = commands::load_profile()?;
+    // Hardware needs only the models folder from the config, so a broken
+    // config file is a warning here, not an error.
+    let cfg = commands::load_config().unwrap_or_else(|e| {
+        eprintln!("warning: {e:#}; using the default models folder");
+        Default::default()
+    });
+    let models_dir = commands::models_dir(&cfg);
+    let (mut profile, fixture) = commands::load_profile(&models_dir)?;
     if args.measure {
         if fixture {
             bail!("--measure cannot be combined with TORSION_HW_PROFILE");
         }
-        let cfg = commands::load_config()?;
         let m = torsion_hw::load_or_measure(
             &paths::hw_cache_path(),
             &profile,
-            &commands::models_dir(&cfg),
+            &models_dir,
             true,
-            Duration::from_secs(2),
+            &MeasureOptions::default(),
         )?;
-        profile.measured = Some(m);
+        if let Some(w) = &m.cache_warning {
+            eprintln!("warning: {w}");
+        }
+        profile.measured = Some(m.measurements);
     }
     if args.json {
         println!("{}", serde_json::to_string_pretty(&profile)?);

@@ -6,6 +6,20 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 build = "build.rs"
+links = "torsion_native"
+
+[features]
+# Builds the torsion_cuda plugin (needs a CUDA 12.8+ toolkit). The main binary never links CUDA.
+cuda = []
+
+[dependencies]
+libloading = "0.8"
 
 [build-dependencies]
 cmake = "0.1"
+cc = "1"
+
+[dev-dependencies]
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"

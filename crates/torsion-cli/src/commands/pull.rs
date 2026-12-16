@@ -14,6 +14,20 @@ pub fn run(args: Args) -> Result<()> {
     let cfg = commands::load_config()?;
     let catalog = commands::load_catalog()?;
     let Some((_, quant)) = catalog.find(&args.spec) else {
+        if let Some((id, quant)) = args.spec.split_once(':')
+            && let Some(m) = catalog
+                .models
+                .iter()
+                .find(|m| m.id.eq_ignore_ascii_case(id.trim()))
+        {
+            let labels: Vec<&str> = m.quants.iter().map(|q| q.label.as_str()).collect();
+            bail!(
+                "model '{}' has no quant '{}'; available: {}",
+                m.id,
+                quant.trim(),
+                labels.join(", ")
+            );
+        }
         let known: Vec<String> = catalog
             .models
             .iter()
@@ -51,16 +65,23 @@ pub fn run(args: Args) -> Result<()> {
     let mut done = Vec::new();
     for f in &files {
         let bar = ProgressBar::new(f.size).with_style(style.clone());
-        bar.set_message(f.path.rsplit('/').next().unwrap_or(&f.path).to_string());
+        let name = f.path.rsplit('/').next().unwrap_or(&f.path).to_string();
+        bar.set_message(name.clone());
         let result = downloader.download(f, &dest, &mut |p| match p {
             Progress::Started {
                 total,
                 resumed_from,
             } => {
+                bar.set_message(name.clone());
                 bar.set_length(total);
                 bar.set_position(resumed_from);
             }
             Progress::Advanced { bytes } => bar.inc(bytes),
+            Progress::Rehashing { done, total } => {
+                bar.set_message("checking partial download");
+                bar.set_length(total);
+                bar.set_position(done);
+            }
             Progress::Verifying => bar.set_message("verifying"),
             Progress::Done => {}
         });

@@ -10,11 +10,19 @@ repository.workspace = true
 name = "torsion"
 path = "src/main.rs"
 
+[features]
+cuda = ["torsion-sys/cuda"]
+
 [dependencies]
 torsion-sys = { path = "../torsion-sys" }
 torsion-hw = { path = "../torsion-hw" }
 torsion-fetch = { path = "../torsion-fetch" }
 torsion-catalog = { path = "../torsion-catalog" }
+torsion-gguf = { path = "../torsion-gguf" }
+torsion-server = { path = "../torsion-server" }
+torsion-runtime = { path = "../torsion-runtime" }
+torsion-tokenizer = { path = "../torsion-tokenizer" }
+tokio = { version = "1", features = ["rt-multi-thread"] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

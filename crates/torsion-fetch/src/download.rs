@@ -14,8 +14,18 @@ const DEFAULT_ENDPOINT: &str = "https://huggingface.co";
 /// Download progress events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
-    Started { total: u64, resumed_from: u64 },
-    Advanced { bytes: u64 },
+    Started {
+        total: u64,
+        resumed_from: u64,
+    },
+    Advanced {
+        bytes: u64,
+    },
+    /// Re-reading an existing `.part` to hash it: `done` of `total` bytes.
+    Rehashing {
+        done: u64,
+        total: u64,
+    },
     Verifying,
     Done,
 }
@@ -30,6 +40,21 @@ pub struct Downloader {
     space_fn: SpaceFn,
 }
 
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The blocking reqwest client applies `timeout` to the wait for the response
+/// headers and to each individual body `read`, not to the whole transfer. So a
+/// dead peer fails within `read_timeout` while a multi-hour download of a
+/// healthy connection is never cut off.
+fn build_client(read_timeout: Duration) -> Result<Client, FetchError> {
+    Client::builder()
+        .timeout(Some(read_timeout))
+        .connect_timeout(Duration::from_secs(30))
+        .user_agent(concat!("torsion/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(net)
+}
+
 /// Bytes still to download for `file` under `dest_dir`: 0 when the finished
 /// file is already there, else its size minus the length of a `.part`.
 pub fn remaining_bytes(file: &HfFile, dest_dir: &Path) -> u64 {
@@ -38,7 +63,11 @@ pub fn remaining_bytes(file: &HfFile, dest_dir: &Path) -> u64 {
         return 0;
     }
     let part_len = fs::metadata(with_suffix(&dest, ".part")).map_or(0, |m| m.len());
-    file.size.saturating_sub(part_len)
+    // A part longer than the file is discarded by `download`: no progress.
+    if part_len > file.size {
+        return file.size;
+    }
+    file.size - part_len
 }
 
 /// Free bytes on the volume holding `dir`; `TORSION_DISK_FREE` (bytes) overrides it.
@@ -60,9 +89,7 @@ fn token_from_env() -> Option<String> {
     if let Some(t) = std::env::var("HF_TOKEN").ok().and_then(clean) {
         return Some(t);
     }
-    let home = std::env::var_os("HF_HOME")
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|h| h.join(".cache").join("huggingface")))?;
+    let home = crate::env::hf_home()?;
     fs::read_to_string(home.join("token")).ok().and_then(clean)
 }
 
@@ -77,6 +104,17 @@ fn check_segments(what: &str, value: &str) -> Result<(), FetchError> {
         }
         if seg.contains([':', '\\', '\0']) {
             return Err(bad("contains `:`, `\\` or NUL"));
+        }
+        if seg.ends_with(['.', ' ']) {
+            return Err(bad("ends with `.` or a space"));
+        }
+        let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
+        let digit = |p: &str| {
+            stem.strip_prefix(p)
+                .is_some_and(|d| matches!(d.as_bytes(), [b'1'..=b'9']))
+        };
+        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || digit("COM") || digit("LPT") {
+            return Err(bad("reserved device name"));
         }
         let mut comps = Path::new(seg).components();
         if !matches!(
@@ -139,16 +177,18 @@ pub(crate) fn redact_str(url: &str) -> String {
     }
 }
 
+/// Same scheme, host and port (the scheme's default port when none is given).
+pub(crate) fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
 impl Downloader {
     /// Endpoint from `HF_ENDPOINT` (default `https://huggingface.co`), token from
     /// `HF_TOKEN` or `<HF_HOME or ~/.cache/huggingface>/token`.
     pub fn new() -> Result<Self, FetchError> {
-        let client = Client::builder()
-            .timeout(None)
-            .connect_timeout(Duration::from_secs(30))
-            .user_agent(concat!("torsion/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(net)?;
+        let client = build_client(DEFAULT_READ_TIMEOUT)?;
         let endpoint = std::env::var("HF_ENDPOINT")
             .ok()
             .filter(|e| !e.trim().is_empty())
@@ -172,20 +212,32 @@ impl Downloader {
         self
     }
 
+    /// How long a response header or a single body read may stall before the
+    /// call fails with `Network` (default 60 s). The `.part` is kept.
+    pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
+        self.client = build_client(timeout).expect("the same client config built once already");
+        self
+    }
+
     pub fn with_space_fn(mut self, f: SpaceFn) -> Self {
         self.space_fn = f;
         self
     }
 
     /// Fail with `InsufficientSpace` unless the volume under `dest_dir` has room
-    /// for everything still to download in `files`, plus 1 GiB spare. Makes no
+    /// for everything still to download in `files`, plus 1 GiB spare (no spare
+    /// is asked for when nothing remains). Makes no
     /// request and creates nothing.
     pub fn check_space(&self, files: &[HfFile], dest_dir: &Path) -> Result<(), FetchError> {
-        let mut needed = SPARE;
+        let mut missing = 0u64;
         for f in files {
             check_hf_file(f)?;
-            needed = needed.saturating_add(remaining_bytes(f, dest_dir));
+            missing = missing.saturating_add(remaining_bytes(f, dest_dir));
         }
+        if missing == 0 {
+            return Ok(());
+        }
+        let needed = missing.saturating_add(SPARE);
         let existing = dest_dir
             .ancestors()
             .find(|a| a.is_dir())
@@ -201,13 +253,16 @@ impl Downloader {
         &self.endpoint
     }
 
-    /// A GET request; the bearer token is attached only when `url`'s host is the endpoint's host.
+    /// A GET request; the bearer token is attached only when `url` has the
+    /// endpoint's exact origin (scheme, host and port).
     pub(crate) fn get(&self, url: &str) -> RequestBuilder {
         let req = self.client.get(url);
         let Some(token) = &self.token else { return req };
-        let host = |u: &str| reqwest::Url::parse(u).ok()?.host_str().map(str::to_string);
-        match (host(url), host(&self.endpoint)) {
-            (Some(a), Some(b)) if a == b => req.bearer_auth(token),
+        match (
+            reqwest::Url::parse(url),
+            reqwest::Url::parse(&self.endpoint),
+        ) {
+            (Ok(a), Ok(b)) if same_origin(&a, &b) => req.bearer_auth(token),
             _ => req,
         }
     }
@@ -240,7 +295,45 @@ impl Downloader {
         }
         let parent = dest.parent().expect("dest has a parent");
         fs::create_dir_all(parent)?;
-        let part = with_suffix(&dest, ".part");
+
+        // A sidecar lock, never the `.part` itself: on Windows a lock on the
+        // part would block this call's own writes.
+        let lock_path = with_suffix(&dest, ".lock");
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Err(FetchError::Busy(dest)),
+            // A file system without locking (e.g. smbfs): go on unlocked.
+            Err(fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => {}
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        // Whoever held the lock may have finished the file while we were
+        // checking above.
+        if fs::metadata(&dest).is_ok_and(|m| m.is_file() && m.len() == file.size) {
+            drop(lock);
+            let _ = fs::remove_file(&lock_path);
+            return Ok(dest);
+        }
+        let result = self.download_locked(file, &dest, on);
+        drop(lock);
+        if result.is_ok() {
+            let _ = fs::remove_file(&lock_path);
+        }
+        result
+    }
+
+    fn download_locked(
+        &self,
+        file: &HfFile,
+        dest: &Path,
+        on: &mut dyn FnMut(Progress),
+    ) -> Result<PathBuf, FetchError> {
+        let parent = dest.parent().expect("dest has a parent");
+        let part = with_suffix(dest, ".part");
 
         let mut part_len = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
         if part_len > file.size {
@@ -248,10 +341,12 @@ impl Downloader {
             part_len = 0;
         }
 
-        let needed = (file.size - part_len).saturating_add(SPARE);
-        let available = (self.space_fn)(parent)?;
-        if available < needed {
-            return Err(FetchError::InsufficientSpace { needed, available });
+        if part_len < file.size {
+            let needed = (file.size - part_len).saturating_add(SPARE);
+            let available = (self.space_fn)(parent)?;
+            if available < needed {
+                return Err(FetchError::InsufficientSpace { needed, available });
+            }
         }
 
         let mut hasher = Sha256::new();
@@ -262,23 +357,38 @@ impl Downloader {
             // Hash the existing part before any request goes out, so the connection
             // is never left idle while a multi-GB part is read. A 200 discards it.
             if part_len > 0 {
-                hash_file(&part, &mut hasher)?;
+                hash_file(&part, &mut hasher, on)?;
             }
             let url = file.url(&self.endpoint);
-            let mut req = self.get(&url);
-            if part_len > 0 {
-                req = req.header("Range", format!("bytes={part_len}-"));
-            }
-            let resp = req.send().map_err(net_req)?;
-            let status = resp.status().as_u16();
-            let resume = match (part_len > 0, status) {
-                (true, 206) => true,
-                (_, 200) => false,
-                _ => {
-                    return Err(FetchError::Http {
-                        status,
-                        url: redact_url(resp.url()),
-                    });
+            let mut resume_from = part_len;
+            let (resp, resume) = loop {
+                let mut req = self.get(&url);
+                if resume_from > 0 {
+                    req = req.header("Range", format!("bytes={resume_from}-"));
+                }
+                let resp = req.send().map_err(net_req)?;
+                let status = resp.status().as_u16();
+                match (resume_from > 0, status) {
+                    (true, 206) => {
+                        let range = resp
+                            .headers()
+                            .get(reqwest::header::CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(parse_content_range);
+                        if range.is_some_and(|(s, t)| s == resume_from && t == file.size) {
+                            break (resp, true);
+                        }
+                        // The bytes are not the ones asked for: start over with a plain GET.
+                        hasher = Sha256::new();
+                        resume_from = 0;
+                    }
+                    (_, 200) => break (resp, false),
+                    _ => {
+                        return Err(FetchError::Http {
+                            status,
+                            url: redact_url(resp.url()),
+                        });
+                    }
                 }
             };
             let f = if resume {
@@ -300,7 +410,12 @@ impl Downloader {
             let mut resp = resp;
             let mut buf = vec![0u8; 256 * 1024];
             let result = loop {
-                match resp.read(&mut buf) {
+                // Never take more than the file's size; the hash then decides.
+                let want = (file.size - written).min(buf.len() as u64) as usize;
+                if want == 0 {
+                    break Ok(());
+                }
+                match resp.read(&mut buf[..want]) {
                     Ok(0) => break Ok(()),
                     Ok(n) => {
                         hasher.update(&buf[..n]);
@@ -309,9 +424,6 @@ impl Downloader {
                         }
                         written += n as u64;
                         on(Progress::Advanced { bytes: n as u64 });
-                        if written >= file.size {
-                            break Ok(());
-                        }
                     }
                     Err(e) => break Err(FetchError::Network(scrub_urls(&e.to_string()))),
                 }
@@ -331,7 +443,7 @@ impl Downloader {
             }
         } else {
             // The part is already complete; only verification is left.
-            hash_file(&part, &mut hasher)?;
+            hash_file(&part, &mut hasher, on)?;
             on(Progress::Started {
                 total: file.size,
                 resumed_from: part_len,
@@ -344,29 +456,47 @@ impl Downloader {
         if !actual.eq_ignore_ascii_case(&file.sha256) {
             let _ = fs::remove_file(&part);
             return Err(FetchError::HashMismatch {
-                path: dest,
+                path: dest.to_path_buf(),
                 expected: file.sha256.clone(),
                 actual,
             });
         }
         if dest.exists() {
-            fs::remove_file(&dest)?;
+            fs::remove_file(dest)?;
         }
-        fs::rename(&part, &dest)?;
+        fs::rename(&part, dest)?;
         on(Progress::Done);
-        Ok(dest)
+        Ok(dest.to_path_buf())
     }
 }
 
-fn hash_file(path: &Path, hasher: &mut Sha256) -> io::Result<()> {
+/// `bytes S-E/T` -> `(S, T)`; `None` when malformed (including an unknown total).
+fn parse_content_range(v: &str) -> Option<(u64, u64)> {
+    let (range, total) = v.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let (start, end): (u64, u64) = (start.trim().parse().ok()?, end.trim().parse().ok()?);
+    (start <= end).then_some((start, total.trim().parse().ok()?))
+}
+
+/// Hash `path` into `hasher`, reporting `Rehashing` every 64 MiB and at the end.
+fn hash_file(path: &Path, hasher: &mut Sha256, on: &mut dyn FnMut(Progress)) -> io::Result<()> {
+    const STEP: u64 = 64 << 20;
     let mut f = File::open(path)?;
+    let total = f.metadata()?.len();
     let mut buf = vec![0u8; 1 << 20];
+    let (mut done, mut reported) = (0u64, 0u64);
     loop {
         let n = f.read(&mut buf)?;
         if n == 0 {
+            on(Progress::Rehashing { done, total });
             return Ok(());
         }
         hasher.update(&buf[..n]);
+        done += n as u64;
+        if done - reported >= STEP {
+            reported = done;
+            on(Progress::Rehashing { done, total });
+        }
     }
 }
 
@@ -377,6 +507,24 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn has_auth(endpoint: &str, url: &str) -> bool {
+        let d = Downloader::new()
+            .unwrap()
+            .with_endpoint(endpoint)
+            .with_token(Some("tok".into()));
+        let req = d.get(url).build().unwrap();
+        req.headers().contains_key("authorization")
+    }
+
+    #[test]
+    fn token_is_sent_only_to_the_exact_origin() {
+        assert!(has_auth("https://h", "https://h/x"));
+        assert!(has_auth("https://h", "https://h:443/x"));
+        assert!(!has_auth("https://h", "http://h/x"));
+        assert!(!has_auth("https://h", "https://h:8443/x"));
+        assert!(!has_auth("https://h", "https://other/x"));
+    }
 
     #[test]
     fn disk_free_reports_free_space() {

@@ -19,6 +19,8 @@ pub enum GgufError {
     UnknownValueType(u32),
     #[error("invalid alignment {0}, must be a non-zero power of two")]
     BadAlignment(u64),
+    #[error("duplicate metadata key {0}")]
+    DuplicateKey(String),
     #[error("bad tensor: {0}")]
     BadTensor(String),
     #[error("bad split model: {0}")]

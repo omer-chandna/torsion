@@ -1,25 +1,41 @@
 //! The `torsion` subcommands and what they share.
 
+pub mod bench;
 pub mod config;
 pub mod hw;
 pub mod models;
 pub mod pull;
 pub mod recommend;
+pub mod serve;
 
 use crate::{config::Config, paths};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use torsion_catalog::Catalog;
+use torsion_fetch::env_path;
 use torsion_hw::HardwareProfile;
 
-fn env_path(key: &str) -> Option<PathBuf> {
-    std::env::var_os(key)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+/// Loads the config, warning on stderr about each key the file has that Torsion does not know.
+/// Every command calls this once, so each warning prints once.
+pub fn load_config() -> Result<Config> {
+    load_config_warning("ignored")
 }
 
-pub fn load_config() -> Result<Config> {
-    Config::load(&paths::config_path())
+/// Like [`load_config`] for a command that rewrites the file: unknown keys are
+/// not just ignored, they are dropped on save.
+pub fn load_config_for_save() -> Result<Config> {
+    load_config_warning("will be removed when the file is saved")
+}
+
+fn load_config_warning(fate: &str) -> Result<Config> {
+    let path = paths::config_path();
+    let cfg = Config::load(&path)?;
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        for key in crate::config::unknown_keys(&text) {
+            eprintln!("warning: {}: unknown key '{key}' {fate}", path.display());
+        }
+    }
+    Ok(cfg)
 }
 
 /// The folder downloaded models go to.
@@ -41,8 +57,9 @@ pub fn load_catalog() -> Result<Catalog> {
 /// The hardware profile and whether it came from the `TORSION_HW_PROFILE` file.
 ///
 /// A fixture is used as-is. A detected profile gets the cached measurements
-/// attached, if any; nothing is ever benchmarked here.
-pub fn load_profile() -> Result<(HardwareProfile, bool)> {
+/// attached when they were measured under `models_dir`; nothing is ever
+/// benchmarked here.
+pub fn load_profile(models_dir: &Path) -> Result<(HardwareProfile, bool)> {
     if let Some(p) = env_path("TORSION_HW_PROFILE") {
         let bytes = std::fs::read(&p)
             .with_context(|| format!("reading hardware profile {}", p.display()))?;
@@ -51,16 +68,6 @@ pub fn load_profile() -> Result<(HardwareProfile, bool)> {
         return Ok((profile, true));
     }
     let mut profile = torsion_hw::detect();
-    profile.measured = torsion_hw::load_cached(&paths::hw_cache_path(), &profile);
+    profile.measured = torsion_hw::load_cached(&paths::hw_cache_path(), &profile, models_dir);
     Ok((profile, false))
-}
-
-/// Free bytes on the volume that holds (or would hold) `dir`.
-pub fn disk_free_near(dir: &Path) -> Result<u64> {
-    let existing = dir
-        .ancestors()
-        .find(|a| a.is_dir())
-        .unwrap_or_else(|| Path::new("."));
-    torsion_fetch::disk_free(existing)
-        .with_context(|| format!("checking free disk space at {}", existing.display()))
 }

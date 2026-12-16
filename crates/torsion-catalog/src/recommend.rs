@@ -45,14 +45,21 @@ impl FromStr for FitFilter {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Filters {
-    /// `None` means any quant.
+    /// Exact quant (name or label); `None` means any quant.
     pub quant: Option<String>,
+    /// Lowest quant to include, by bits ordering. Quants Torsion cannot order never match a bound.
     pub min_quant: Option<String>,
+    /// Highest quant to include, by bits ordering.
     pub max_quant: Option<String>,
+    /// Which fit classes to show.
     pub fit: FitFilter,
+    /// Minimum estimated tokens per second; rows without an estimate are dropped.
     pub min_speed: Option<f64>,
+    /// Model family, case-insensitive.
     pub family: Option<String>,
+    /// License identifier, case-insensitive.
     pub license: Option<String>,
+    /// Minimum context in tokens; `doesn't fit` rows have context 0.
     pub min_ctx: Option<u64>,
 }
 
@@ -128,7 +135,9 @@ pub fn recommend(c: &Catalog, b: &Budget, f: &Filters) -> Vec<Recommendation> {
             if !f.fit.allows(fit) {
                 continue;
             }
-            let est = (fit != FitClass::DoesntFit).then(|| estimate_tok_s(m, q, &placement, b));
+            let est = (fit != FitClass::DoesntFit)
+                .then(|| estimate_tok_s(m, q, &placement, b))
+                .filter(|e| e.is_finite() && *e > 0.0);
             if f.min_speed.is_some_and(|s| est.is_none_or(|e| e < s))
                 || f.min_ctx.is_some_and(|c| context < c)
             {

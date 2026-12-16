@@ -1,0 +1,318 @@
+// CPU "toy" engine: a deterministic fake language model that implements the engine ABI, so CI can
+// test the FFI, the runtime and the server without a GPU.
+//
+//   vocab 64. The next token at position p is (31*t[p-1] + 7*t[p-2] + t[p-3] + p) % 64
+//   (tokens before position 0 count as 0).
+//   Its "MTP head" predicts that token, except when p % 5 == 4, where it predicts one more
+//   (mod 64): partial acceptance, deterministically.
+//   Fixed timings: first 3 ms (every round kind), chain step 2 ms, verify 20 + k ms.
+//   State is the token history, so a snapshot copies the history up to pos. Like a real engine's, a
+//   slot holds no KV cache: `kv` records the tokens whose KV entries the passes wrote, and restore
+//   and prefill(start > 0) refuse what qwen35 refuses when that record no longer matches.
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <vector>
+
+#include "error.h"
+
+namespace {
+
+constexpr int32_t kVocab = 64;
+constexpr int32_t kMaxCols = 16;
+constexpr int32_t kSlots = 8;
+constexpr int32_t kProfileKinds = 3;  // first, chain, verify
+
+}  // namespace
+
+struct torsion_engine {
+    int32_t max_seq = 0;
+    std::vector<int32_t> hist;  // committed tokens, positions [0, hist.size())
+    // kv[i]: the token a pass last wrote at position i (qwen35's KV record). A pass truncates it at its
+    // first column, so it outlives restores and keeps a round's rejected columns past the committed end.
+    std::vector<int32_t> kv;
+    int32_t pending = 0;        // columns written by `round` and not yet committed
+    bool restored = false;      // restore ran; prefill or forward must come before a round
+    std::array<std::vector<int32_t>, kSlots> slots;
+    std::array<bool, kSlots> used{};
+    std::array<float, kProfileKinds> prof_ms{};
+    std::array<int32_t, kProfileKinds> prof_n{};
+};
+
+namespace {
+
+int32_t tok(const std::vector<int32_t> &t, int64_t i) { return i >= 0 ? t[static_cast<size_t>(i)] : 0; }
+
+// Next token at position t.size(), given the tokens before it.
+int32_t next_token(const std::vector<int32_t> &t) {
+    const int64_t p = static_cast<int64_t>(t.size());
+    return static_cast<int32_t>((31 * tok(t, p - 1) + 7 * tok(t, p - 2) + tok(t, p - 3) + p) % kVocab);
+}
+
+// What the MTP head predicts for position t.size().
+int32_t mtp_token(const std::vector<int32_t> &t) {
+    const int32_t v = next_token(t);
+    return t.size() % 5 == 4 ? (v + 1) % kVocab : v;
+}
+
+bool token_ok(int32_t t) { return t >= 0 && t < kVocab; }
+
+torsion_status check_slot(int32_t slot) {
+    if (slot < 0 || slot >= kSlots)
+        return torsion_fail(TORSION_ERR_INVALID, "slot %d out of range (0..%d)", slot, kSlots - 1);
+    return TORSION_OK;
+}
+
+torsion_status check_max_seq(int32_t max_seq) {
+    if (max_seq < kMaxCols) return torsion_fail(TORSION_ERR_INVALID, "max_seq %d is below %d", max_seq, kMaxCols);
+    return TORSION_OK;
+}
+
+torsion_status toy_vram_bytes(const char *, int32_t max_seq, const int32_t *, uint64_t *out) {
+    if (out == nullptr) return torsion_fail(TORSION_ERR_INVALID, "out is NULL");
+    if (torsion_status s = check_max_seq(max_seq)) return s;
+    *out = static_cast<uint64_t>(max_seq) * sizeof(int32_t);
+    return TORSION_OK;
+}
+
+torsion_status toy_create(const char *, int32_t max_seq, const int32_t *, torsion_engine **out,
+                          torsion_model_info *info) {
+    return torsion_guard([&] {
+        if (out == nullptr || info == nullptr) return torsion_fail(TORSION_ERR_INVALID, "out or info is NULL");
+        if (torsion_status s = check_max_seq(max_seq)) return s;
+        auto *e = new torsion_engine;
+        e->max_seq = max_seq;
+        *out = e;
+        info->vocab = kVocab;
+        info->n_layers = 1;
+        info->d_model = 1;
+        info->max_seq = max_seq;
+        info->has_mtp = 1;
+        info->max_cols = kMaxCols;
+        info->n_snapshot_slots = kSlots;
+        info->vram_bytes = static_cast<uint64_t>(max_seq) * sizeof(int32_t);
+        return TORSION_OK;
+    });
+}
+
+void toy_destroy(torsion_engine *e) { delete e; }
+
+torsion_status toy_prefill(torsion_engine *e, const int32_t *tokens, int32_t n, int32_t start,
+                           const torsion_snap *snaps, int32_t n_snaps, int32_t *first, float *last_logits) {
+    return torsion_guard([&] {
+        if (e == nullptr || tokens == nullptr || first == nullptr || (n_snaps > 0 && snaps == nullptr))
+            return torsion_fail(TORSION_ERR_INVALID, "prefill: NULL argument");
+        if (n < 1 || n > e->max_seq) return torsion_fail(TORSION_ERR_INVALID, "prefill: n %d outside 1..%d", n, e->max_seq);
+        if (start < 0 || start >= n) return torsion_fail(TORSION_ERR_INVALID, "prefill: start %d outside 0..%d", start, n - 1);
+        if (start > 0 && e->pending != 0)
+            return torsion_fail(TORSION_ERR_INVALID, "prefill: the previous round has not been committed (call commit)");
+        if (start > 0 && static_cast<int32_t>(e->hist.size()) != start)
+            return torsion_fail(TORSION_ERR_INVALID, "prefill: start %d but the engine holds %zu tokens (restore a slot first)",
+                                start, e->hist.size());
+        if (start > 0 && !std::equal(tokens, tokens + start, e->kv.begin()))
+            return torsion_fail(TORSION_ERR_INVALID, "prefill: tokens [0, %d) differ from the sequence the engine holds", start);
+        for (int32_t i = 0; i < n; ++i)
+            if (!token_ok(tokens[i])) return torsion_fail(TORSION_ERR_INVALID, "prefill: token %d at %d outside the vocabulary", tokens[i], i);
+        for (int32_t i = 0; i < n_snaps; ++i) {
+            if (torsion_status s = check_slot(snaps[i].slot)) return s;
+            if (snaps[i].pos <= start || snaps[i].pos >= n)
+                return torsion_fail(TORSION_ERR_INVALID, "prefill: snapshot pos %d (slot %d) outside (%d, %d)",
+                                    snaps[i].pos, snaps[i].slot, start, n);
+            if (i > 0 && snaps[i].pos <= snaps[i - 1].pos)
+                return torsion_fail(TORSION_ERR_INVALID, "prefill: snapshot pos %d (slot %d) is not after pos %d",
+                                    snaps[i].pos, snaps[i].slot, snaps[i - 1].pos);
+        }
+        e->hist.assign(tokens, tokens + n);
+        e->kv.assign(tokens, tokens + n);
+        e->pending = 0;
+        e->restored = false;
+        for (int32_t i = 0; i < n_snaps; ++i) {
+            e->slots[snaps[i].slot].assign(tokens, tokens + snaps[i].pos);
+            e->used[snaps[i].slot] = true;
+        }
+        const int32_t next = next_token(e->hist);
+        *first = next;
+        if (last_logits != nullptr) {
+            std::memset(last_logits, 0, sizeof(float) * kVocab);
+            last_logits[next] = 1.0f;
+        }
+        return TORSION_OK;
+    });
+}
+
+torsion_status toy_forward(torsion_engine *e, const int32_t *tokens, int32_t n, int32_t pos, int32_t *argmax) {
+    return torsion_guard([&] {
+        if (e == nullptr || tokens == nullptr || argmax == nullptr) return torsion_fail(TORSION_ERR_INVALID, "forward: NULL argument");
+        if (e->pending != 0)
+            return torsion_fail(TORSION_ERR_INVALID, "forward: the previous round has not been committed (call commit)");
+        if (n < 1 || n > kMaxCols) return torsion_fail(TORSION_ERR_INVALID, "forward: n %d outside 1..%d", n, kMaxCols);
+        if (pos != static_cast<int32_t>(e->hist.size()))
+            return torsion_fail(TORSION_ERR_INVALID, "forward: pos %d is not the committed end %zu (restore a slot to go back)",
+                                pos, e->hist.size());
+        if (pos + n > e->max_seq) return torsion_fail(TORSION_ERR_INVALID, "forward: pos %d + n %d exceeds max_seq %d", pos, n, e->max_seq);
+        for (int32_t i = 0; i < n; ++i)
+            if (!token_ok(tokens[i])) return torsion_fail(TORSION_ERR_INVALID, "forward: token %d outside the vocabulary", tokens[i]);
+        e->kv.resize(e->hist.size());
+        for (int32_t i = 0; i < n; ++i) {
+            e->hist.push_back(tokens[i]);
+            e->kv.push_back(tokens[i]);
+            argmax[i] = next_token(e->hist);
+        }
+        e->restored = false;
+        return TORSION_OK;
+    });
+}
+
+torsion_status toy_round(torsion_engine *e, const torsion_round_in *in, torsion_round_out *out) {
+    return torsion_guard([&] {
+        if (e == nullptr || in == nullptr || out == nullptr) return torsion_fail(TORSION_ERR_INVALID, "round: NULL argument");
+        if (e->pending != 0)
+            return torsion_fail(TORSION_ERR_INVALID, "round: the previous round has not been committed (call commit)");
+        if (e->hist.empty()) return torsion_fail(TORSION_ERR_INVALID, "round: no prefill yet");
+        if (e->restored)
+            return torsion_fail(TORSION_ERR_INVALID,
+                                "round: the engine was just restored; call prefill (start = %zu) or forward first",
+                                e->hist.size());
+        if (in->kind < TORSION_ROUND_MTP || in->kind > TORSION_ROUND_LOOKUP_GATED)
+            return torsion_fail(TORSION_ERR_INVALID, "round: unknown kind %d", in->kind);
+        if (in->k < 0 || in->k >= kMaxCols || in->k_mtp < 0 || in->k_mtp >= kMaxCols)
+            return torsion_fail(TORSION_ERR_INVALID, "round: k %d / k_mtp %d outside 0..%d", in->k, in->k_mtp, kMaxCols - 1);
+        if (!token_ok(in->g)) return torsion_fail(TORSION_ERR_INVALID, "round: g %d outside the vocabulary", in->g);
+        const bool uses_lookup = in->kind != TORSION_ROUND_MTP;
+        if (in->kind == TORSION_ROUND_LOOKUP_GATED && (in->k <= 0 || in->k_mtp <= 0))
+            return torsion_fail(TORSION_ERR_INVALID, "round: LOOKUP_GATED needs k > 0 and k_mtp > 0 (got k %d, k_mtp %d); use LOOKUP",
+                                in->k, in->k_mtp);
+        if (uses_lookup && in->k > 0) {
+            if (in->lookup == nullptr) return torsion_fail(TORSION_ERR_INVALID, "round: lookup is NULL with k %d", in->k);
+            for (int32_t i = 0; i < in->k; ++i)
+                if (!token_ok(in->lookup[i])) return torsion_fail(TORSION_ERR_INVALID, "round: lookup token %d outside the vocabulary", in->lookup[i]);
+        }
+
+        std::vector<int32_t> h = e->hist;
+        h.push_back(in->g);  // column 0 (position hist.size())
+
+        // Draft: from lookup, or a chain from the MTP head.
+        int32_t k = 0;
+        int32_t gate_rejected = 0;
+        std::vector<int32_t> drafts;
+        bool from_lookup = in->kind == TORSION_ROUND_LOOKUP;
+        if (in->kind == TORSION_ROUND_LOOKUP_GATED) {
+            if (mtp_token(h) == in->lookup[0]) {
+                from_lookup = true;
+            } else {
+                gate_rejected = 1;
+            }
+        }
+        if (from_lookup) {
+            drafts.assign(in->lookup, in->lookup + in->k);
+        } else {
+            std::vector<int32_t> c = h;
+            for (int32_t i = 0; i < in->k_mtp; ++i) {
+                const int32_t d = mtp_token(c);
+                drafts.push_back(d);
+                c.push_back(d);
+            }
+        }
+        k = static_cast<int32_t>(drafts.size());
+        if (static_cast<int64_t>(e->hist.size()) + k + 1 > e->max_seq)
+            return torsion_fail(TORSION_ERR_INVALID, "round: %zu tokens + %d columns exceed max_seq %d", e->hist.size(), k + 1, e->max_seq);
+
+        out->k = k;
+        out->gate_rejected = gate_rejected;
+        std::memset(out->target, 0, sizeof out->target);
+        std::memset(out->draft, 0, sizeof out->draft);
+        out->draft[0] = in->g;
+        for (int32_t i = 0; i < k; ++i) out->draft[i + 1] = drafts[i];
+        // Verify: column i holds draft[i]; target[i] is the argmax after it.
+        for (int32_t i = 0; i <= k; ++i) {
+            if (i > 0) h.push_back(out->draft[i]);
+            out->target[i] = next_token(h);
+        }
+        out->first_ms = 3.0f;  // the MTP fill pass runs on every round
+        const int32_t chain = (!from_lookup && in->k_mtp > 1) ? in->k_mtp - 1 : 0;
+        out->chain_ms = 2.0f * static_cast<float>(chain);
+        out->verify_ms = 20.0f + static_cast<float>(k);
+
+        e->kv.resize(e->hist.size());
+        e->kv.insert(e->kv.end(), out->draft, out->draft + k + 1);
+        e->hist = std::move(h);
+        e->pending = k + 1;
+        e->prof_ms[0] += out->first_ms;
+        e->prof_ms[1] += out->chain_ms;
+        e->prof_ms[2] += out->verify_ms;
+        e->prof_n[0] += 1;
+        e->prof_n[1] += chain;
+        e->prof_n[2] += 1;
+        return TORSION_OK;
+    });
+}
+
+torsion_status toy_commit(torsion_engine *e, int32_t n) {
+    if (e == nullptr) return torsion_fail(TORSION_ERR_INVALID, "commit: NULL engine");
+    if (e->pending == 0) return torsion_fail(TORSION_ERR_INVALID, "commit: no round to commit");
+    if (n < 1 || n > e->pending) return torsion_fail(TORSION_ERR_INVALID, "commit: %d outside 1..%d", n, e->pending);
+    e->hist.resize(e->hist.size() - static_cast<size_t>(e->pending - n));
+    e->pending = 0;
+    return TORSION_OK;
+}
+
+torsion_status toy_snapshot(torsion_engine *e, int32_t slot) {
+    return torsion_guard([&] {
+        if (e == nullptr) return torsion_fail(TORSION_ERR_INVALID, "snapshot: NULL engine");
+        if (torsion_status s = check_slot(slot)) return s;
+        if (e->pending != 0) return torsion_fail(TORSION_ERR_INVALID, "snapshot: the previous round has not been committed (call commit)");
+        e->slots[slot] = e->hist;
+        e->used[slot] = true;
+        return TORSION_OK;
+    });
+}
+
+torsion_status toy_restore(torsion_engine *e, int32_t slot) {
+    return torsion_guard([&] {
+        if (e == nullptr) return torsion_fail(TORSION_ERR_INVALID, "restore: NULL engine");
+        if (torsion_status s = check_slot(slot)) return s;
+        if (!e->used[slot]) return torsion_fail(TORSION_ERR_INVALID, "restore: slot %d is empty", slot);
+        const std::vector<int32_t> &pre = e->slots[slot];
+        if (e->kv.size() < pre.size() || !std::equal(pre.begin(), pre.end(), e->kv.begin()))
+            return torsion_fail(TORSION_ERR_INVALID,
+                                "restore: the KV cache no longer holds the %zu tokens of slot %d (prefill them again)",
+                                pre.size(), slot);
+        e->hist = pre;
+        e->pending = 0;
+        e->restored = true;
+        return TORSION_OK;
+    });
+}
+
+torsion_status toy_drop_slot(torsion_engine *e, int32_t slot) {
+    if (e == nullptr) return torsion_fail(TORSION_ERR_INVALID, "drop_slot: NULL engine");
+    if (torsion_status s = check_slot(slot)) return s;
+    e->slots[slot].clear();
+    e->used[slot] = false;
+    return TORSION_OK;
+}
+
+torsion_status toy_profile(torsion_engine *e, float *ms, int32_t *count, int32_t n_kinds) {
+    if (e == nullptr || ms == nullptr || count == nullptr || n_kinds < 0)
+        return torsion_fail(TORSION_ERR_INVALID, "profile: bad argument");
+    for (int32_t i = 0; i < n_kinds; ++i) {
+        ms[i] = i < kProfileKinds ? e->prof_ms[i] : 0.0f;
+        count[i] = i < kProfileKinds ? e->prof_n[i] : 0;
+    }
+    return TORSION_OK;
+}
+
+const char *const kArchitectures[] = {"toy"};
+
+}  // namespace
+
+const torsion_engine_desc &torsion_toy_engine_desc() {
+    static const torsion_engine_desc desc = {
+        "toy",           "cpu",       kArchitectures, 1,
+        0,               nullptr,     0,              toy_vram_bytes,
+        toy_create,      toy_destroy, toy_prefill,    toy_forward,
+        toy_round,       toy_commit,  toy_snapshot,   toy_restore,
+        toy_drop_slot,   toy_profile,
+    };
+    return desc;
+}

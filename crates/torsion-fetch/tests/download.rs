@@ -3,6 +3,7 @@ mod support;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::time::{Duration, Instant};
 use support::{FileOpts, Server, file_server, pattern, respond_json, respond_redirect};
 use torsion_fetch::{Downloader, FetchError, HfFile, Progress, read_remote_header};
 use torsion_gguf::Value;
@@ -309,12 +310,10 @@ fn token_is_not_forwarded_to_another_host_on_redirect() {
     let data = pattern(4096);
     let b = file_server(data.clone(), FileOpts::default());
     let b_url = b.url();
-    let a_data = data.clone();
     let a = Server::start(move |req, logged| {
         if logged.path.contains("/resolve/") {
             respond_redirect(req, &format!("{b_url}/blob"));
         } else {
-            let _ = &a_data;
             respond_json(req, "[]");
         }
     });
@@ -527,4 +526,439 @@ fn check_space_counts_only_what_is_still_missing() {
         matches!(err, FetchError::InsufficientSpace { .. }),
         "{err:?}"
     );
+}
+
+fn ranged_hdr(name: &str, value: &str) -> tiny_http::Header {
+    tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
+}
+
+/// Yields 1 KiB, then blocks (polling `release`) while the headers promised more.
+struct Stalling {
+    sent: bool,
+    release: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl io::Read for Stalling {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::sync::atomic::Ordering;
+        if !self.sent {
+            self.sent = true;
+            let n = buf.len().min(1024);
+            buf[..n].fill(7);
+            return Ok(n);
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until && !self.release.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err(io::Error::new(io::ErrorKind::BrokenPipe, "stall over"))
+    }
+}
+
+#[test]
+fn stalled_server_times_out_and_keeps_the_part() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let release = Arc::new(AtomicBool::new(false));
+    let r = release.clone();
+    let server = Server::start(move |req, _| {
+        let body = Stalling {
+            sent: false,
+            release: r.clone(),
+        };
+        let _ = req.respond(
+            tiny_http::Response::new(tiny_http::StatusCode(200), vec![], body, Some(MIB), None)
+                .with_chunked_threshold(usize::MAX),
+        );
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let data = pattern(MIB);
+    let start = Instant::now();
+    let err = dl(&server.url())
+        .with_read_timeout(Duration::from_secs(1))
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap_err();
+    let took = start.elapsed();
+    release.store(true, Ordering::SeqCst);
+    assert!(matches!(err, FetchError::Network(_)), "{err:?}");
+    assert!(took < Duration::from_secs(4), "took {took:?}");
+    assert_eq!(fs::metadata(part_of(tmp.path())).unwrap().len(), 1024);
+}
+
+/// Serves `data` in 64 KiB pieces, one every 200 ms; always finishes by itself.
+struct Trickle {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+impl io::Read for Trickle {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.data.len() {
+            return Ok(0);
+        }
+        if self.pos > 0 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let n = buf.len().min(64 * 1024).min(self.data.len() - self.pos);
+        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn slow_but_alive_server_is_not_cut_off() {
+    let data = pattern(11 * 64 * 1024); // ~2 s of trickle, > 3x the timeout
+    let body = data.clone();
+    let server = Server::start(move |req, _| {
+        let len = body.len();
+        let trickle = Trickle {
+            data: body.clone(),
+            pos: 0,
+        };
+        let _ = req.respond(
+            tiny_http::Response::new(tiny_http::StatusCode(200), vec![], trickle, Some(len), None)
+                .with_chunked_threshold(usize::MAX),
+        );
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let start = Instant::now();
+    let path = dl(&server.url())
+        .with_read_timeout(Duration::from_millis(500))
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap();
+    assert!(start.elapsed() > Duration::from_millis(1500));
+    assert_eq!(fs::read(path).unwrap(), data);
+}
+
+/// Answers a Range request with 206 and the whole file under the given
+/// `Content-Range`; answers a plain GET with 200 and the whole file.
+fn lying_range_server(data: Vec<u8>, content_range: String) -> Server {
+    Server::start(move |req, logged| {
+        let body = data.clone();
+        let len = body.len();
+        let (status, headers) = if logged.range.is_some() {
+            (206, vec![ranged_hdr("Content-Range", &content_range)])
+        } else {
+            (200, vec![])
+        };
+        let _ = req.respond(
+            tiny_http::Response::new(
+                tiny_http::StatusCode(status),
+                headers,
+                io::Cursor::new(body),
+                Some(len),
+                None,
+            )
+            .with_chunked_threshold(usize::MAX),
+        );
+    })
+}
+
+fn seed_part(dir: &Path, bytes: &[u8]) {
+    fs::create_dir_all(part_of(dir).parent().unwrap()).unwrap();
+    fs::write(part_of(dir), bytes).unwrap();
+}
+
+#[test]
+fn resume_with_wrong_content_range_restarts() {
+    let data = pattern(MIB);
+    let n = data.len();
+    let server = lying_range_server(data.clone(), format!("bytes 0-{}/{n}", n - 1));
+    let tmp = tempfile::tempdir().unwrap();
+    seed_part(tmp.path(), &data[..1000]);
+    let out = dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap();
+    assert_eq!(fs::read(out).unwrap(), data);
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 2, "{reqs:?}");
+    assert!(reqs[0].range.is_some() && reqs[1].range.is_none());
+}
+
+#[test]
+fn malformed_content_range_restarts() {
+    let data = pattern(MIB);
+    let server = lying_range_server(data.clone(), "garbage".into());
+    let tmp = tempfile::tempdir().unwrap();
+    seed_part(tmp.path(), &data[..1000]);
+    let out = dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap();
+    assert_eq!(fs::read(out).unwrap(), data);
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[test]
+fn wrong_total_in_content_range_restarts() {
+    let data = pattern(MIB);
+    let n = data.len();
+    let server = lying_range_server(data.clone(), format!("bytes 1000-{}/{}", n - 1, n + 5));
+    let tmp = tempfile::tempdir().unwrap();
+    seed_part(tmp.path(), &data[..1000]);
+    let out = dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap();
+    assert_eq!(fs::read(out).unwrap(), data);
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[test]
+fn oversized_body_is_cut_at_size() {
+    let data = pattern(MIB);
+    let mut served = data.clone();
+    served.extend(std::iter::repeat_n(0xAB, 100));
+    let server = file_server(served, FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let out = dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap();
+    assert_eq!(fs::metadata(&out).unwrap().len(), data.len() as u64);
+    assert_eq!(fs::read(out).unwrap(), data);
+}
+
+#[test]
+fn rehash_reports_progress() {
+    let data = pattern(4 * MIB);
+    let server = file_server(data.clone(), FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    seed_part(tmp.path(), &data[..3 * MIB]);
+    let mut events = Vec::new();
+    dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |p| events.push(p))
+        .unwrap();
+    let first_rehash = events
+        .iter()
+        .position(|e| matches!(e, Progress::Rehashing { .. }))
+        .expect("a Rehashing event");
+    let started = events
+        .iter()
+        .position(|e| matches!(e, Progress::Started { .. }))
+        .unwrap();
+    assert!(first_rehash < started);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Progress::Rehashing { done, total } if *done == 3 * MIB as u64 && *total == 3 * MIB as u64
+    )));
+}
+
+#[test]
+fn concurrent_download_of_the_same_file_is_refused() {
+    let data = pattern(MIB);
+    let server = file_server(data.clone(), FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = dest_of(tmp.path());
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let lock_path = format!("{}.lock", dest.display());
+    let held = fs::File::create(&lock_path).unwrap();
+    held.try_lock().unwrap();
+    let err = dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap_err();
+    assert!(matches!(err, FetchError::Busy(_)), "{err:?}");
+    assert!(err.to_string().contains("another torsion pull"), "{err}");
+    assert_eq!(server.requests().len(), 0);
+    drop(held);
+    // Once the other holder is gone the download goes through and cleans up.
+    dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap();
+    assert!(!Path::new(&lock_path).exists());
+}
+
+#[test]
+fn check_space_needs_no_spare_when_nothing_remains() {
+    let data = pattern(MIB);
+    let tmp = tempfile::tempdir().unwrap();
+    let f = hf_file(&data);
+    fs::create_dir_all(dest_of(tmp.path()).parent().unwrap()).unwrap();
+    fs::write(dest_of(tmp.path()), &data).unwrap();
+    let d = dl("http://127.0.0.1:1").with_space_fn(|_| Ok(0));
+    d.check_space(std::slice::from_ref(&f), tmp.path()).unwrap();
+}
+
+#[test]
+fn remaining_bytes_ignores_an_oversized_part() {
+    let data = pattern(MIB);
+    let tmp = tempfile::tempdir().unwrap();
+    seed_part(tmp.path(), &pattern(MIB + 10));
+    assert_eq!(
+        torsion_fetch::remaining_bytes(&hf_file(&data), tmp.path()),
+        data.len() as u64
+    );
+}
+
+#[test]
+fn oversized_part_is_discarded() {
+    let data = pattern(MIB);
+    let server = file_server(data.clone(), FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    seed_part(tmp.path(), &pattern(MIB + 500));
+    let out = dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap();
+    assert_eq!(fs::read(out).unwrap(), data);
+    assert!(server.requests()[0].range.is_none());
+}
+
+#[test]
+fn complete_part_is_verified_without_a_request() {
+    let data = pattern(MIB);
+    let server = file_server(data.clone(), FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    seed_part(tmp.path(), &data);
+    let out = dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap();
+    assert_eq!(fs::read(out).unwrap(), data);
+    assert_eq!(server.requests().len(), 0);
+}
+
+#[test]
+fn complete_part_with_bad_hash_is_deleted() {
+    let data = pattern(MIB);
+    let server = file_server(data.clone(), FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    seed_part(tmp.path(), &data);
+    let mut file = hf_file(&data);
+    file.sha256 = "0".repeat(64);
+    let err = dl(&server.url())
+        .download(&file, tmp.path(), &mut |_| {})
+        .unwrap_err();
+    assert!(matches!(err, FetchError::HashMismatch { .. }), "{err:?}");
+    assert!(!part_of(tmp.path()).exists());
+    assert_eq!(server.requests().len(), 0);
+}
+
+#[test]
+fn range_not_satisfiable_is_reported() {
+    let server = Server::start(|req, _| {
+        let _ = req.respond(tiny_http::Response::from_string("").with_status_code(416));
+    });
+    let data = pattern(MIB);
+    let tmp = tempfile::tempdir().unwrap();
+    seed_part(tmp.path(), &data[..1000]);
+    let err = dl(&server.url())
+        .download(&hf_file(&data), tmp.path(), &mut |_| {})
+        .unwrap_err();
+    assert!(
+        matches!(err, FetchError::Http { status: 416, .. }),
+        "{err:?}"
+    );
+    assert_eq!(fs::metadata(part_of(tmp.path())).unwrap().len(), 1000);
+}
+
+fn auth_probe(token_endpoint: &str, url: &str) {
+    let d = Downloader::new()
+        .unwrap()
+        .with_endpoint(token_endpoint)
+        .with_token(Some("tok".into()));
+    let _ = read_remote_header(&d, url);
+}
+
+#[test]
+fn token_needs_the_same_scheme_and_port() {
+    let a = Server::start(|req, _| respond_json(req, "[]"));
+    let b = Server::start(|req, _| respond_json(req, "[]"));
+    auth_probe(&a.url(), &format!("{}/x", b.url()));
+    auth_probe(&a.url(), &format!("{}/x", a.url()));
+    assert_eq!(b.requests()[0].auth, None, "other port");
+    assert_eq!(a.requests()[0].auth.as_deref(), Some("Bearer tok"));
+}
+#[test]
+fn paths_are_percent_encoded() {
+    let data = pattern(512);
+    let server = file_server(data.clone(), FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let mut f = hf_file(&data);
+    f.path = "dir/a b#c.gguf".into();
+    f.revision = "refs/pr/1".into();
+    dl(&server.url())
+        .download(&f, tmp.path(), &mut |_| {})
+        .unwrap();
+    assert_eq!(
+        server.requests()[0].path,
+        "/acme/model-GGUF/resolve/refs%2Fpr%2F1/dir/a%20b%23c.gguf"
+    );
+}
+#[test]
+fn hf_tree_follows_next_links() {
+    let entry = |n: &str| format!(r#"{{"path":"{n}","lfs":{{"oid":"aa","size":1}}}}"#);
+    let (p1, p2) = (
+        format!("[{}]", entry("a.gguf")),
+        format!("[{}]", entry("b.gguf")),
+    );
+    let base = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let b2 = base.clone();
+    let server = Server::start(move |req, logged| {
+        let origin = b2.lock().unwrap().clone();
+        let (body, link) = if logged.path.contains("cursor=2") {
+            (p2.clone(), None)
+        } else {
+            (
+                p1.clone(),
+                Some(format!(
+                    "<{origin}/api/models/acme/m/tree/r/?cursor=2>; rel=\"next\""
+                )),
+            )
+        };
+        let mut resp = tiny_http::Response::from_string(body)
+            .with_header(ranged_hdr("Content-Type", "application/json"));
+        if let Some(l) = link {
+            resp = resp.with_header(ranged_hdr("Link", &l));
+        }
+        let _ = req.respond(resp);
+    });
+    *base.lock().unwrap() = server.url();
+    let files = dl(&server.url()).hf_tree("acme/m", "r", "").unwrap();
+    let names: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(names, ["a.gguf", "b.gguf"]);
+
+    // A next link to another origin is not followed.
+    let other = Server::start(|req, _| respond_json(req, "[]"));
+    let o = other.url();
+    let first = Server::start(move |req, _| {
+        let _ = req.respond(
+            tiny_http::Response::from_string(format!(
+                "[{}]",
+                r#"{"path":"a.gguf","lfs":{"oid":"aa","size":1}}"#
+            ))
+            .with_header(ranged_hdr("Content-Type", "application/json"))
+            .with_header(ranged_hdr(
+                "Link",
+                &format!("<{o}/next?cursor=9>; rel=\"next\""),
+            )),
+        );
+    });
+    let files = dl(&first.url()).hf_tree("acme/m", "r", "").unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(other.requests().is_empty());
+}
+#[test]
+fn windows_device_names_and_trailing_dots_are_rejected() {
+    let data = pattern(256);
+    let server = file_server(data.clone(), FileOpts::default());
+    let tmp = tempfile::tempdir().unwrap();
+    for p in [
+        "CON",
+        "nul.gguf",
+        "com1.txt",
+        "lpt9",
+        "a./b",
+        "x ",
+        "dir/Aux.bin",
+    ] {
+        let mut f = hf_file(&data);
+        f.path = p.into();
+        let err = dl(&server.url())
+            .download(&f, tmp.path(), &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(err, FetchError::UnsafePath(_)), "{p:?}: {err:?}");
+    }
+    for p in ["console.gguf", "a.b/c"] {
+        let mut f = hf_file(&data);
+        f.path = p.into();
+        let r = dl(&server.url()).download(&f, tmp.path(), &mut |_| {});
+        assert!(!matches!(r, Err(FetchError::UnsafePath(_))), "{p:?}");
+    }
 }

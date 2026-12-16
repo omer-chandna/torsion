@@ -1,17 +1,27 @@
 r"""Regenerate qwen35_tricky.json and qwen35_render.json from qwen-coder-kernel.
 
-Needs qwen-coder-kernel (commit 8461273) on sys.path: C:\Users\OmerC\qwen-coder-kernel, or set ADAKERNEL_DIR.
+Needs a qwen-coder-kernel checkout at commit 8461273: set QCK_DIR (or ADAKERNEL_DIR) to it.
 Model: TORSION_QWEN35_GGUF, defaulting to adakernel's DEFAULT_MODEL.
-Run from the repository root:
-    C:\Python314\python crates/torsion-tokenizer/tests/data/gen_qwen35_tables.py crates/torsion-tokenizer/tests/data
+Run from the repository root, with Python 3.14 as `python` on PATH:
+    python crates/torsion-tokenizer/tests/data/gen_qwen35_tables.py crates/torsion-tokenizer/tests/data
 """
 import json, os, sys
-sys.path.insert(0, os.environ.get("ADAKERNEL_DIR", r"C:\Users\OmerC\qwen-coder-kernel"))
+
+if len(sys.argv) != 2:
+    sys.exit("usage: python gen_qwen35_tables.py <output folder, normally crates/torsion-tokenizer/tests/data>")
+qck = os.environ.get("QCK_DIR") or os.environ.get("ADAKERNEL_DIR")
+if not qck:
+    sys.exit("set QCK_DIR (or ADAKERNEL_DIR) to a qwen-coder-kernel checkout at commit 8461273")
+if not os.path.isdir(os.path.join(qck, "adakernel")):
+    sys.exit(f"QCK_DIR={qck} has no adakernel package; point it at a qwen-coder-kernel checkout")
+sys.path.insert(0, qck)
 from adakernel.serve import ChatFormat, DEFAULT_MODEL
 model = os.environ.get("TORSION_QWEN35_GGUF", str(DEFAULT_MODEL))
+if not os.path.isfile(model):
+    sys.exit(f"model {model} not found; set TORSION_QWEN35_GGUF to the Qwen3.8 9B GGUF")
 fmt = ChatFormat(model)
 out_dir = sys.argv[1]
-CMD = ("from the repository root: C:\\Python314\\python crates/torsion-tokenizer/tests/data/gen_qwen35_tables.py "
+CMD = ("from the repository root: python crates/torsion-tokenizer/tests/data/gen_qwen35_tables.py "
        "crates/torsion-tokenizer/tests/data (python 3.14, qwen-coder-kernel at 8461273)")
 
 strings = [

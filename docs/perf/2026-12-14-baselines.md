@@ -38,8 +38,8 @@ Before Torsion generates a token, these are the numbers it is measured against:
 
 ## Qwen3.8 9B Q4_K_M (`qwen35`): the target for the M2 port
 
-Model: Ollama `eriktonon/qwen3.8-uncensored:9b`, blob `sha256-c7f6915f…3408` (5.78 GB). Both engines received the
-same prompt token ids. The counts below are identical, and the ids are frozen in
+Model: Qwen3.8 9B Q4_K_M (a fine-tune with the same architecture and quantization), GGUF sha256 `c7f6915f1d9c…`
+(5.78 GB). Both engines received the same prompt token ids. The counts below are identical, and the ids are frozen in
 `bench/data/qwen38_9b_reference.json` together with qwen-coder-kernel's 256 greedy tokens per task and its logits
 hash.
 

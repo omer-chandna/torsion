@@ -1,5 +1,5 @@
 {
- "comment": "Frozen from adakernel.qwen_tokenizer.QwenTokenizer.encode (special=True). Generated with: from the repository root: C:\\Python314\\python crates/torsion-tokenizer/tests/data/gen_qwen35_tables.py crates/torsion-tokenizer/tests/data (python 3.14, qwen-coder-kernel at 8461273)",
+ "comment": "Frozen from adakernel.qwen_tokenizer.QwenTokenizer.encode (special=True). Generated with: from the repository root: python crates/torsion-tokenizer/tests/data/gen_qwen35_tables.py crates/torsion-tokenizer/tests/data (python 3.14, qwen-coder-kernel at 8461273)",
  "cases": [
   {
    "text": "",

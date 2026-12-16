@@ -61,7 +61,10 @@ enum { TORSION_ROUND_MTP = 0, TORSION_ROUND_LOOKUP = 1, TORSION_ROUND_LOOKUP_GAT
 
 /* Threads: engines have no thread affinity. Every entry point may be called from any thread, one
  * thread at a time per engine instance. Descriptor functions (vram_bytes, create) may be called
- * from any thread. A CUDA engine must make its device current at the start of each call. */
+ * from any thread. A CUDA engine must make its device current at the start of each call.
+ * An engine type may limit how many instances live at once: qwen35 allows one live instance per
+ * process at a time (it captures CUDA graphs in global capture mode, which another instance's CUDA
+ * calls would break), so destroy one before creating the next. */
 
 /* One speculative round. It runs at the committed end of the sequence (there is no pos: going
  * back means restore).

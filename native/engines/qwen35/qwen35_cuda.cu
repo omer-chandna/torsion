@@ -63,6 +63,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1759,28 +1760,26 @@ Act act_aq(const Bufs& b) { return b.pf ? Act{nullptr, nullptr, b.a16} : Act{b.a
 Act act_fq(const Bufs& b) { return b.pf ? Act{nullptr, nullptr, b.a16} : Act{b.fq, b.fd, nullptr}; }
 
 // Pipelined int8 GEMM for one Q4_K / Q6_K matrix. BN tokens per block, S cp.async stages, MB blocks per SM; the
-// shared-memory limit is raised on first use of each instantiation.
+// shared-memory limit is raised on first use of each instantiation (std::call_once: engines may run on any thread).
 template <int BN, int S, int MB>
 void mmq_launch(const QMat& W, const int8_t* xq, const float* xd, const float* xsd, float* y, int T, int ldy,
                 int nsplit, cudaStream_t s) {
     using namespace akd::qgemm;
-    constexpr int S6 = S > 2 ? 2 : S;  // Q6_K's 176-byte weight rows: 3 stages of 64 tokens would exceed 99 KB
+    static constexpr int S6 = S > 2 ? 2 : S;  // Q6_K's 176-byte weight rows: 3 stages of 64 tokens would exceed 99 KB
     const dim3 g((T + BN - 1) / BN, (W.rows + BM - 1) / BM, nsplit);
     if (W.type == 1) {
-        static bool init = false;
-        if (!init) {
+        static std::once_flag once;
+        std::call_once(once, [] {
             cudaFuncSetAttribute(reinterpret_cast<const void*>(k_mmq4<BN, S, MB>),
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(p4_smem_bytes<BN, S>()));
-            init = true;
-        }
+        });
         k_mmq4<BN, S, MB><<<g, NT, p4_smem_bytes<BN, S>(), s>>>(W.w, xq, xd, xsd, y, W.rows, W.K, T, ldy, nsplit);
     } else {
-        static bool init = false;
-        if (!init) {
+        static std::once_flag once;
+        std::call_once(once, [] {
             cudaFuncSetAttribute(reinterpret_cast<const void*>(k_mmq6<BN, S6, MB>),
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(p6_smem_bytes<BN, S6>()));
-            init = true;
-        }
+        });
         k_mmq6<BN, S6, MB><<<g, NT, p6_smem_bytes<BN, S6>(), s>>>(W.w, xq, xd, xsd, y, W.rows, W.K, T, ldy, nsplit);
     }
 }
@@ -1803,12 +1802,11 @@ template <int BN, int S>
 void glu_launch(const QMat& G, const QMat& U, const int8_t* xq, const float* xd, const float* xsd, __half* o16, int T,
                 cudaStream_t s) {
     using namespace akd::qgemm;
-    static bool init = false;
-    if (!init) {
+    static std::once_flag once;
+    std::call_once(once, [] {
         cudaFuncSetAttribute(reinterpret_cast<const void*>(k_mmq4<BN, S, 1, 0, true>),
                              cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(p4_smem_bytes<BN, S>()));
-        init = true;
-    }
+    });
     const dim3 g((T + BN - 1) / BN, (G.rows + BM / 2 - 1) / (BM / 2), 1);
     k_mmq4<BN, S, 1, 0, true><<<g, NT, p4_smem_bytes<BN, S>(), s>>>(G.w, xq, xd, xsd, reinterpret_cast<float*>(o16),
                                                                      G.rows, G.K, T, G.rows, 1, U.w);

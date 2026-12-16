@@ -459,7 +459,8 @@ impl EngineDesc {
     }
 
     /// Loads `gguf` and creates an engine with room for `max_seq` positions. `tunables` as in
-    /// [`EngineDesc::vram_bytes`].
+    /// [`EngineDesc::vram_bytes`]. An engine type may limit how many instances live at once:
+    /// `qwen35` allows one per process, so drop one before creating the next (`engine.h`).
     pub fn create(
         &self,
         gguf: &Path,

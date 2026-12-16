@@ -136,10 +136,11 @@ $ torsion usage --since 7d
 ```
 
 - `--model <name>`: the local model for the coder (a name from `torsion models` or a catalog id). Default: the
-  downloaded model that `torsion recommend` ranks first among those an engine in this build runs; if none,
-  connect stops and says what to `torsion pull`.
+  only model an engine in this build runs; with none, connect stops and says what to `torsion pull`; with several,
+  it lists them and asks for `--model`.
 - `--project`: write the agent's project-level config in the current directory instead of the user-level one.
-- `--port`: the port `torsion serve` uses (default 8090; also read from config `serve.port` if set).
+- `--port`, `--ctx`: what `torsion serve` uses. Both commands default to config `serve.port` / `serve.ctx`, then
+  8090 / 32768, so they agree unless one is overridden.
 - Connect checks that a `torsion serve` answers on that port and warns (does not fail) if not.
 
 ### 5.2 Wiring per agent
@@ -243,8 +244,10 @@ One canonical text lives in the repo (`crates/torsion-cli/assets/coder/`), rende
 
 **Delegation block** (approved by the author, 2026-12-16): frontier models often ignore a custom subagent's
 description and skip reviews nothing reminds them of, so connect also appends a short block to the agent's global
-instructions file (table in 5.2), between `<!-- torsion-connect:begin -->` and `<!-- torsion-connect:end -->`
-markers. It states the same protocol as the description in imperative form: delegate substantial implementation
+instructions file (table in 5.2), between `<!-- torsion-connect:begin <agent> -->` and
+`<!-- torsion-connect:end <agent> -->` markers. OpenCode reads a folder's `CLAUDE.md` only when it has no
+`AGENTS.md` (and `~/.claude/CLAUDE.md` when there is no global `AGENTS.md`), so connect never creates an
+`AGENTS.md` that would hide one: the block goes into the file OpenCode already reads. It states the same protocol as the description in imperative form: delegate substantial implementation
 to `torsion-coder` by default, one at a time, with a self-contained task; review its diff before accepting or
 reporting done; send back with notes at most twice, then finish yourself; do small edits yourself. With
 `--project`, the block goes into the project's `CLAUDE.md` / `AGENTS.md` instead. (Builder's call: no
@@ -275,11 +278,11 @@ frontier traffic does not pass through Torsion, so its frontier columns stay emp
 
 ### 5.8 Config editing, backup and undo
 
-- Before the first change to an agent, connect copies every file it will touch into
-  `~/.torsion/connect/<agent>/<timestamp>/` with a manifest (path, existed or not, SHA-256 after Torsion's
-  write). `--undo` restores the newest backup: files that did not exist are deleted, others restored — but only
-  if the current file still matches the SHA-256 Torsion wrote; otherwise it stops and prints what to remove by
-  hand, so later user edits are never lost.
+- One backup per connection (agent + scope), in `<data>/connect/<key>/`: the first connect copies each file it
+  will touch and records whether it existed; later connects add files not yet recorded and update the SHA-256 of
+  what Torsion wrote. `--undo` returns every file to its state before the first connect (files that did not exist
+  are deleted) — but only where the current file still matches the SHA-256 Torsion wrote; a file the user changed
+  since is left alone and reported, so later user edits are never lost.
 - Edits are minimal and structural: JSON via a parse–modify–write that keeps key order; JSONC (OpenCode) via an
   edit that preserves comments, or if the builder finds no reliable way, connect prints the snippet and asks the
   user to paste it; TOML via `toml_edit` (keeps comments and layout).

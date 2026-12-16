@@ -6,7 +6,8 @@
 //! after `idle_unload` without requests. The HTTP side never blocks on the engine.
 //!
 //! Decoding is greedy and speculative; `temperature`, `top_p` and `top_k` are accepted and
-//! ignored (ruling R3).
+//! ignored (ruling R3). So are `response_format` and a `tool_choice` that forces a call: the model
+//! may answer in plain text. `n` other than 1 and an empty `messages` are 400s.
 //!
 //! # Web pages
 //!

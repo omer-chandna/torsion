@@ -459,6 +459,22 @@ fn plain_text(s: &str) -> String {
     out
 }
 
+/// What may follow the agreed text: llama-completion's own closing, `"\n\n"` once CRLF is LF, or a
+/// part of it. Any other whitespace is a difference.
+fn is_llama_closing(rest: &str) -> bool {
+    rest.len() <= 2 && rest.chars().all(|c| c == '\n')
+}
+
+#[test]
+fn only_llama_completions_closing_may_follow() {
+    for ok in ["", "\n", "\n\n"] {
+        assert!(is_llama_closing(ok), "{ok:?}");
+    }
+    for bad in ["\n\n\n", " ", "\t", " \n", "\n \n", "\u{a0}", "\n\nx"] {
+        assert!(!is_llama_closing(bad), "{bad:?}");
+    }
+}
+
 /// The spec's agreement criterion, the same check as qwen-coder-kernel's `llama_match.py`: the first
 /// 64 greedy tokens of each prompt, decoded, equal `llama-completion --temp 0`'s text. Needs
 /// `LLAMA_CPP_BIN` (llama.cpp's `build/bin`); on Windows llama.cpp also needs its CUDA runtime DLLs
@@ -530,9 +546,8 @@ fn llama_agreement_on_reference_prompts() {
             theirs.chars().count(),
             &p[..p.len().min(40)]
         );
-        // llama-completion ends its output with a blank line of its own
-        let rest_is_blank = theirs.chars().skip(n).all(char::is_whitespace);
-        if n != ours.chars().count() || !rest_is_blank {
+        let rest: String = theirs.chars().skip(n).collect();
+        if n != ours.chars().count() || !is_llama_closing(&rest) {
             let at = |t: &str| {
                 t.chars()
                     .skip(n.saturating_sub(20))

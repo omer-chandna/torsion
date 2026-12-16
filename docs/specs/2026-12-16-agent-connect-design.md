@@ -70,7 +70,10 @@ IDE, chat UI or agent of its own.
 - In Claude Code and OpenCode on the author's machine: a multi-file task where the frontier model
   delegates to `torsion-coder`, the coder edits files and runs tests with the agent's tools, the frontier model
   reviews and accepts (or sends back once) — with the main conversation on a subscription login.
-- `torsion usage` for that session shows the majority of generated code tokens produced locally.
+- Frontier output tokens for the task drop by at least half against a baseline run of the same task with the
+  coder disconnected (same agent, same frontier model, same settings), as reported by `torsion usage` and the
+  agent's own usage display. (Builder's call: a counterfactual run, because frontier output also holds planning,
+  thinking and review tokens that no local model replaces, so "local > frontier" would not measure delegation.)
 - Pass-through adds no visible latency: time to first byte through Torsion within 20 ms of direct, streams
   arriving chunk by chunk (measured with a local fake upstream in tests, and by eye in the live run).
 - Connect → undo on each agent leaves its config byte-identical to before.
@@ -159,7 +162,10 @@ and tool-call parser are unchanged and shared.
 If it resolves, the request is served locally. If the name is not a local model, the request is forwarded
 upstream. Resolution errors other than "no such model" (ambiguous name, unusable model) are answered by Torsion
 as today, in Anthropic's error format. Resolution must not touch the engine thread (it runs on the HTTP
-side, against the same model list), so a forwarded request never waits for local generation.
+side, against the same model list), so a forwarded request never waits for local generation. It must not trigger
+the disk rescan `ModelSource::resolve` does on a miss today (every frontier request is a miss): the front door
+looks names up in the cached list, and only the local path may rescan. The 2 MiB body limit applies to local
+requests only; forwarded bodies pass at any size.
 
 **Pass-through rules** (from Claude Code's gateway protocol):
 
@@ -191,7 +197,10 @@ workspace via `torsion-fetch`), concurrently with each other and with local gene
   `[document omitted]`. `cache_control` and unknown fields ignored.
 - `tools[]` (`name`, `description`, `input_schema`) → OpenAI function tools. Server tools and tool types with no
   `input_schema` are dropped. `tool_choice` `{type: none}` → no tools; others ignored as today.
-- `max_tokens` → `max_new`; `stop_sequences` → stop strings; `temperature`, `top_p`, `top_k`, `thinking`,
+- `max_tokens` → `max_new`, **clamped** to the context left after the prompt (Builder's call: Claude Code has no
+  per-model output cap and sends its usual output budget to every model, so refusing prompt + `max_tokens` >
+  `--ctx` as Chat Completions does would fail every coder request). The too-long error is returned only when the
+  prompt plus a 1,024-token output floor does not fit. Chat Completions keeps today's rule. `stop_sequences` → stop strings; `temperature`, `top_p`, `top_k`, `thinking`,
   `metadata`, `output_config`, `context_management` accepted and ignored (decoding is greedy, main §6.9).
 
 **internal → Anthropic Messages response**
@@ -289,7 +298,7 @@ A track alongside the engine milestones M3–M6, branch per phase, PR each, CI g
 
 | Phase | Work | Done when |
 |---|---|---|
-| C0 | **Spike** (throwaway, author's machine): (a) Claude Code accepts a non-Claude model id in a subagent's `model` and sends it to `ANTHROPIC_BASE_URL`; `CLAUDE_CODE_MAX_CONTEXT_TOKENS` applies to that subagent and not to the main model; the too-long wording that triggers compaction. (b) OpenCode: a subagent on a `torsion/…` model under a primary agent on another provider. | Findings written into this spec; open points in section 9 closed or re-scoped |
+| C0 | **Spike** (throwaway). Protocol checks run in a dev container with a fake gateway that scripts both the main model and the coder (no GPU or Anthropic account needed): (a) Claude Code accepts a non-Claude model id in a subagent's `model` and sends it to `ANTHROPIC_BASE_URL`; `CLAUDE_CODE_MAX_CONTEXT_TOKENS` applies to that subagent and not to the main model; the too-long wording that triggers compaction; the `max_tokens` it sends the coder; which Claude Code features change when `ANTHROPIC_BASE_URL` is not Anthropic's (e.g. MCP tool search) and which env settings restore them when Torsion forwards everything. (b) OpenCode: a subagent on a `torsion/…` model under a primary agent on another provider. A checklist then goes to the author for the live run on their machine (GPU, subscription login). | Findings written into this spec; open points in section 9 closed or re-scoped |
 | C1 | `torsion connect opencode` (+ README's OpenCode section updated to the current format), backup/undo, `--status` | Success-criteria task passes in OpenCode |
 | C2 | Anthropic Messages front door, routing, pass-through, `torsion connect claude-code` | Success-criteria task passes in Claude Code on a subscription login |
 | C3 | Usage accounting and `torsion usage` | Counts match the agents' own reports within 1% for a recorded session |

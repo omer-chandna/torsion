@@ -201,6 +201,26 @@ async fn forwarded_request_is_byte_identical() {
     assert!(s.body == body.as_bytes(), "the body changed on the way");
 }
 
+#[tokio::test]
+async fn an_upstream_path_prefix_is_kept() {
+    let (base, seen) = upstream(answer(
+        "200 OK",
+        &[("content-type", "application/json")],
+        "{}",
+    ));
+    let addr = start(with_upstream(&format!("{base}/gw/anthropic")), None).await;
+    let r = request(
+        addr,
+        "POST",
+        "/v1/messages?beta=true",
+        Some(&claude(json!({}))),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let s = seen.recv_timeout(deadline()).unwrap();
+    assert_eq!(s.target, "/gw/anthropic/v1/messages?beta=true");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_stream_arrives_chunk_by_chunk() {
     let (release_tx, release_rx) = channel::<()>();

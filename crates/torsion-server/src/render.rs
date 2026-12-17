@@ -80,9 +80,13 @@ impl<T: Unpin, F: FnMut(Msg) -> Rendered<T> + Unpin> Stream for MsgStream<T, F> 
             match this.rx.poll_recv(cx) {
                 Poll::Ready(Some(m)) => {
                     let r = (this.render)(m);
+                    let sent = !r.items.is_empty();
                     this.pending.extend(r.items);
                     this.ended = r.end;
-                    if let Some(p) = &mut this.ping {
+                    // Only bytes the client receives count: reasoning it never sees must not hold off pings.
+                    if let Some(p) = &mut this.ping
+                        && sent
+                    {
                         let at = Instant::now() + p.every;
                         p.sleep.as_mut().reset(at);
                     }
@@ -100,5 +104,34 @@ impl<T: Unpin, F: FnMut(Msg) -> Rendered<T> + Unpin> Stream for MsgStream<T, F> 
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::Delta;
+    use tokio_stream::StreamExt;
+
+    #[tokio::test]
+    async fn messages_that_render_nothing_do_not_hold_off_the_ping() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        // Reasoning the client never sees: a message every 20 ms that renders to nothing.
+        let feeder = tokio::spawn(async move {
+            for _ in 0..50 {
+                if tx.send(Msg::Delta(Delta::default())).is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let mut s = MsgStream::new(None, rx, |_m: Msg| Rendered {
+            items: Vec::<&'static str>::new(),
+            end: false,
+        })
+        .with_ping(Duration::from_millis(100), || "ping");
+        let first = tokio::time::timeout(Duration::from_millis(600), s.next()).await;
+        feeder.abort();
+        assert_eq!(first.ok().flatten(), Some("ping"));
     }
 }

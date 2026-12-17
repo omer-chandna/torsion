@@ -39,6 +39,11 @@ pub fn remove(text: &str, agent: &str) -> Option<String> {
     Some(format!("{before}{}", &text[stop..]))
 }
 
+/// The agent's begin marker is there but its end marker is not: the block cannot be found safely.
+pub fn damaged(text: &str, agent: &str) -> bool {
+    text.contains(&begin(agent)) && span(text, agent).is_none()
+}
+
 fn begin(agent: &str) -> String {
     format!("<!-- torsion-connect:begin {agent} -->")
 }

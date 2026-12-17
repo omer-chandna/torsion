@@ -119,7 +119,17 @@ impl Store {
                         jsonc::set(&text, &keys, value).map_err(parse)?
                     }
                 }
-                Edit::Block { body, .. } => block::upsert(&text, agent, body),
+                Edit::Block { body, .. } => {
+                    if block::damaged(&text, agent) {
+                        return Err(ConnectError::Parse {
+                            path: path.clone(),
+                            detail: "the torsion-connect block's end marker is missing; fix or remove the \
+                                     block by hand"
+                                .to_string(),
+                        });
+                    }
+                    block::upsert(&text, agent, body)
+                }
             };
             match idx {
                 Some(i) => planned[i].2 = new,
@@ -134,14 +144,16 @@ impl Store {
             return Ok(Outcome::Unchanged);
         }
         let kdir = self.dir.join(key);
+        // First record every change and back up every original, touching no file of the user's: a failure here
+        // leaves their files as they were.
         for (path, disk, new) in &changed {
-            let tainted = manifest.entries.iter().any(|e| &e.path == path)
-                && !manifest.is_ours(path, disk.as_deref());
-            if !manifest.entries.iter().any(|e| &e.path == path) {
+            let known = manifest.entries.iter().any(|e| &e.path == path);
+            let tainted = known && !manifest.is_ours(path, disk.as_deref());
+            if !known {
                 let before = match disk {
                     Some(text) => {
-                        let name = manifest.entries.len().to_string();
-                        write_atomic(&kdir.join("before").join(&name), text)?;
+                        let name = manifest.next_backup_name(&kdir);
+                        write_atomic(&kdir.join("before").join(&name), text, Mode::Private)?;
                         Some(name)
                     }
                     None => None,
@@ -155,9 +167,9 @@ impl Store {
                     whole: false,
                     members: Vec::new(),
                     tainted: false,
+                    created_dirs: missing_dirs(path),
                 });
             }
-            write_atomic(path, new)?;
             let entry = manifest
                 .entries
                 .iter_mut()
@@ -192,8 +204,33 @@ impl Store {
                 }
             }
         }
-        manifest.meta = Some(meta.clone());
-        self.save(key, &manifest)?;
+        // Then write; if a write or the manifest fails, put back what was already written, so no change is left
+        // that undo does not know about.
+        let mut written: Vec<&(PathBuf, Option<String>, String)> = Vec::new();
+        let mut result = Ok(());
+        for change in &changed {
+            if let Err(e) = write_atomic(&change.0, &change.2, Mode::Keep) {
+                result = Err(e);
+                break;
+            }
+            written.push(change);
+        }
+        if result.is_ok() {
+            manifest.meta = Some(meta.clone());
+            result = self.save(key, &manifest);
+        }
+        if let Err(e) = result {
+            for (path, disk, _) in written {
+                let _ = match disk {
+                    Some(text) => write_atomic(path, text, Mode::Keep),
+                    None => std::fs::remove_file(path).map_err(|e| io(path, e)),
+                };
+                if let Some(entry) = manifest.entries.iter().find(|e| &e.path == path) {
+                    remove_empty_dirs(&entry.created_dirs);
+                }
+            }
+            return Err(e);
+        }
         Ok(Outcome::Applied {
             changed: changed.iter().map(|(p, _, _)| p.clone()).collect(),
         })
@@ -208,18 +245,28 @@ impl Store {
         let kdir = self.dir.join(key);
         let mut report = UndoReport::default();
         let mut kept = Vec::new();
+        let mut removed_dirs: Vec<PathBuf> = Vec::new();
         for entry in std::mem::take(&mut manifest.entries) {
             let current = read_text(&entry.path)?;
             let unchanged =
                 current.as_deref().map(sha256).as_deref() == Some(entry.after_sha256.as_str());
-            if unchanged && !entry.tainted {
-                match &entry.before {
-                    Some(name) => {
-                        let original = std::fs::read_to_string(kdir.join("before").join(name))
-                            .map_err(|e| io(&kdir.join("before").join(name), e))?;
-                        write_atomic(&entry.path, &original)?;
+            let original = match &entry.before {
+                Some(name) => {
+                    let backup = kdir.join("before").join(name);
+                    Some(std::fs::read_to_string(&backup).map_err(|e| io(&backup, e))?)
+                }
+                None => None,
+            };
+            if current == original {
+                // Already as it was before the first connect (or still absent).
+                report.restored.push(entry.path.clone());
+            } else if unchanged && !entry.tainted {
+                match &original {
+                    Some(text) => write_atomic(&entry.path, text, Mode::Keep)?,
+                    None => {
+                        std::fs::remove_file(&entry.path).map_err(|e| io(&entry.path, e))?;
+                        removed_dirs.extend(entry.created_dirs.iter().cloned());
                     }
-                    None => std::fs::remove_file(&entry.path).map_err(|e| io(&entry.path, e))?,
                 }
                 report.restored.push(entry.path.clone());
             } else if let (false, Some(text)) = (entry.whole, current.as_deref())
@@ -227,20 +274,25 @@ impl Store {
             {
                 if !entry.existed && is_empty_doc(&rest) {
                     std::fs::remove_file(&entry.path).map_err(|e| io(&entry.path, e))?;
+                    removed_dirs.extend(entry.created_dirs.iter().cloned());
                 } else if rest != text {
-                    write_atomic(&entry.path, &rest)?;
+                    write_atomic(&entry.path, &rest, Mode::Keep)?;
                 }
                 report.restored.push(entry.path.clone());
-            } else if current.is_none() && !entry.existed {
-                report.restored.push(entry.path.clone());
             } else {
-                report.kept.push((
-                    entry.path.clone(),
-                    "changed since torsion connect wrote it".to_string(),
-                ));
+                let mut reason = "changed since torsion connect wrote it".to_string();
+                if let Some(name) = &entry.before {
+                    let backup = kdir.join("before").join(name);
+                    reason.push_str(&format!(
+                        "; the file as it was before is in {}",
+                        backup.display()
+                    ));
+                }
+                report.kept.push((entry.path.clone(), reason));
                 kept.push(entry);
             }
         }
+        remove_empty_dirs(&removed_dirs);
         if kept.is_empty() {
             std::fs::remove_dir_all(&kdir).map_err(|e| io(&kdir, e))?;
         } else {
@@ -282,7 +334,7 @@ impl Store {
     fn save(&self, key: &str, m: &Manifest) -> Result<(), ConnectError> {
         let path = self.dir.join(key).join("manifest.json");
         let text = serde_json::to_string_pretty(m).expect("a manifest serializes");
-        write_atomic(&path, &text)
+        write_atomic(&path, &text, Mode::Private)
     }
 }
 
@@ -311,6 +363,9 @@ struct Entry {
     /// undo must take out only Torsion's own parts.
     #[serde(default)]
     tainted: bool,
+    /// Directories that did not exist before connect wrote this file, deepest first; undo removes them if empty.
+    #[serde(default)]
+    created_dirs: Vec<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -349,10 +404,13 @@ impl Entry {
                 return None;
             }
         }
-        if self.block
-            && let Some(rest) = block::remove(&text, agent)
-        {
-            text = rest;
+        if self.block {
+            if block::damaged(&text, agent) {
+                return None;
+            }
+            if let Some(rest) = block::remove(&text, agent) {
+                text = rest;
+            }
         }
         Some(text)
     }
@@ -365,6 +423,21 @@ fn is_empty_doc(text: &str) -> bool {
 }
 
 impl Manifest {
+    /// A backup file name no entry uses and no file under `before/` has, so a backup is never overwritten.
+    fn next_backup_name(&self, kdir: &Path) -> String {
+        let mut n = self
+            .entries
+            .iter()
+            .filter_map(|e| e.before.as_deref()?.parse::<u64>().ok())
+            .map(|n| n + 1)
+            .max()
+            .unwrap_or(0);
+        while kdir.join("before").join(n.to_string()).exists() {
+            n += 1;
+        }
+        n.to_string()
+    }
+
     fn member(&self, path: &Path, keys: &[&str]) -> Option<&Member> {
         self.entries
             .iter()
@@ -411,17 +484,90 @@ fn read_text(path: &Path) -> Result<Option<String>, ConnectError> {
     }
 }
 
-/// Writes through a temp file in the same directory, then renames it over `path`.
-fn write_atomic(path: &Path, text: &str) -> Result<(), ConnectError> {
-    let parent = path.parent().unwrap_or(Path::new("."));
+/// The ancestors of `path` that do not exist yet, deepest first.
+fn missing_dirs(path: &Path) -> Vec<PathBuf> {
+    path.ancestors()
+        .skip(1)
+        .take_while(|d| !d.as_os_str().is_empty() && !d.exists())
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// Removes each directory that is empty, deepest first; one that is not empty (or gone) is left as it is.
+fn remove_empty_dirs(dirs: &[PathBuf]) {
+    let mut dirs = dirs.to_vec();
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    dirs.dedup();
+    for d in dirs {
+        let _ = std::fs::remove_dir(d);
+    }
+}
+
+/// How [`write_atomic`] sets the new file's permissions.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// The file's current permissions, or the default for a new file.
+    Keep,
+    /// Readable by its owner only (Torsion's backups and manifest, which can hold a user's secrets).
+    Private,
+}
+
+/// The file a chain of symlinks at `path` ends at (or would be created at); `path` itself when it is no symlink.
+fn resolve_symlinks(path: &Path) -> PathBuf {
+    let mut p = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::read_link(&p) {
+            Ok(target) if target.is_absolute() => p = target,
+            Ok(target) => p = p.parent().unwrap_or(Path::new(".")).join(target),
+            Err(_) => break,
+        }
+    }
+    p
+}
+
+/// Writes through a temp file in the same directory as the file `path` names (following symlinks, so a link
+/// into a dotfiles directory stays a link), keeping the file's permissions, then renames it into place.
+fn write_atomic(path: &Path, text: &str, mode: Mode) -> Result<(), ConnectError> {
+    use std::io::Write;
+    let target = resolve_symlinks(path);
+    let parent = target.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
-    let name = path
+    let name = target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp = parent.join(format!(".{name}.torsion-{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text).map_err(|e| io(&tmp, e))?;
-    std::fs::rename(&tmp, path).map_err(|e| io(path, e))
+    let existing = std::fs::metadata(&target).ok();
+    let write = || -> std::io::Result<()> {
+        let _ = std::fs::remove_file(&tmp);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Owner-only until the final permissions are set, so a secret is never readable by others.
+            opts.mode(if mode == Mode::Keep && existing.is_none() {
+                0o666
+            } else {
+                0o600
+            });
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        drop(f);
+        #[cfg(unix)]
+        if let (Mode::Keep, Some(m)) = (mode, &existing) {
+            std::fs::set_permissions(&tmp, m.permissions())?;
+        }
+        // On Windows the new file takes the permissions its directory passes on (ACLs are not copied).
+        #[cfg(not(unix))]
+        let _ = (mode, &existing);
+        std::fs::rename(&tmp, &target)
+    };
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        io(&target, e)
+    })
 }
 
 #[cfg(test)]
@@ -720,12 +866,7 @@ mod tests {
         let t = setup();
         let proj = t.home.join("proj");
         fs::create_dir_all(&proj).unwrap();
-        let ku = key(
-            "opencode",
-            &Scope::User {
-                home: t.home.clone(),
-            },
-        );
+        let ku = key("opencode", &Scope::user(t.home.clone()));
         let kp = key("opencode", &Scope::Project { dir: proj.clone() });
         assert_ne!(ku, kp);
         assert!(
@@ -840,5 +981,188 @@ mod tests {
         let rep = t.store.undo("opencode").unwrap();
         assert_eq!(rep.kept.len(), 1, "{rep:?}");
         assert_eq!(fs::read_to_string(&conf).unwrap(), edited);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_and_undo_write_through_symlinks() {
+        let t = setup();
+        let dots = t.home.join("dotfiles");
+        fs::create_dir_all(&dots).unwrap();
+        fs::write(dots.join("conf.json"), "{\n  \"theme\": \"dark\"\n}\n").unwrap();
+        fs::write(dots.join("AGENTS.md"), "# Mine\n").unwrap();
+        std::os::unix::fs::symlink(dots.join("conf.json"), t.home.join("conf.json")).unwrap();
+        std::os::unix::fs::symlink("dotfiles/AGENTS.md", t.home.join("AGENTS.md")).unwrap();
+        t.store
+            .connect("opencode", &edits(&t.home, "m"), &meta(&t, "m"), false)
+            .unwrap();
+        for f in ["conf.json", "AGENTS.md"] {
+            assert!(
+                fs::symlink_metadata(t.home.join(f))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{f}"
+            );
+        }
+        assert!(
+            fs::read_to_string(dots.join("conf.json"))
+                .unwrap()
+                .contains("torsion")
+        );
+        assert!(
+            fs::read_to_string(dots.join("AGENTS.md"))
+                .unwrap()
+                .contains("Use the coder")
+        );
+        t.store.undo("opencode").unwrap();
+        assert!(
+            fs::symlink_metadata(t.home.join("conf.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(dots.join("AGENTS.md")).unwrap(),
+            "# Mine\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_keeps_a_files_mode_and_backups_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = setup();
+        let conf = t.home.join("conf.json");
+        fs::write(&conf, "{ \"apiKey\": \"sk-secret\" }").unwrap();
+        fs::set_permissions(&conf, fs::Permissions::from_mode(0o600)).unwrap();
+        t.store
+            .connect("opencode", &edits(&t.home, "m"), &meta(&t, "m"), false)
+            .unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&conf), 0o600);
+        let kdir = t.store.dir.join("opencode");
+        assert_eq!(mode(&kdir.join("manifest.json")), 0o600);
+        for b in fs::read_dir(kdir.join("before")).unwrap() {
+            assert_eq!(mode(&b.unwrap().path()), 0o600);
+        }
+        t.store.undo("opencode").unwrap();
+        assert_eq!(mode(&conf), 0o600);
+    }
+
+    #[test]
+    fn a_failed_connect_leaves_every_file_as_it_was() {
+        let t = setup();
+        fs::write(t.home.join("AGENTS.md"), "# Mine\n").unwrap();
+        let before = snapshot(&t.home);
+        // The backup of AGENTS.md cannot be written: `before` is a file.
+        let kdir = t.store.dir.join("opencode");
+        fs::create_dir_all(&kdir).unwrap();
+        fs::write(kdir.join("before"), "").unwrap();
+        let err = t
+            .store
+            .connect("opencode", &edits(&t.home, "m"), &meta(&t, "m"), false)
+            .unwrap_err();
+        assert!(matches!(err, ConnectError::Io { .. }), "{err}");
+        assert_eq!(snapshot(&t.home), before);
+        assert!(t.store.status("opencode").is_none());
+    }
+
+    #[test]
+    fn undo_counts_a_file_already_back_to_its_original_as_restored() {
+        let t = setup();
+        fs::create_dir_all(t.home.join("agents")).unwrap();
+        fs::write(t.home.join("agents/coder.md"), "mine\n").unwrap();
+        t.store
+            .connect("opencode", &edits(&t.home, "m"), &meta(&t, "m"), true)
+            .unwrap();
+        fs::write(t.home.join("agents/coder.md"), "mine\n").unwrap();
+        let rep = t.store.undo("opencode").unwrap();
+        assert!(rep.kept.is_empty(), "{rep:?}");
+    }
+
+    #[test]
+    fn backup_names_never_collide_after_a_partial_undo() {
+        let t = setup();
+        let coder = t.home.join("agents/coder.md");
+        fs::create_dir_all(coder.parent().unwrap()).unwrap();
+        fs::write(&coder, "MINE\n").unwrap();
+        fs::write(t.home.join("conf.json"), "{}").unwrap();
+        // Entry 0 is conf.json, entry 1 the forced-over coder.md.
+        t.store
+            .connect("opencode", &edits(&t.home, "m"), &meta(&t, "m"), true)
+            .unwrap();
+        fs::write(&coder, "model: m\nedited\n").unwrap();
+        let rep = t.store.undo("opencode").unwrap();
+        assert_eq!(rep.kept.len(), 1, "{rep:?}");
+        assert!(rep.kept[0].1.contains("before"), "{rep:?}");
+        fs::write(t.home.join("conf.json"), "{ \"x\": 1 }").unwrap();
+        t.store
+            .connect("opencode", &edits(&t.home, "m"), &meta(&t, "m"), true)
+            .unwrap();
+        let manifest: Manifest = serde_json::from_str(
+            &fs::read_to_string(t.store.dir.join("opencode/manifest.json")).unwrap(),
+        )
+        .unwrap();
+        let names: Vec<&String> = manifest
+            .entries
+            .iter()
+            .filter_map(|e| e.before.as_ref())
+            .collect();
+        let mut unique = names.clone();
+        unique.dedup();
+        assert_eq!(names.len(), unique.len(), "{names:?}");
+        let coder_entry = manifest.entries.iter().find(|e| e.path == coder).unwrap();
+        let backup = t
+            .store
+            .dir
+            .join("opencode/before")
+            .join(coder_entry.before.as_ref().unwrap());
+        assert_eq!(fs::read_to_string(backup).unwrap(), "MINE\n");
+    }
+
+    #[test]
+    fn undo_keeps_a_file_whose_block_end_marker_is_gone() {
+        let t = setup();
+        fs::write(t.home.join("AGENTS.md"), "# Mine\n").unwrap();
+        t.store
+            .connect("opencode", &edits(&t.home, "m"), &meta(&t, "m"), false)
+            .unwrap();
+        let text = fs::read_to_string(t.home.join("AGENTS.md")).unwrap();
+        let broken = text.replace("<!-- torsion-connect:end opencode -->", "") + "more\n";
+        fs::write(t.home.join("AGENTS.md"), &broken).unwrap();
+        let rep = t.store.undo("opencode").unwrap();
+        assert!(
+            rep.kept.iter().any(|(p, _)| p.ends_with("AGENTS.md")),
+            "{rep:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(t.home.join("AGENTS.md")).unwrap(),
+            broken
+        );
+        // And a reconnect refuses to add a second block.
+        let err = t
+            .store
+            .connect("opencode", &edits(&t.home, "m"), &meta(&t, "m"), false)
+            .unwrap_err();
+        assert!(err.to_string().contains("end marker"), "{err}");
+    }
+
+    #[test]
+    fn undo_removes_the_directories_connect_created() {
+        let t = setup();
+        let edits = vec![Edit::File {
+            path: t.home.join("a/b/coder.md"),
+            contents: "x\n".into(),
+        }];
+        fs::create_dir_all(t.home.join("a")).unwrap();
+        fs::write(t.home.join("a/keep.txt"), "").unwrap();
+        t.store
+            .connect("opencode", &edits, &meta(&t, "m"), false)
+            .unwrap();
+        // Something of the user's lands in b after connect: b stays.
+        t.store.undo("opencode").unwrap();
+        assert!(!t.home.join("a/b").exists());
+        assert!(t.home.join("a/keep.txt").exists());
     }
 }

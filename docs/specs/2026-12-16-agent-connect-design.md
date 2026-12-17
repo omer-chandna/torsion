@@ -96,8 +96,9 @@ IDE, chat UI or agent of its own.
     logins depend on it), forwarding error bodies unmodified, and streaming without buffering.
   - **OpenCode**: agents are Markdown files (`~/.config/opencode/agents/<name>.md`) with `mode: subagent` and
     `model: provider/model`; a subagent may use a different provider than the primary agent. So OpenCode needs no
-    pass-through: Torsion is just one more provider. OpenCode's provider config format has changed since the
-    README was written (`providers.<id>.package` / `settings.baseURL`, not `provider.<id>.npm` / `options`).
+    pass-through: Torsion is just one more provider. OpenCode's docs on main describe a V2 provider format
+    (`providers.<id>.package` / `settings.baseURL`), but the current release (1.19.6) runs the V1 format
+    (`provider.<id>.npm` / `options.baseURL`), which V2 also reads; connect writes V1 (§10).
 - Torsion's server runs one generation at a time on one engine thread (main §2 non-goal "serving many users").
 
 ## 4. Approaches considered — **chosen: 1**

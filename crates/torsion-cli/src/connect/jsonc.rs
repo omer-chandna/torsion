@@ -7,6 +7,7 @@ use serde_json::Value;
 
 /// The value at `keys` (object keys from the root), `None` when a key is missing. Empty text reads as `{}`.
 pub fn get(text: &str, keys: &[&str]) -> Result<Option<Value>, String> {
+    let text = text.strip_prefix(BOM).unwrap_or(text);
     if text.trim().is_empty() {
         return Ok(None);
     }
@@ -17,6 +18,7 @@ pub fn get(text: &str, keys: &[&str]) -> Result<Option<Value>, String> {
 
 /// `text` with the member at `keys` set to `value`, creating missing parent objects. Empty text is `{}`.
 pub fn set(text: &str, keys: &[&str], value: &Value) -> Result<String, String> {
+    let (bom, text) = split_bom(text);
     let (last, parents) = keys.split_last().ok_or("no key to set")?;
     let text = if text.trim().is_empty() { "{}\n" } else { text };
     let root = CstRootNode::parse(text, &ParseOptions::default()).map_err(|e| e.to_string())?;
@@ -34,7 +36,17 @@ pub fn set(text: &str, keys: &[&str], value: &Value) -> Result<String, String> {
             obj.append(last, input(value));
         }
     }
-    Ok(root.to_string())
+    Ok(format!("{bom}{root}"))
+}
+
+/// A UTF-8 byte-order mark, which some Windows editors put first; it is kept, and the JSON after it edited.
+const BOM: &str = "\u{feff}";
+
+fn split_bom(text: &str) -> (&str, &str) {
+    match text.strip_prefix(BOM) {
+        Some(rest) => (BOM, rest),
+        None => ("", text),
+    }
 }
 
 fn input(v: &Value) -> CstInputValue {
@@ -52,8 +64,9 @@ fn input(v: &Value) -> CstInputValue {
 
 /// `text` without the member at `keys`; unchanged when it is absent.
 pub fn remove(text: &str, keys: &[&str]) -> Result<String, String> {
+    let (bom, body) = split_bom(text);
     let (last, parents) = keys.split_last().ok_or("no key to remove")?;
-    let root = CstRootNode::parse(text, &ParseOptions::default()).map_err(|e| e.to_string())?;
+    let root = CstRootNode::parse(body, &ParseOptions::default()).map_err(|e| e.to_string())?;
     let Some(mut obj) = root.object_value() else {
         return Ok(text.to_string());
     };
@@ -66,7 +79,7 @@ pub fn remove(text: &str, keys: &[&str]) -> Result<String, String> {
     match obj.get(last) {
         Some(prop) => {
             prop.remove();
-            Ok(root.to_string())
+            Ok(format!("{bom}{root}"))
         }
         None => Ok(text.to_string()),
     }
@@ -147,5 +160,15 @@ mod tests {
         assert_eq!(get(&out, &["provider"]).unwrap(), Some(json!({"other": 1})));
         assert_eq!(get(&out, &["theme"]).unwrap(), Some(json!("dark")));
         assert_eq!(remove(&out, &["nope", "x"]).unwrap(), out);
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_kept_and_the_json_after_it_edited() {
+        let text = "\u{feff}{\n  \"a\": 1\n}\n";
+        assert_eq!(get(text, &["a"]).unwrap(), Some(json!(1)));
+        let set_text = set(text, &["b"], &json!(2)).unwrap();
+        assert!(set_text.starts_with('\u{feff}'), "{set_text:?}");
+        assert_eq!(get(&set_text, &["b"]).unwrap(), Some(json!(2)));
+        assert_eq!(remove(&set_text, &["b"]).unwrap(), text);
     }
 }

@@ -9,8 +9,8 @@ pub const ID: &str = "opencode";
 
 pub fn edits(scope: &Scope, model: &str, port: u16, ctx: u64) -> Vec<Edit> {
     let (conf, agents, instructions) = match scope {
-        Scope::User { home } => {
-            let conf = home.join(".config").join("opencode");
+        Scope::User { home, config } => {
+            let conf = config.join("opencode");
             let agents = conf.join("agents");
             // Without a global AGENTS.md, OpenCode reads ~/.claude/CLAUDE.md: never hide it.
             let instructions = first_existing(&[
@@ -64,7 +64,11 @@ fn agent_file(model: &str) -> String {
         out.push_str(line);
         out.push('\n');
     }
-    out.push_str(&format!("mode: subagent\nmodel: torsion/{model}\n---\n\n"));
+    out.push_str(&format!(
+        "mode: subagent\nmodel: {}\n---\n\n",
+        // A JSON string is a valid YAML scalar, whatever the model name holds.
+        serde_json::Value::from(format!("torsion/{model}"))
+    ));
     out.push_str(coder::SYSTEM);
     out
 }
@@ -90,12 +94,7 @@ mod tests {
 
     #[test]
     fn provider_entry_matches_the_spike() {
-        let e = edits(
-            &Scope::User { home: "/h".into() },
-            "qwen35-9b:q4_k_m",
-            8090,
-            32768,
-        );
+        let e = edits(&Scope::user("/h".into()), "qwen35-9b:q4_k_m", 8090, 32768);
         assert_eq!(e.len(), 3);
         let Edit::JsonMember { path, keys, value } = by_kind(&e).0 else {
             unreachable!()
@@ -117,7 +116,7 @@ mod tests {
 
     #[test]
     fn output_limit_is_a_quarter_of_a_small_context() {
-        let e = edits(&Scope::User { home: "/h".into() }, "m", 8090, 16384);
+        let e = edits(&Scope::user("/h".into()), "m", 8090, 16384);
         let Edit::JsonMember { value, .. } = by_kind(&e).0 else {
             unreachable!()
         };
@@ -133,25 +132,13 @@ mod tests {
         let conf = tmp.path().join(".config/opencode");
         fs::create_dir_all(&conf).unwrap();
         fs::write(conf.join("opencode.jsonc"), "{}").unwrap();
-        let e = edits(
-            &Scope::User {
-                home: tmp.path().into(),
-            },
-            "m",
-            8090,
-            32768,
-        );
+        let e = edits(&Scope::user(tmp.path().into()), "m", 8090, 32768);
         assert_eq!(by_kind(&e).0.path(), &conf.join("opencode.jsonc"));
     }
 
     #[test]
     fn agent_file_frontmatter_parses() {
-        let e = edits(
-            &Scope::User { home: "/h".into() },
-            "qwen35-9b:q4_k_m",
-            8090,
-            32768,
-        );
+        let e = edits(&Scope::user("/h".into()), "qwen35-9b:q4_k_m", 8090, 32768);
         let Edit::File { path, contents } = by_kind(&e).1 else {
             unreachable!()
         };
@@ -175,8 +162,36 @@ mod tests {
         assert_eq!(desc.join("\n"), coder::DESCRIPTION.trim_end());
         assert!(lines.contains(&"mode: subagent"), "{front}");
         assert!(
-            lines.contains(&"model: torsion/qwen35-9b:q4_k_m"),
+            lines.contains(&"model: \"torsion/qwen35-9b:q4_k_m\""),
             "{front}"
+        );
+    }
+
+    #[test]
+    fn user_scope_follows_the_xdg_config_home() {
+        let scope = Scope::User {
+            home: "/h".into(),
+            config: "/x/cfg".into(),
+        };
+        let e = edits(&scope, "m", 8090, 32768);
+        let (j, f, b) = by_kind(&e);
+        assert_eq!(j.path(), &Path::new("/x/cfg/opencode/opencode.json"));
+        assert_eq!(
+            f.path(),
+            &Path::new("/x/cfg/opencode/agents/torsion-coder.md")
+        );
+        assert_eq!(b.path(), &Path::new("/x/cfg/opencode/AGENTS.md"));
+    }
+
+    #[test]
+    fn a_model_name_with_yaml_syntax_stays_one_string() {
+        let e = edits(&Scope::user("/h".into()), "a: b #c", 8090, 32768);
+        let Edit::File { contents, .. } = by_kind(&e).1 else {
+            unreachable!()
+        };
+        assert!(
+            contents.contains("\nmodel: \"torsion/a: b #c\"\n"),
+            "{contents}"
         );
     }
 
@@ -184,7 +199,7 @@ mod tests {
     fn block_goes_where_opencode_already_reads() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().to_path_buf();
-        let user = Scope::User { home: home.clone() };
+        let user = Scope::user(home.clone());
         let conf = home.join(".config/opencode");
         let block_path = |s: &Scope| by_kind(&edits(s, "m", 8090, 32768)).2.path().clone();
         assert_eq!(block_path(&user), conf.join("AGENTS.md"));

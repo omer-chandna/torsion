@@ -28,7 +28,8 @@ spec, because those findings may change them.
 - Connect never silently overwrites the user's settings: a value it would change that it did not write is a
   conflict, refused unless `--force`.
 - Connect → `--undo` leaves every touched file byte-identical to before (or absent, if it did not exist), unless
-  the user edited it after connect, in which case that file is left alone and reported.
+  the user edited it after connect: then undo takes out only Torsion's own members and block and keeps the
+  user's edit, and a file whose Torsion part the user changed is left alone and reported (ruling, Task 3).
 - Paths with spaces and non-ASCII letters work (CLI tests already use a `TORSION_HOME` named `Torsion Hé`).
 - Torsion data layout (main spec, `paths.rs`): the connect store lives on the data side, `<data>/connect`
   (`~/.torsion/connect`; `%LOCALAPPDATA%\torsion\connect` on Windows; `$TORSION_HOME/connect`).

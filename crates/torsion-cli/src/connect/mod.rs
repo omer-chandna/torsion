@@ -16,8 +16,23 @@ use std::path::PathBuf;
 /// Where an agent's configuration is written: the user's own (under their home) or one project's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
-    User { home: PathBuf },
-    Project { dir: PathBuf },
+    /// `config` is the XDG config home (`$XDG_CONFIG_HOME`, else `home/.config`), where OpenCode looks on every OS.
+    User {
+        home: PathBuf,
+        config: PathBuf,
+    },
+    Project {
+        dir: PathBuf,
+    },
+}
+
+#[cfg(test)]
+impl Scope {
+    /// User scope with the config home at `home/.config`, as when `XDG_CONFIG_HOME` is unset.
+    pub fn user(home: PathBuf) -> Scope {
+        let config = home.join(".config");
+        Scope::User { home, config }
+    }
 }
 
 /// One change to one file that a connect needs.

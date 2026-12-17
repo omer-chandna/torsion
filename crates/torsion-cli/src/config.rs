@@ -312,14 +312,25 @@ impl Config {
                 self.serve.port = if none {
                     None
                 } else {
-                    Some(
-                        value
-                            .parse()
-                            .map_err(|_| anyhow!("invalid port '{value}'"))?,
-                    )
+                    let port: u16 = value
+                        .parse()
+                        .map_err(|_| anyhow!("invalid port '{value}'"))?;
+                    if port == 0 {
+                        bail!("invalid port '0' (use 1-65535)");
+                    }
+                    Some(port)
                 };
             }
-            "serve.ctx" => self.serve.ctx = if none { None } else { Some(parse_ctx(value)?) },
+            "serve.ctx" => {
+                self.serve.ctx = if none {
+                    None
+                } else {
+                    match parse_ctx(value)? {
+                        0 => bail!("invalid context length '0'"),
+                        n => Some(n),
+                    }
+                };
+            }
             "serve.kv" => {
                 if !none {
                     value
@@ -450,6 +461,8 @@ mod tests {
         assert_eq!(c.get("serve.ctx").as_deref(), Some("81920"));
         assert!(c.set("serve.kv", "kv3").is_err());
         assert!(c.set("serve.port", "99999").is_err());
+        assert!(c.set("serve.port", "0").is_err());
+        assert!(c.set("serve.ctx", "0").is_err());
         c.set("serve.kv", "none").unwrap();
         assert_eq!(c.serve_kv(), "fp16");
     }

@@ -54,6 +54,10 @@ impl Agent {
     }
 }
 
+/// The smallest context `torsion connect` accepts: the coder's fixed prefix in OpenCode is about 4K tokens
+/// (spec §10), and it needs room left to read code and answer.
+const MIN_CODER_CTX: u64 = 8192;
+
 fn parse_ctx(s: &str) -> Result<u64, String> {
     crate::config::parse_ctx(s).map_err(|e| e.to_string())
 }
@@ -72,15 +76,19 @@ fn scope(project: bool) -> Result<Scope> {
             dir: std::env::current_dir()?,
         }
     } else {
-        Scope::User {
-            home: agent_home()?,
-        }
+        let home = agent_home()?;
+        // OpenCode reads its global config from $XDG_CONFIG_HOME on every OS when it is set (and absolute).
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".config"));
+        Scope::User { home, config }
     })
 }
 
 fn scope_dir(scope: &Scope) -> PathBuf {
     match scope {
-        Scope::User { home } => home.clone(),
+        Scope::User { home, .. } => home.clone(),
         Scope::Project { dir } => dir.clone(),
     }
 }
@@ -106,7 +114,20 @@ pub fn run(args: Args) -> Result<()> {
     let port = args.port.unwrap_or(cfg.serve_port());
     let ctx = args.ctx.unwrap_or(cfg.serve_ctx());
     let catalog = commands::load_catalog()?;
-    let runnable = CliModelSource::from_config(cfg, catalog).list();
+    if ctx < MIN_CODER_CTX {
+        bail!(
+            "a context of {ctx} tokens is too small for the coder: its instructions and tools alone take \
+             about 4K tokens; use at least {MIN_CODER_CTX}"
+        );
+    }
+    let source = CliModelSource::from_config(cfg, catalog);
+    let runnable = source.list();
+    if runnable.is_empty()
+        && args.model.is_none()
+        && let Some(note) = source.plugin_note()
+    {
+        eprintln!("note: no GPU engine: {note}");
+    }
     let model = choose_model(args.model, &runnable)?;
 
     let edits = match agent {
@@ -119,7 +140,10 @@ pub fn run(args: Args) -> Result<()> {
         scope: scope_dir(&scope),
     };
     match store.connect(&key, &edits, &meta, args.force) {
-        Ok(Outcome::Unchanged) => println!("already connected"),
+        Ok(Outcome::Unchanged) if store.status(&key).is_some() => println!("already connected"),
+        Ok(Outcome::Unchanged) => println!(
+            "already set up, but not by torsion connect: --undo will not remove these settings"
+        ),
         Ok(Outcome::Applied { changed }) => {
             for path in changed {
                 println!("  ✓ {}", path.display());

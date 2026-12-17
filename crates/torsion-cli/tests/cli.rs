@@ -848,6 +848,7 @@ fn connect_env() -> (Env, PathBuf) {
 fn connect(e: &Env, home: &Path, args: &[&str]) -> assert_cmd::assert::Assert {
     e.cmd()
         .env("TORSION_AGENT_HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
         .arg("connect")
         .args(args)
         .assert()
@@ -1009,6 +1010,7 @@ fn connect_project_scope_writes_into_the_current_dir() {
     let proj = e.empty_dir("my proj");
     e.cmd()
         .env("TORSION_AGENT_HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
         .current_dir(&proj)
         .args(["connect", "opencode", "--model", "m", "--project"])
         .assert()
@@ -1018,6 +1020,7 @@ fn connect_project_scope_writes_into_the_current_dir() {
     assert!(!home.join(".config").exists());
     e.cmd()
         .env("TORSION_AGENT_HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
         .current_dir(&proj)
         .args(["connect", "opencode", "--undo", "--project"])
         .assert()
@@ -1032,4 +1035,38 @@ fn undo_when_not_connected_exits_1() {
         .failure()
         .code(1)
         .stderr(predicate::str::contains("opencode is not connected"));
+}
+
+#[test]
+fn connect_follows_xdg_config_home() {
+    let (e, home) = connect_env();
+    let xdg = e.empty_dir("xdg cfg");
+    e.cmd()
+        .env("TORSION_AGENT_HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args(["connect", "opencode", "--model", "m"])
+        .assert()
+        .success();
+    assert!(xdg.join("opencode/opencode.json").is_file());
+    assert!(xdg.join("opencode/agents/torsion-coder.md").is_file());
+    assert!(!home.join(".config").exists());
+}
+
+#[test]
+fn connect_refuses_a_context_too_small_for_the_coder() {
+    let (e, home) = connect_env();
+    connect(&e, &home, &["opencode", "--model", "m", "--ctx", "0"])
+        .failure()
+        .stderr(predicate::str::contains("too small"));
+    assert!(!home.join(".config").exists());
+}
+
+#[test]
+fn serve_reads_a_context_with_a_suffix() {
+    let e = Env::new();
+    e.cmd()
+        .args(["serve", "--ctx", "80Q", "--port", "1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("invalid context length"));
 }

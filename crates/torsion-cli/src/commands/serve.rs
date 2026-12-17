@@ -19,7 +19,7 @@ pub struct Args {
     port: Option<u16>,
     /// Context length in tokens: the most a prompt plus its answer can take [default: config `serve.ctx`, else
     /// 32768].
-    #[arg(long)]
+    #[arg(long, value_parser = parse_ctx)]
     ctx: Option<usize>,
     /// KV cache precision: fp16, or kv8 for half the memory [default: config `serve.kv`, else fp16].
     #[arg(long, value_parser = clap::value_parser!(KvMode))]
@@ -34,6 +34,15 @@ fn host_warning(host: &str) -> Option<String> {
              the API, which has no authentication, and run any model on this machine"
         )
     })
+}
+
+/// Accepts what `serve.ctx` accepts: a number, `80K` or `1M`.
+fn parse_ctx(s: &str) -> Result<usize, String> {
+    match crate::config::parse_ctx(s) {
+        Ok(0) => Err("invalid context length '0'".to_string()),
+        Ok(n) => usize::try_from(n).map_err(|_| format!("context length '{s}' is too large")),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 pub fn run(args: Args) -> Result<()> {

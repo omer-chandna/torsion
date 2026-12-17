@@ -13,6 +13,7 @@ struct Layout {
     config: PathBuf,
     hw_cache: PathBuf,
     models: PathBuf,
+    connect: PathBuf,
 }
 
 struct Inputs {
@@ -28,6 +29,7 @@ fn under(base: &Path) -> Layout {
         config: base.join("config.toml"),
         hw_cache: base.join("hw.json"),
         models: base.join("models"),
+        connect: base.join("connect"),
     }
 }
 
@@ -75,6 +77,12 @@ pub fn default_models_dir() -> PathBuf {
     current().models
 }
 
+/// Where `torsion connect` keeps its backups: on the data side, never in a roaming profile.
+#[allow(dead_code)] // used by the connect command (next commit)
+pub fn connect_dir() -> PathBuf {
+    current().connect
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,6 +106,7 @@ mod tests {
         );
         assert_eq!(l.hw_cache, Path::new("/u/AppData/Local/torsion/hw.json"));
         assert_eq!(l.models, Path::new("/u/AppData/Local/torsion/models"));
+        assert_eq!(l.connect, Path::new("/u/AppData/Local/torsion/connect"));
     }
 
     #[test]
@@ -107,6 +116,7 @@ mod tests {
             assert_eq!(l.config, Path::new("/t/config.toml"));
             assert_eq!(l.hw_cache, Path::new("/t/hw.json"));
             assert_eq!(l.models, Path::new("/t/models"));
+            assert_eq!(l.connect, Path::new("/t/connect"));
         }
     }
 
@@ -116,5 +126,6 @@ mod tests {
         assert_eq!(l.config, Path::new("/u/.torsion/config.toml"));
         assert_eq!(l.hw_cache, Path::new("/u/.torsion/hw.json"));
         assert_eq!(l.models, Path::new("/u/.torsion/models"));
+        assert_eq!(l.connect, Path::new("/u/.torsion/connect"));
     }
 }

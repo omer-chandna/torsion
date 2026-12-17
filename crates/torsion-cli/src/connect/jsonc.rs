@@ -50,6 +50,28 @@ fn input(v: &Value) -> CstInputValue {
     }
 }
 
+/// `text` without the member at `keys`; unchanged when it is absent.
+pub fn remove(text: &str, keys: &[&str]) -> Result<String, String> {
+    let (last, parents) = keys.split_last().ok_or("no key to remove")?;
+    let root = CstRootNode::parse(text, &ParseOptions::default()).map_err(|e| e.to_string())?;
+    let Some(mut obj) = root.object_value() else {
+        return Ok(text.to_string());
+    };
+    for key in parents {
+        match obj.object_value(key) {
+            Some(o) => obj = o,
+            None => return Ok(text.to_string()),
+        }
+    }
+    match obj.get(last) {
+        Some(prop) => {
+            prop.remove();
+            Ok(root.to_string())
+        }
+        None => Ok(text.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,5 +137,15 @@ mod tests {
             ),
             "{out}"
         );
+    }
+
+    #[test]
+    fn jsonc_remove_drops_one_member_and_keeps_the_rest() {
+        let src = "{\n  // c\n  \"theme\": \"dark\",\n  \"provider\": { \"torsion\": {}, \"other\": 1 }\n}\n";
+        let out = remove(src, &["provider", "torsion"]).unwrap();
+        assert!(out.contains("// c"), "{out}");
+        assert_eq!(get(&out, &["provider"]).unwrap(), Some(json!({"other": 1})));
+        assert_eq!(get(&out, &["theme"]).unwrap(), Some(json!("dark")));
+        assert_eq!(remove(&out, &["nope", "x"]).unwrap(), out);
     }
 }

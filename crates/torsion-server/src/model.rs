@@ -4,7 +4,6 @@
 //! template and the prefix cache. Requests reach it through a queue and run one at a time. The
 //! thread waits on the queue with the idle timeout, so unloading can never overlap a request.
 
-use std::cell::Cell;
 use std::fmt;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -16,16 +15,13 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 use torsion_gguf::GgufFile;
 use torsion_runtime::{Finish, GenRequest, PrefixCache, RuntimeError, snap_points};
 use torsion_sys::engine::{Engine, EngineDesc, ModelInfo, NativeEngine, Status};
 use torsion_tokenizer::{ChatTemplate, Tokenizer};
 
-use crate::openai::{
-    ApiError, ChatRequest, Completion, chunk, new_id, now, tool_call_json, usage_chunk,
-};
+use crate::openai::{ApiError, ChatRequest, Completion, new_id, now};
 use crate::parse::{Delta, OutputParser, extract_tool_calls, split_cut_off_call};
 
 // --------------------------------------------------------------------------------- public types
@@ -177,14 +173,25 @@ pub type Hook = Arc<dyn Fn(Event<'_>) + Send + Sync>;
 
 // --------------------------------------------------------------------------------- queue
 
-/// What the engine thread sends back for a request.
+/// What the engine thread sends back for a request, in no wire format: each front door renders it.
 pub(crate) enum Msg {
-    /// A stream payload (an SSE `data:` line), or `[DONE]`.
-    Data(String),
-    /// The finished completion of a non-streaming request.
-    Final(Box<Completion>),
-    /// The request failed before anything was streamed.
+    /// Every check passed and generation is starting; a stream may begin.
+    Started {
+        id: String,
+        created: u64,
+        model: String,
+        #[allow(dead_code)] // read by the Messages front door (next commit)
+        prompt_tokens: usize,
+    },
+    /// Text as it is decoded (content and reasoning; either may be empty).
+    Delta(Delta),
+    /// The request finished: content, tool calls, finish reason and usage.
+    Done(Box<Completion>),
+    /// The request failed; before `Started` the HTTP side answers with the error's status.
     Fail(ApiError),
+    /// A `count_only` request: the rendered prompt's token count.
+    #[allow(dead_code)] // sent by the Messages front door's count_tokens (next commit)
+    Count(usize),
 }
 
 pub(crate) struct Job {
@@ -256,15 +263,12 @@ struct Worker {
 /// Where a request's output goes.
 struct Out {
     tx: UnboundedSender<Msg>,
-    stream: bool,
-    /// The first stream chunk went out, so a failure is reported inside the stream.
-    started: Cell<bool>,
 }
 
 impl Out {
-    fn data(&self, s: String) {
+    fn send(&self, m: Msg) {
         // A closed receiver means the client left; the generation notices through `gone`.
-        let _ = self.tx.send(Msg::Data(s));
+        let _ = self.tx.send(m);
     }
 
     fn gone(&self) -> bool {
@@ -272,12 +276,7 @@ impl Out {
     }
 
     fn fail(&self, e: ApiError) {
-        if self.stream && self.started.get() {
-            self.data(e.body().to_string());
-            self.data("[DONE]".into());
-        } else {
-            let _ = self.tx.send(Msg::Fail(e));
-        }
+        self.send(Msg::Fail(e));
     }
 }
 
@@ -311,11 +310,7 @@ impl Worker {
     }
 
     fn handle(&mut self, job: Job) {
-        let out = Out {
-            stream: job.req.stream.unwrap_or(false),
-            tx: job.tx,
-            started: Cell::new(false),
-        };
+        let out = Out { tx: job.tx };
         if out.gone() {
             return;
         }
@@ -425,34 +420,28 @@ impl Worker {
             Some(im) => snap_points(&ids, im, &t.user, &t.tool_user),
             None => Vec::new(),
         };
-        if out.stream {
-            out.data(chunk(
-                &id,
-                created,
-                &model,
-                json!({"role": "assistant", "content": ""}),
-                None,
-            ));
-            out.started.set(true);
-        }
+        out.send(Msg::Started {
+            id: id.clone(),
+            created,
+            model: model.clone(),
+            prompt_tokens: prompt,
+        });
 
         let send_delta = |d: &Delta| {
-            if !out.stream || (d.content.is_empty() && d.reasoning.is_empty()) {
+            if d.content.is_empty() && d.reasoning.is_empty() {
                 return;
             }
-            let mut delta = serde_json::Map::new();
-            if !d.reasoning.is_empty() {
-                delta.insert("reasoning_content".into(), json!(d.reasoning));
-            }
-            if !d.content.is_empty() {
-                delta.insert("content".into(), json!(d.content));
-            }
-            out.data(chunk(&id, created, &model, Value::Object(delta), None));
+            out.send(Msg::Delta(Delta {
+                content: d.content.clone(),
+                reasoning: d.reasoning.clone(),
+                tool_text: String::new(),
+            }));
         };
 
         let mut detok = t.tok.detokenizer();
         let mut total = 0;
         let mut stopped = false;
+        let mut stop_sequence: Option<String> = None;
         let mut on_tokens = |toks: &[i32]| -> ControlFlow<()> {
             total += toks.len();
             let text = detok.feed(toks);
@@ -461,9 +450,10 @@ impl Worker {
                 if !stops.is_empty() && !parser.in_tools {
                     let hit = stops
                         .iter()
-                        .filter_map(|s| parser.content.find(s.as_str()))
-                        .min();
-                    if let Some(hit) = hit {
+                        .filter_map(|s| parser.content.find(s.as_str()).map(|at| (at, s)))
+                        .min_by_key(|(at, _)| *at);
+                    if let Some((hit, which)) = hit {
+                        stop_sequence = Some(which.clone());
                         let cut = parser.content.len() - hit;
                         d.content.truncate(d.content.len().saturating_sub(cut));
                         parser.content.truncate(hit);
@@ -564,26 +554,9 @@ impl Worker {
             prompt_tokens: prompt,
             completion_tokens: gen_out.out.tokens.len(),
             cached_tokens: gen_out.cached_tokens,
+            stop_sequence,
         };
-        if out.stream {
-            for (i, c) in done.tool_calls.iter().enumerate() {
-                let delta = json!({"tool_calls": [tool_call_json(c, Some(i))]});
-                out.data(chunk(&done.id, created, &done.model, delta, None));
-            }
-            out.data(chunk(
-                &done.id,
-                created,
-                &done.model,
-                json!({}),
-                Some(finish),
-            ));
-            if req.stream_options.as_ref().is_some_and(|o| o.include_usage) {
-                out.data(usage_chunk(&done));
-            }
-            out.data("[DONE]".into());
-        } else {
-            let _ = out.tx.send(Msg::Final(Box::new(done)));
-        }
+        out.send(Msg::Done(Box::new(done)));
         Ok(())
     }
 }

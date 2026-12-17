@@ -9,7 +9,9 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::model::Msg;
 use crate::parse::ToolCall;
+use crate::render::Rendered;
 
 /// A chat completion request. Unknown fields (`temperature`, ...) are accepted and ignored.
 #[derive(Debug, Default, Deserialize)]
@@ -89,6 +91,9 @@ pub struct Completion {
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
     pub finish: &'static str,
+    /// The stop string that ended generation, if one did.
+    #[allow(dead_code)] // read by the Messages front door (next commit)
+    pub stop_sequence: Option<String>,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub cached_tokens: usize,
@@ -273,5 +278,63 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.status, Json(self.body())).into_response()
+    }
+}
+
+/// Renders the engine's messages as Chat Completions stream payloads (the text of each `data:` line): the role
+/// chunk on `Started`, a chunk per delta, then the tool-call chunks, the finish chunk, the usage chunk (with
+/// `include_usage`) and `[DONE]`. A failure after the start is the error body, then `[DONE]`.
+pub(crate) fn openai_render(include_usage: bool) -> impl FnMut(Msg) -> Rendered<String> + Unpin {
+    let mut head: Option<(String, u64, String)> = None;
+    move |m| {
+        let mut items = Vec::new();
+        let mut end = false;
+        match m {
+            Msg::Started {
+                id, created, model, ..
+            } => {
+                items.push(chunk(
+                    &id,
+                    created,
+                    &model,
+                    json!({"role": "assistant", "content": ""}),
+                    None,
+                ));
+                head = Some((id, created, model));
+            }
+            Msg::Delta(d) => {
+                if let Some((id, created, model)) = &head {
+                    let mut delta = serde_json::Map::new();
+                    if !d.reasoning.is_empty() {
+                        delta.insert("reasoning_content".into(), json!(d.reasoning));
+                    }
+                    if !d.content.is_empty() {
+                        delta.insert("content".into(), json!(d.content));
+                    }
+                    if !delta.is_empty() {
+                        items.push(chunk(id, *created, model, Value::Object(delta), None));
+                    }
+                }
+            }
+            Msg::Done(c) => {
+                for (i, call) in c.tool_calls.iter().enumerate() {
+                    let delta = json!({"tool_calls": [tool_call_json(call, Some(i))]});
+                    items.push(chunk(&c.id, c.created, &c.model, delta, None));
+                }
+                items.push(chunk(&c.id, c.created, &c.model, json!({}), Some(c.finish)));
+                if include_usage {
+                    items.push(usage_chunk(&c));
+                }
+                items.push("[DONE]".into());
+                end = true;
+            }
+            Msg::Fail(e) => {
+                items.push(e.body().to_string());
+                items.push("[DONE]".into());
+                end = true;
+            }
+            Msg::Count(_) => {}
+        }
+        Rendered { items, end }
     }
 }

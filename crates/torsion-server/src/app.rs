@@ -21,10 +21,10 @@ use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio_stream::StreamExt;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::model::{Event, Hook, Job, ModelSource, Msg, ServeError, ServerConfig, spawn};
-use crate::openai::{ApiError, ChatRequest};
+use crate::openai::{ApiError, ChatRequest, openai_render};
+use crate::render::MsgStream;
 
 /// Largest request body. It bounds the length of one word, not the work: merging a word is
 /// quadratic in its length, so a body that is one long word still costs seconds of CPU.
@@ -300,6 +300,7 @@ async fn chat(State(s): State<AppState>, body: Result<Bytes, BytesRejection>) ->
         return e.into_response();
     }
     let stream = req.stream.unwrap_or(false);
+    let s_include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
     let (tx, mut rx) = unbounded_channel();
     // Before the send: once queued, the engine thread may take the job (and report it started).
     (s.hook)(Event::Enqueued);
@@ -313,19 +314,16 @@ async fn chat(State(s): State<AppState>, body: Result<Bytes, BytesRejection>) ->
             Some(m) => m,
             None => return ApiError::server("the request was dropped").into_response(),
         };
-        let events = tokio_stream::once(first)
-            .chain(UnboundedReceiverStream::new(rx))
-            .filter_map(|m| match m {
-                Msg::Data(d) => Some(Ok::<_, Infallible>(SseEvent::default().data(d))),
-                _ => None,
-            });
+        let include_usage = s_include_usage;
+        let events = MsgStream::new(first, rx, openai_render(include_usage))
+            .map(|d| Ok::<_, Infallible>(SseEvent::default().data(d)));
         return Sse::new(events).into_response();
     }
     loop {
         match rx.recv().await {
-            Some(Msg::Final(c)) => return axum::Json(c.to_json()).into_response(),
+            Some(Msg::Done(c)) => return axum::Json(c.to_json()).into_response(),
             Some(Msg::Fail(e)) => return e.into_response(),
-            Some(Msg::Data(_)) => {}
+            Some(_) => {}
             None => return ApiError::server("the request was dropped").into_response(),
         }
     }

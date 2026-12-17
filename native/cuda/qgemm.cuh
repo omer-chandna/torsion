@@ -1517,12 +1517,11 @@ __global__ void __launch_bounds__(NT, 1) k_mmq6u(const uint8_t* W, const int8_t*
     constexpr int TW = BN / WN;   // tokens per warp
     constexpr int NTW = TW / 8;   // 8-token mma tiles per warp
     constexpr int CX = BN * 8 / NTH;  // activation chunks (16 bytes) per thread and stage
-    constexpr int CS = BN * 4 / NTH;  // xd words per thread and stage
+    constexpr int CS = (BN * 4 + NTH - 1) / NTH;  // xd words per thread and stage (BN 32 / 96: the last pass partial)
     constexpr int XB = static_cast<int>(u6_xstage_bytes<BN>());
     constexpr int UB = static_cast<int>(u4_wbuf_bytes());
     constexpr uint32_t M4 = 0x0F0F0F0Fu, M2 = 0x30303030u;
-    static_assert(NTW % 2 == 0 && S >= 2 && CS >= 1 && BN * 4 % NTH == 0 && NTH == 2 * BM,
-                  "k_mmq6u: unsupported shape");
+    static_assert(NTW % 2 == 0 && S >= 2 && NTH == 2 * BM, "k_mmq6u: unsupported shape");
     extern __shared__ __align__(16) uint8_t u6_smem[];
     const uint32_t sbase = static_cast<uint32_t>(__cvta_generic_to_shared(u6_smem));
     const int tid = threadIdx.x;
@@ -1558,6 +1557,7 @@ __global__ void __launch_bounds__(NT, 1) k_mmq6u(const uint8_t* W, const int8_t*
         }
 #pragma unroll
         for (int v = 0; v < CS; ++v) {
+            if (BN * 4 % NTH != 0 && tid + v * NTH >= BN * 4) break;
             const int sn = min(sn0 + v * (NTH / 4), T - 1);
             cp_async4s(xs_dst + st * XB + v * NTH * 4, xd + static_cast<size_t>(sn) * KB + k0 / 32 + sq);
         }

@@ -367,7 +367,7 @@ struct ak_q35_model {
     int8_t* xq8 = nullptr;               // int8 prefill activations [pf_cols][max K]
     float *xd8 = nullptr, *xsd8 = nullptr;  // their per-32 scales and scale * sum
     int int8_max = 1 << 30;              // longest chunk the int8 path takes (tunable int8_max_cols; was AK_Q35_INT8_MAX)
-    int mmq_short = 0, mmq_long = 2;     // pipelined int8 GEMM configurations (mmq_dispatch; tunables mmq_short /
+    int mmq_short = 5, mmq_long = 5;     // pipelined int8 GEMM configurations (mmq_dispatch; tunables mmq_short /
                                          // mmq_long; were AK_Q35_MMQ_SHORT / AK_Q35_MMQ_LONG)
     float* splitk = nullptr;             // split-K partial sums of the int8 GEMMs [nsplit][T][rows]
     size_t splitk_n = 0;                 // its size in floats
@@ -1808,11 +1808,12 @@ void mmq_launch(const QMat& W, const int8_t* xq, const float* xd, const float* x
     }
 }
 
-// Configurations (tunable mmq_short for chunks <= 64 tokens, default 0; mmq_long above, default 2):
+// Configurations (tunable mmq_short for chunks <= 64 tokens, mmq_long above, default 5 for both):
 //   0: BN 64, 3 stages, 1 block / SM     1: BN 64, 2 stages, 2 blocks / SM     2: BN 128, 2 stages, 1 block / SM
 //   3: as 2 on k_mmq4u (loop order 0) / k_mmq6u            4: as 0 on k_mmq4u (loop order 1) / k_mmq6u
+//   5: by chunk length (mmq_pick): k_mmq4u / k_mmq6u with the smallest 32 / 64 / 96 / 128-token tile covering T
 // Q6_K matrices run k_mmq6 at the configuration's BN, at most 2 stages and its blocks per SM in configurations 0-2,
-// k_mmq6u at the configuration's BN and stages in 3 and 4. Configurations 0-2, RTX 4060 GEMM ms per chunk
+// k_mmq6u at the configuration's BN and stages in 3-5. Configurations 0-2, RTX 4060 GEMM ms per chunk
 // (T = 64 / 128 / 256 / 512 / 1024, qwen-coder-kernel's gemm bench):
 //   0: 49.1 / 77.6 / 149.7 / 288.6 / 560.7   1: 54.8 / 83.9 / 155.0 / 296.4 / 572.4   2: 70.2 / 66.1 / 119.1 / 234.1 / 440.7
 // Tile size (data reuse) matters more than occupancy. All Q4_K GEMMs of one T-token chunk of Qwen3.8 9B (FFN gate +
@@ -1822,12 +1823,32 @@ void mmq_launch(const QMat& W, const int8_t* xq, const float* xd, const float* x
 // All Q6_K GEMMs of the same chunks (k_mmq6 in 0 / 2, k_mmq6u in 3 / 4):
 //   T = 64: 11.1 / 15.2 / 14.1 / 9.6   128: 17.7 / 15.3 / 14.0 / 14.4   256: 34.1 / 24.6 / 21.8 / 26.8
 //   512: 63.5 / 47.3 / 41.0 / 49.0   1024: 114.3 / 81.9 / 71.5 / 89.2
+// Kernel configurations mmq_pick may return besides 0-4: k_mmq4u / k_mmq6u with 32-token tiles (3 stages, loop order
+// 1) and with 96-token tiles (2 stages, loop order 1). Only value 5 reaches them.
+constexpr int kMmqU32 = 6, kMmqU96 = 7;
+
+// The kernel configuration tunable value cfg runs for a T-token chunk: 0-4 as given; 5 the unpacked-tile kernels with
+// the smallest token tile of 32 / 64 / 96 / 128 that covers T (one tile up to 128 tokens, so short chunks such as a
+// restored prefix's remainder do not compute a mostly empty 64- or 128-wide tile).
+int mmq_pick(int cfg, int T) {
+    if (cfg != 5) return cfg;
+    return T <= 32 ? kMmqU32 : T <= 64 ? 4 : T <= 96 ? kMmqU96 : 3;
+}
+
+// Token tile (BN) of a picked configuration; pf_chunk_len cuts chunks in whole tiles of it.
+int mmq_tile(int pick) {
+    return pick == kMmqU32 ? 32 : pick == kMmqU96 ? 96 : pick == 2 || pick == 3 ? 128 : 64;
+}
+
+// One int8 GEMM in a picked configuration (mmq_pick).
 void mmq_dispatch(const QMat& W, const int8_t* xq, const float* xd, const float* xsd, float* y, int T, int ldy,
                   int cfg, int nsplit, cudaStream_t s) {
     if (cfg == 1) mmq_launch<64, 2, 2>(W, xq, xd, xsd, y, T, ldy, nsplit, s);
     else if (cfg == 2) mmq_launch<128, 2, 1>(W, xq, xd, xsd, y, T, ldy, nsplit, s);
     else if (cfg == 3) mmq_launch<128, 2, 1, 0>(W, xq, xd, xsd, y, T, ldy, nsplit, s);
     else if (cfg == 4) mmq_launch<64, 3, 1, 1>(W, xq, xd, xsd, y, T, ldy, nsplit, s);
+    else if (cfg == kMmqU32) mmq_launch<32, 3, 1, 1>(W, xq, xd, xsd, y, T, ldy, nsplit, s);
+    else if (cfg == kMmqU96) mmq_launch<96, 2, 1, 1>(W, xq, xd, xsd, y, T, ldy, nsplit, s);
     else mmq_launch<64, 3, 1>(W, xq, xd, xsd, y, T, ldy, nsplit, s);
 }
 
@@ -1925,7 +1946,7 @@ ak_status mm(ak_q35_model* m, const Bufs& b, const QMat& A, const QMat* B, Act a
                                                                                    W.rows, W.K, T, ystride, m->qdiag);
             };
             if (m->qdiag != 2) {  // pipelined cp.async kernels (qdiag 2: the plain register-staged ones)
-                const int cfg = T <= 64 ? m->mmq_short : m->mmq_long;
+                const int cfg = mmq_pick(T <= 64 ? m->mmq_short : m->mmq_long, T);
                 const int z = prefill_splits(m, W);
                 if (z == 1) {
                     mmq_dispatch(W, m->xq8, m->xd8, m->xsd8, yy, T, ystride, cfg, 1, s);
@@ -2057,10 +2078,12 @@ ak_status emit_ffn(ak_q35_model* m, const Bufs& b, const Layer& L, int T, Prof* 
     if (glu) {  // gate + up + SiLU in one GEMM, straight to the fp16 down-projection input
         using namespace akd::qgemm;
         k_quant_x8<<<dim3(L.wgate.K / 256, T), 256, 0, s>>>(hq.h, L.wgate.K, m->xq8, m->xd8, m->xsd8);
-        const int cfg = T <= 64 ? m->mmq_short : m->mmq_long;
+        const int cfg = mmq_pick(T <= 64 ? m->mmq_short : m->mmq_long, T);
         if (cfg == 2) glu_launch<128, 2>(L.wgate, L.wup, m->xq8, m->xd8, m->xsd8, fq.h, T, s);
         else if (cfg == 3) glu_launch<128, 2, 0>(L.wgate, L.wup, m->xq8, m->xd8, m->xsd8, fq.h, T, s);
         else if (cfg == 4) glu_launch<64, 3, 1>(L.wgate, L.wup, m->xq8, m->xd8, m->xsd8, fq.h, T, s);
+        else if (cfg == kMmqU32) glu_launch<32, 3, 1>(L.wgate, L.wup, m->xq8, m->xd8, m->xsd8, fq.h, T, s);
+        else if (cfg == kMmqU96) glu_launch<96, 2, 1>(L.wgate, L.wup, m->xq8, m->xd8, m->xsd8, fq.h, T, s);
         else glu_launch<64, 3>(L.wgate, L.wup, m->xq8, m->xd8, m->xsd8, fq.h, T, s);
         st = ck(cudaGetLastError());
         mark(p, s, kKGemvGateUp);
@@ -2378,13 +2401,13 @@ ak_status ensure_pf(ak_q35_model* m) {
 }
 
 // Next GEMM chunk length for `rem` tokens left: the balanced share ceil(rem / parts), parts = ceil(rem / pf_cols),
-// rounded up to a whole token tile (the BN of the configuration the chunk will use: 128 for configs 2 and 3, else 64)
-// so the last tile of every chunk but the final one is full, and never past the remainder or pf_cols.
+// rounded up to a whole token tile (mmq_tile of the configuration the share picks) so the last tile of every chunk but
+// the final one is full, and never past the remainder or pf_cols. Rounding never moves a chunk into another band of
+// configuration 5: each band's upper edge (32, 64, 96) is a multiple of its tile.
 int pf_chunk_len(const ak_q35_model* m, int rem) {
     const int parts = (rem + m->pf_cols - 1) / m->pf_cols;
     const int share = (rem + parts - 1) / parts;
-    const int cfg = share <= 64 ? m->mmq_short : m->mmq_long;
-    const int tile = cfg == 2 || cfg == 3 ? 128 : 64;
+    const int tile = mmq_tile(mmq_pick(share <= 64 ? m->mmq_short : m->mmq_long, share));
     return std::min(rem, std::min(m->pf_cols, (share + tile - 1) / tile * tile));
 }
 
@@ -2395,8 +2418,9 @@ int pf_chunk_len(const ak_q35_model* m, int rem) {
 // Only positions [begin, end) are processed (end < 0: n); MTP pairs still look ahead to prompt[end] when end < n.
 // snaps: {position, slot} pairs, increasing, in (begin, end]: the recurrent state after prompt[0, position) is saved
 // into the slot. Each is taken inside the pass that covers it (SnapReq), so snapshots do not split the prompt.
-// GEMM chunks are balanced (rem tokens -> ceil(rem / pf_cols) near-equal chunks) and whole token tiles except the last
-// (pf_chunk_len).
+// GEMM chunks are balanced (rem tokens -> ceil(rem / pf_cols) near-equal shares), each share rounded up to a whole
+// token tile and capped by pf_cols and the tokens left (pf_chunk_len): a chunk ends in a partial tile only when it is
+// the last one or when pf_cols is not a multiple of the tile.
 // The path follows the whole sequence length n, not the range left: after a restore (begin > 0) even a remainder of
 // one token takes the GEMM path when n does, because the two paths round differently (Q8_1 activations from fp32 and
 // split attention, against fp16 activations and unsplit attention) and the result must equal a fresh prefill of n.
@@ -2973,8 +2997,8 @@ const torsion_tunable kTunables[kTCount] = {
     {"glu_fused", 1, 0, 1, 1, nullptr},
     {"kv8", 1, 0, 1, 0, nullptr},
     {"pf_cols", 0, kPfMin + 1, 4096, kPfCols, nullptr},
-    {"mmq_short", 0, 0, 4, 0, nullptr},
-    {"mmq_long", 0, 0, 4, 2, nullptr},
+    {"mmq_short", 0, 0, 5, 5, nullptr},
+    {"mmq_long", 0, 0, 5, 5, nullptr},
     {"draft_vocab", 0, 1, 1 << 30, 65536, nullptr},
 };
 

@@ -138,23 +138,25 @@ pub struct Config {
     pub connect: ConnectConfig,
 }
 
-/// Parses an upstream base URL: `http://` or `https://`, a host, an optional port, and no path, query or
-/// fragment. A trailing `/` is dropped.
+/// Parses an upstream base URL: `http://` or `https://`, a host, an optional port and path (a gateway may serve
+/// Anthropic's API under one), and no query, fragment or user info. A trailing `/` is dropped.
 pub fn parse_upstream(s: &str) -> Result<String> {
     let url = s.trim().trim_end_matches('/');
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"));
-    match rest {
-        Some(authority)
+    let authority = rest.map(|r| r.split('/').next().unwrap_or(r));
+    match (rest, authority) {
+        (Some(rest), Some(authority))
             if !authority.is_empty()
-                && !authority.contains(['/', '?', '#', '@'])
-                && !authority.chars().any(char::is_whitespace) =>
+                && !authority.contains('@')
+                && !rest.contains(['?', '#'])
+                && !rest.chars().any(char::is_whitespace) =>
         {
             Ok(url.to_string())
         }
         _ => bail!(
-            "invalid upstream '{s}' (use http:// or https:// with a host and no path, e.g. https://api.anthropic.com)"
+            "invalid upstream '{s}' (use http:// or https:// with a host, e.g. https://api.anthropic.com)"
         ),
     }
 }
@@ -542,6 +544,16 @@ mod tests {
             c.get("connect.anthropic_upstream").as_deref(),
             Some("https://llm.corp.example:8443")
         );
+        // Gateways often serve Anthropic's API under a path.
+        c.set(
+            "connect.anthropic_upstream",
+            "https://gw.corp/v1/acct/gw/anthropic/",
+        )
+        .unwrap();
+        assert_eq!(
+            c.get("connect.anthropic_upstream").as_deref(),
+            Some("https://gw.corp/v1/acct/gw/anthropic")
+        );
         c.set("connect.anthropic_upstream", "http://localhost:9000")
             .unwrap();
         for bad in ["yes", "1", ""] {
@@ -551,8 +563,9 @@ mod tests {
             "llm.corp.example",
             "ftp://x",
             "https://",
-            "https://x/v1",
+            "https:///anthropic",
             "https://x?a=b",
+            "https://u:p@x",
             "https://x#f",
         ] {
             assert!(c.set("connect.anthropic_upstream", bad).is_err(), "{bad}");

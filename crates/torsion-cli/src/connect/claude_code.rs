@@ -31,7 +31,8 @@ pub fn edits(scope: &Scope, model: &str, port: u16, ctx: u64) -> Vec<Edit> {
     };
     vec![
         env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}")),
-        // Claude Code applies it to the subagent on the local model, not to the main conversation (spec §10).
+        // Meant for the coder on the local model. That it leaves the main conversation's window alone is not yet
+        // verified (spec §10 c): the live checklist checks it, and if it does not, this setting goes.
         env("CLAUDE_CODE_MAX_CONTEXT_TOKENS", ctx.to_string()),
         Edit::File {
             path: agents.join("torsion-coder.md"),

@@ -48,6 +48,9 @@ delegated and reviewed, and the tests pass.
 2. Restart `torsion serve` (it decides at start whether to forward; its first line should end with
    `forwarding other models to https://api.anthropic.com`): ______
 3. Claude Code works as usual for a plain question (no coder): ______
+   In the same session, `/context` must still show the main model's full context window, not `--ctx`: if
+   `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (set by connect) also limits the main conversation, record it here and remove
+   that setting from connect: ______
 4. Ask the coder to list its tools (or check `/agents`): `Agent` must not be among them (`disallowedTools`): ______
 5. The task. Token counts: `/cost` or `/status`, and `torsion usage` once C3 lands.
 6. Over a long coder task, does the coder compact before hitting `--ctx` (with `CLAUDE_CODE_MAX_CONTEXT_TOKENS` set

@@ -2,8 +2,16 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use common::*;
 use serde_json::{Value, json};
+use tokio::sync::mpsc::unbounded_channel;
+use tokio::time::timeout;
+use torsion_server::{Event, Hook};
 
 fn message(user: &str, max_tokens: u64) -> Value {
     json!({"model": "toy-a", "max_tokens": max_tokens,
@@ -126,4 +134,72 @@ async fn unknown_model_is_an_anthropic_404() {
     assert_eq!(status, 404, "{j}");
     assert_eq!(j["type"], "error");
     assert_eq!(j["error"]["type"], "not_found_error");
+}
+
+#[tokio::test]
+async fn messages_stream_matches_non_stream() {
+    let body = message("hello world", 24);
+    let whole = post_json(start(config(8192), None).await, "/v1/messages", &body)
+        .await
+        .1;
+    let mut streamed = body.clone();
+    streamed["stream"] = json!(true);
+    let addr = start(config(8192), None).await;
+    let r = request(addr, "POST", "/v1/messages", Some(&streamed.to_string())).await;
+    assert_eq!(r.status, 200);
+    let events = r.sse().await;
+    let names: Vec<&str> = events.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names.first(), Some(&"message_start"));
+    assert_eq!(&names[names.len() - 2..], ["message_delta", "message_stop"]);
+    let text: String = events
+        .iter()
+        .filter(|(n, _)| n == "content_block_delta")
+        .map(|(_, d)| d["delta"]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(text, whole["content"][0]["text"].as_str().unwrap_or(""));
+    let delta = &events[events.len() - 2].1;
+    assert_eq!(delta["delta"]["stop_reason"], whole["stop_reason"]);
+    assert_eq!(
+        delta["usage"]["output_tokens"],
+        whole["usage"]["output_tokens"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ping_arrives_while_the_engine_is_busy() {
+    let (ev_tx, mut ev_rx) = unbounded_channel::<&'static str>();
+    let (go_tx, go_rx) = channel::<()>();
+    let go_rx = Mutex::new(go_rx);
+    let held = AtomicBool::new(false);
+    let hook: Hook = Arc::new(move |e| match e {
+        Event::Tokens { .. } => {
+            if !held.swap(true, Ordering::SeqCst) {
+                let _ = ev_tx.send("holding");
+                go_rx.lock().unwrap().recv().unwrap();
+            }
+        }
+        Event::Enqueued => {
+            let _ = ev_tx.send("enqueued");
+        }
+        _ => {}
+    });
+    let mut cfg = config(8192);
+    cfg.ping_every = Duration::from_millis(200);
+    let addr = start(cfg, Some(hook)).await;
+    let a = tokio::spawn(async move {
+        post_json(addr, "/v1/messages", &message("first request", 40)).await
+    });
+    while timeout(deadline(), ev_rx.recv()).await.unwrap().unwrap() != "holding" {}
+    let mut b_body = message("second", 8);
+    b_body["stream"] = json!(true);
+    let mut b = request(addr, "POST", "/v1/messages", Some(&b_body.to_string())).await;
+    assert_eq!(b.status, 200);
+    let first = timeout(deadline(), b.next_sse()).await.unwrap().unwrap();
+    assert_eq!(first, ("ping".to_string(), json!({"type": "ping"})));
+    go_tx.send(()).unwrap();
+    assert_eq!(a.await.unwrap().0, 200);
+    let rest = b.sse().await;
+    let start_at = rest.iter().position(|(n, _)| n == "message_start").unwrap();
+    assert!(rest[..start_at].iter().all(|(n, _)| n == "ping"));
+    assert_eq!(rest.last().unwrap().0, "message_stop");
 }

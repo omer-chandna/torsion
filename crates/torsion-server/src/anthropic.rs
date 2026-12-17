@@ -7,7 +7,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
+use crate::model::Msg;
 use crate::openai::{ApiError, ChatRequest, Completion};
+use crate::render::Rendered;
 
 /// Output tokens a Messages request must leave room for; past it the prompt is too long.
 pub(crate) const OUTPUT_FLOOR: usize = 1024;
@@ -252,6 +254,100 @@ pub(crate) fn message_json(c: &Completion) -> Value {
     })
 }
 
+/// The streaming Messages response as a state machine: each engine message becomes zero or more
+/// `(event name, data)` pairs.
+pub(crate) struct SseState {
+    text_open: bool,
+    next_index: usize,
+}
+
+impl SseState {
+    pub fn new() -> Self {
+        Self {
+            text_open: false,
+            next_index: 0,
+        }
+    }
+
+    pub fn on(&mut self, m: Msg) -> Rendered<(&'static str, Value)> {
+        let mut items = Vec::new();
+        let mut end = false;
+        match m {
+            Msg::Started {
+                id,
+                model,
+                prompt_tokens,
+                ..
+            } => items.push((
+                "message_start",
+                json!({"type": "message_start", "message": {
+                    "id": message_id(&id), "type": "message", "role": "assistant", "model": model,
+                    "content": [], "stop_reason": null, "stop_sequence": null,
+                    "usage": {"input_tokens": prompt_tokens, "output_tokens": 0}}}),
+            )),
+            Msg::Delta(d) => {
+                if !d.content.is_empty() {
+                    if !self.text_open {
+                        items.push((
+                            "content_block_start",
+                            json!({"type": "content_block_start", "index": 0,
+                                   "content_block": {"type": "text", "text": ""}}),
+                        ));
+                        self.text_open = true;
+                        self.next_index = 1;
+                    }
+                    items.push((
+                        "content_block_delta",
+                        json!({"type": "content_block_delta", "index": 0,
+                               "delta": {"type": "text_delta", "text": d.content}}),
+                    ));
+                }
+            }
+            Msg::Done(c) => {
+                if self.text_open {
+                    items.push((
+                        "content_block_stop",
+                        json!({"type": "content_block_stop", "index": 0}),
+                    ));
+                }
+                for call in &c.tool_calls {
+                    let index = self.next_index;
+                    self.next_index += 1;
+                    let mut block = tool_use_block(call);
+                    block["input"] = json!({});
+                    items.push((
+                        "content_block_start",
+                        json!({"type": "content_block_start", "index": index, "content_block": block}),
+                    ));
+                    items.push((
+                        "content_block_delta",
+                        json!({"type": "content_block_delta", "index": index,
+                               "delta": {"type": "input_json_delta", "partial_json": call.arguments_json()}}),
+                    ));
+                    items.push((
+                        "content_block_stop",
+                        json!({"type": "content_block_stop", "index": index}),
+                    ));
+                }
+                items.push((
+                    "message_delta",
+                    json!({"type": "message_delta",
+                           "delta": {"stop_reason": stop_reason(&c), "stop_sequence": c.stop_sequence},
+                           "usage": usage(&c)}),
+                ));
+                items.push(("message_stop", json!({"type": "message_stop"})));
+                end = true;
+            }
+            Msg::Fail(e) => {
+                items.push(("error", AnthropicError::from(e).body()));
+                end = true;
+            }
+            Msg::Count(_) => {}
+        }
+        Rendered { items, end }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,6 +571,152 @@ mod tests {
         assert_eq!(
             (&j["stop_reason"], &j["stop_sequence"]),
             (&json!("stop_sequence"), &json!("END"))
+        );
+    }
+
+    fn started() -> Msg {
+        Msg::Started {
+            id: "chatcmpl-0123456789abcdef01234567".into(),
+            created: 0,
+            model: "toy-a".into(),
+            prompt_tokens: 100,
+        }
+    }
+
+    fn delta(content: &str, reasoning: &str) -> Msg {
+        Msg::Delta(crate::parse::Delta {
+            content: content.into(),
+            reasoning: reasoning.into(),
+            tool_text: String::new(),
+        })
+    }
+
+    /// Runs `msgs` through a fresh state: the events in order, and whether the last one ended the stream.
+    fn run(msgs: Vec<Msg>) -> (Vec<(&'static str, Value)>, bool) {
+        let mut st = SseState::new();
+        let mut all = Vec::new();
+        let mut end = false;
+        for m in msgs {
+            let r = st.on(m);
+            all.extend(r.items);
+            end = r.end;
+        }
+        (all, end)
+    }
+
+    fn names(events: &[(&'static str, Value)]) -> Vec<&'static str> {
+        events.iter().map(|(n, _)| *n).collect()
+    }
+
+    #[test]
+    fn sse_text_only_sequence() {
+        let (ev, end) = run(vec![
+            started(),
+            delta("he", ""),
+            delta("llo", ""),
+            Msg::Done(Box::new(completion("hello", vec![], "stop"))),
+        ]);
+        assert!(end);
+        assert_eq!(
+            names(&ev),
+            [
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop"
+            ]
+        );
+        for (name, data) in &ev {
+            assert_eq!(data["type"], *name);
+        }
+        assert_eq!(
+            ev[0].1["message"],
+            json!({"id": "msg_0123456789abcdef01234567", "type": "message", "role": "assistant",
+                   "model": "toy-a", "content": [], "stop_reason": null, "stop_sequence": null,
+                   "usage": {"input_tokens": 100, "output_tokens": 0}})
+        );
+        assert_eq!(ev[1].1["index"], 0);
+        assert_eq!(
+            ev[1].1["content_block"],
+            json!({"type": "text", "text": ""})
+        );
+        assert_eq!(
+            ev[2].1["delta"],
+            json!({"type": "text_delta", "text": "he"})
+        );
+        assert_eq!(ev[4].1["index"], 0);
+        assert_eq!(
+            ev[5].1["delta"],
+            json!({"stop_reason": "end_turn", "stop_sequence": null})
+        );
+        assert_eq!(ev[5].1["usage"]["output_tokens"], 7);
+        assert_eq!(ev[5].1["usage"]["cache_read_input_tokens"], 60);
+    }
+
+    #[test]
+    fn sse_tool_use_after_text() {
+        let call = ToolCall {
+            id: "call_abcdefabcdefabcdefabcdef".into(),
+            name: "Read".into(),
+            arguments: json!({"file_path": "a"}),
+        };
+        let (ev, _) = run(vec![
+            started(),
+            delta("ok", ""),
+            Msg::Done(Box::new(completion("ok", vec![call], "tool_calls"))),
+        ]);
+        assert_eq!(
+            names(&ev),
+            [
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop"
+            ]
+        );
+        assert_eq!(ev[4].1["index"], 1);
+        assert_eq!(
+            ev[4].1["content_block"],
+            json!({"type": "tool_use", "id": "toolu_abcdefabcdefabcdefabcdef", "name": "Read", "input": {}})
+        );
+        assert_eq!(
+            ev[5].1["delta"],
+            json!({"type": "input_json_delta", "partial_json": "{\"file_path\":\"a\"}"})
+        );
+        assert_eq!(ev[6].1["index"], 1);
+        assert_eq!(ev[7].1["delta"]["stop_reason"], "tool_use");
+    }
+
+    #[test]
+    fn sse_reasoning_only_opens_no_block() {
+        let (ev, _) = run(vec![
+            started(),
+            delta("", "thinking"),
+            Msg::Done(Box::new(completion("", vec![], "length"))),
+        ]);
+        assert_eq!(
+            names(&ev),
+            ["message_start", "message_delta", "message_stop"]
+        );
+        assert_eq!(ev[1].1["delta"]["stop_reason"], "max_tokens");
+    }
+
+    #[test]
+    fn sse_fail_after_start_is_an_error_event() {
+        let (ev, end) = run(vec![started(), Msg::Fail(ApiError::server("boom"))]);
+        assert!(end);
+        assert_eq!(names(&ev), ["message_start", "error"]);
+        assert_eq!(
+            ev[1].1,
+            json!({"type": "error", "error": {"type": "api_error", "message": "boom"}})
         );
     }
 }

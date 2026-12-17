@@ -22,7 +22,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio_stream::StreamExt;
 
-use crate::anthropic::{AnthropicError, message_json, to_chat};
+use crate::anthropic::{AnthropicError, SseState, message_json, to_chat};
 use crate::model::{Event, Hook, Job, ModelSource, Msg, ServeError, ServerConfig, spawn};
 use crate::openai::{ApiError, ChatRequest, openai_render};
 use crate::render::MsgStream;
@@ -38,6 +38,7 @@ pub struct AppState {
     queue: Sender<Job>,
     source: Arc<dyn ModelSource>,
     ctx: usize,
+    ping_every: Duration,
     hook: Hook,
     /// Bound to a loopback address: requests must name a loopback host (see [`guard`]).
     loopback: bool,
@@ -65,6 +66,7 @@ impl AppState {
             queue,
             source,
             ctx: cfg.ctx,
+            ping_every: cfg.ping_every,
             hook,
             loopback: is_loopback_host(&cfg.host),
             stopping,
@@ -320,7 +322,7 @@ async fn chat(State(s): State<AppState>, body: Result<Bytes, BytesRejection>) ->
             None => return ApiError::server("the request was dropped").into_response(),
         };
         let include_usage = s_include_usage;
-        let events = MsgStream::new(first, rx, openai_render(include_usage))
+        let events = MsgStream::new(Some(first), rx, openai_render(include_usage))
             .map(|d| Ok::<_, Infallible>(SseEvent::default().data(d)));
         return Sse::new(events).into_response();
     }
@@ -372,10 +374,31 @@ async fn messages(State(s): State<AppState>, body: Result<Bytes, BytesRejection>
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
+    let stream = req.stream.unwrap_or(false);
     let mut rx = match enqueue(&s, req) {
         Ok(rx) => rx,
         Err(e) => return AnthropicError::from(e).into_response(),
     };
+    if stream {
+        // A failure before the first `ping_every` keeps its HTTP status; a request still queued behind
+        // another starts its stream so the client gets pings (and any later failure as an `error` event).
+        let first = match tokio::time::timeout(s.ping_every, rx.recv()).await {
+            Ok(Some(Msg::Fail(e))) => return AnthropicError::from(e).into_response(),
+            Ok(Some(m)) => Some(m),
+            Ok(None) => {
+                return AnthropicError::from(ApiError::server("the request was dropped"))
+                    .into_response();
+            }
+            Err(_) => None,
+        };
+        let mut state = SseState::new();
+        let events = MsgStream::new(first, rx, move |m| state.on(m))
+            .with_ping(s.ping_every, || ("ping", json!({"type": "ping"})))
+            .map(|(name, data)| {
+                Ok::<_, Infallible>(SseEvent::default().event(name).data(data.to_string()))
+            });
+        return Sse::new(events).into_response();
+    }
     loop {
         match rx.recv().await {
             Some(Msg::Done(c)) => return axum::Json(message_json(&c)).into_response(),

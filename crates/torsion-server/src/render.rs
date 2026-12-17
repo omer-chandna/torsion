@@ -3,10 +3,13 @@
 //! client left.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::time::{Instant, Sleep};
 use tokio_stream::Stream;
 
 use crate::model::Msg;
@@ -22,18 +25,43 @@ pub(crate) struct MsgStream<T, F> {
     pending: VecDeque<T>,
     render: F,
     ended: bool,
+    ping: Option<Ping<T>>,
+}
+
+/// An item to send when no message has come for `every`, so the client knows the server is alive.
+struct Ping<T> {
+    every: Duration,
+    sleep: Pin<Box<Sleep>>,
+    make: fn() -> T,
 }
 
 impl<T, F: FnMut(Msg) -> Rendered<T>> MsgStream<T, F> {
-    /// Starts with `first`, a message the handler already took off `rx`.
-    pub fn new(first: Msg, rx: UnboundedReceiver<Msg>, mut render: F) -> Self {
-        let r = render(first);
+    /// Starts with `first`, a message the handler already took off `rx`, if it took one.
+    pub fn new(first: Option<Msg>, rx: UnboundedReceiver<Msg>, mut render: F) -> Self {
+        let (pending, ended) = match first {
+            Some(m) => {
+                let r = render(m);
+                (r.items.into(), r.end)
+            }
+            None => (VecDeque::new(), false),
+        };
         Self {
             rx,
-            pending: r.items.into(),
+            pending,
             render,
-            ended: r.end,
+            ended,
+            ping: None,
         }
+    }
+
+    /// Sends `make()` whenever no message has come for `every`.
+    pub fn with_ping(mut self, every: Duration, make: fn() -> T) -> Self {
+        self.ping = Some(Ping {
+            every,
+            sleep: Box::pin(tokio::time::sleep(every)),
+            make,
+        });
+        self
     }
 }
 
@@ -54,9 +82,22 @@ impl<T: Unpin, F: FnMut(Msg) -> Rendered<T> + Unpin> Stream for MsgStream<T, F> 
                     let r = (this.render)(m);
                     this.pending.extend(r.items);
                     this.ended = r.end;
+                    if let Some(p) = &mut this.ping {
+                        let at = Instant::now() + p.every;
+                        p.sleep.as_mut().reset(at);
+                    }
                 }
                 Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    if let Some(p) = &mut this.ping
+                        && p.sleep.as_mut().poll(cx).is_ready()
+                    {
+                        let at = Instant::now() + p.every;
+                        p.sleep.as_mut().reset(at);
+                        return Poll::Ready(Some((p.make)()));
+                    }
+                    return Poll::Pending;
+                }
             }
         }
     }

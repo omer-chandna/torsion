@@ -72,6 +72,9 @@ pub struct ServerConfig {
     pub kv: KvMode,
     /// The engine is dropped after this long without a request.
     pub idle_unload: Duration,
+    /// A streaming Messages response sends a `ping` event when nothing else was sent for this long.
+    #[doc(hidden)]
+    pub ping_every: Duration,
 }
 
 impl Default for ServerConfig {
@@ -82,6 +85,7 @@ impl Default for ServerConfig {
             ctx: 32768,
             kv: KvMode::Fp16,
             idle_unload: Duration::from_secs(3600),
+            ping_every: Duration::from_secs(10),
         }
     }
 }
@@ -180,7 +184,6 @@ pub(crate) enum Msg {
         id: String,
         created: u64,
         model: String,
-        #[allow(dead_code)] // read by the streaming Messages front door (next commit)
         prompt_tokens: usize,
     },
     /// Text as it is decoded (content and reasoning; either may be empty).

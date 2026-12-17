@@ -337,6 +337,34 @@ impl Resp {
         Some(data.trim_end_matches('\n').to_string())
     }
 
+    /// The next SSE event as (event name, JSON data); `None` at the end of the body.
+    pub async fn next_sse(&mut self) -> Option<(String, Json)> {
+        let chunk = self.next_chunk().await?;
+        let text = String::from_utf8(chunk).unwrap();
+        let mut name = String::new();
+        let mut data = String::new();
+        for line in text.lines() {
+            if let Some(n) = line.strip_prefix("event: ") {
+                name = n.to_string();
+            } else if let Some(d) = line.strip_prefix("data: ") {
+                data.push_str(d);
+            }
+        }
+        Some((
+            name,
+            serde_json::from_str(&data).unwrap_or_else(|_| panic!("{text:?}")),
+        ))
+    }
+
+    /// Every SSE event as (name, data), up to the end of the body.
+    pub async fn sse(mut self) -> Vec<(String, Json)> {
+        let mut all = Vec::new();
+        while let Some(e) = self.next_sse().await {
+            all.push(e);
+        }
+        all
+    }
+
     /// Every SSE payload, up to the end of the body.
     pub async fn events(mut self) -> Vec<String> {
         let mut all = Vec::new();

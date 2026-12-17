@@ -14,15 +14,16 @@ pub struct Args {
     /// which has no authentication.
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
-    /// Port to listen on.
-    #[arg(long, default_value_t = 8090)]
-    port: u16,
-    /// Context length in tokens: the most a prompt plus its answer can take.
-    #[arg(long, default_value_t = 32768)]
-    ctx: usize,
-    /// KV cache precision: fp16, or kv8 for half the memory.
-    #[arg(long, default_value = "fp16", value_parser = clap::value_parser!(KvMode))]
-    kv: KvMode,
+    /// Port to listen on [default: config `serve.port`, else 8090].
+    #[arg(long)]
+    port: Option<u16>,
+    /// Context length in tokens: the most a prompt plus its answer can take [default: config `serve.ctx`, else
+    /// 32768].
+    #[arg(long)]
+    ctx: Option<usize>,
+    /// KV cache precision: fp16, or kv8 for half the memory [default: config `serve.kv`, else fp16].
+    #[arg(long, value_parser = clap::value_parser!(KvMode))]
+    kv: Option<KvMode>,
 }
 
 /// What to say when `host` lets other machines in.
@@ -41,15 +42,21 @@ pub fn run(args: Args) -> Result<()> {
     }
     let cfg = commands::load_config()?;
     let catalog = commands::load_catalog()?;
+    let port = args.port.unwrap_or(cfg.serve_port());
+    let ctx = args.ctx.unwrap_or(cfg.serve_ctx() as usize);
+    let kv = match args.kv {
+        Some(kv) => kv,
+        None => cfg.serve_kv().parse().map_err(anyhow::Error::msg)?,
+    };
     let source = CliModelSource::from_config(cfg, catalog);
     if let Some(note) = source.plugin_note() {
         eprintln!("note: no GPU engine: {note}");
     }
     let server = ServerConfig {
         host: args.host,
-        port: args.port,
-        ctx: args.ctx,
-        kv: args.kv,
+        port,
+        ctx,
+        kv,
         ..ServerConfig::default()
     };
     tokio::runtime::Builder::new_multi_thread()

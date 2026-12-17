@@ -78,7 +78,6 @@ pub fn default_models_dir() -> PathBuf {
 }
 
 /// Where `torsion connect` keeps its backups: on the data side, never in a roaming profile.
-#[allow(dead_code)] // used by the connect command (next commit)
 pub fn connect_dir() -> PathBuf {
     current().connect
 }

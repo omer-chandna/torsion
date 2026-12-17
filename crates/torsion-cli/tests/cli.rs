@@ -833,3 +833,203 @@ fn bench_help_lists_flags() {
         .stdout(predicate::str::contains("--reps"))
         .stdout(predicate::str::contains("--output"));
 }
+
+// ------------------------------------------------------------------------------- torsion connect
+
+/// An `Env` plus a home for agent configs whose path has a space and a non-ASCII letter.
+fn connect_env() -> (Env, PathBuf) {
+    let e = Env::new();
+    e.isolate_model_roots("");
+    let home = e.tmp.path().join("agent Hé");
+    fs::create_dir_all(&home).unwrap();
+    (e, home)
+}
+
+fn connect(e: &Env, home: &Path, args: &[&str]) -> assert_cmd::assert::Assert {
+    e.cmd()
+        .env("TORSION_AGENT_HOME", home)
+        .arg("connect")
+        .args(args)
+        .assert()
+}
+
+fn stdout(a: &assert_cmd::assert::Assert) -> String {
+    String::from_utf8_lossy(&a.get_output().stdout).into_owned()
+}
+
+#[test]
+fn connect_opencode_writes_three_files_and_undo_removes_them() {
+    let (e, home) = connect_env();
+    let a = connect(&e, &home, &["opencode", "--model", "qwen35-9b:q4_k_m"]).success();
+    let out = stdout(&a);
+    let conf = home.join(".config/opencode");
+    for f in ["opencode.json", "agents/torsion-coder.md", "AGENTS.md"] {
+        assert!(conf.join(f).is_file(), "{f} missing");
+    }
+    assert_eq!(out.matches('✓').count(), 3, "{out}");
+    assert!(out.contains("torsion connect opencode --undo"), "{out}");
+    let json = fs::read_to_string(conf.join("opencode.json")).unwrap();
+    assert!(
+        json.contains("\"baseURL\": \"http://127.0.0.1:8090/v1\""),
+        "{json}"
+    );
+    connect(&e, &home, &["opencode", "--undo"]).success();
+    for f in ["opencode.json", "agents/torsion-coder.md", "AGENTS.md"] {
+        assert!(!conf.join(f).exists(), "{f} still there");
+    }
+    assert!(!e.home.join("connect").join("opencode").exists());
+}
+
+#[test]
+fn connect_undo_jsonc_roundtrip() {
+    let (e, home) = connect_env();
+    let conf = home.join(".config/opencode");
+    fs::create_dir_all(&conf).unwrap();
+    let jsonc = "{\n  // my settings\n  \"theme\": \"dark\", /* keep */\n}\n";
+    fs::write(conf.join("opencode.jsonc"), jsonc).unwrap();
+    fs::write(conf.join("AGENTS.md"), "# My rules\r\nBe brief.").unwrap();
+    connect(&e, &home, &["opencode", "--model", "m"]).success();
+    let during = fs::read_to_string(conf.join("opencode.jsonc")).unwrap();
+    assert!(
+        during.contains("// my settings") && during.contains("\"torsion\""),
+        "{during}"
+    );
+    assert!(!conf.join("opencode.json").exists());
+    connect(&e, &home, &["opencode", "--undo"]).success();
+    assert_eq!(
+        fs::read_to_string(conf.join("opencode.jsonc")).unwrap(),
+        jsonc
+    );
+    assert_eq!(
+        fs::read(conf.join("AGENTS.md")).unwrap(),
+        b"# My rules\r\nBe brief."
+    );
+}
+
+#[test]
+fn connect_twice_says_already_connected() {
+    let (e, home) = connect_env();
+    connect(&e, &home, &["opencode", "--model", "m"]).success();
+    let a = connect(&e, &home, &["opencode", "--model", "m"]).success();
+    assert!(stdout(&a).contains("already connected"), "{}", stdout(&a));
+}
+
+#[test]
+fn connect_conflict_exits_1_and_names_force() {
+    let (e, home) = connect_env();
+    let agents = home.join(".config/opencode/agents");
+    fs::create_dir_all(&agents).unwrap();
+    fs::write(agents.join("torsion-coder.md"), "mine\n").unwrap();
+    connect(&e, &home, &["opencode", "--model", "m"])
+        .failure()
+        .code(1)
+        .stderr(
+            predicate::str::contains("torsion-coder.md").and(predicate::str::contains("--force")),
+        );
+    assert_eq!(
+        fs::read_to_string(agents.join("torsion-coder.md")).unwrap(),
+        "mine\n"
+    );
+    connect(&e, &home, &["opencode", "--model", "m", "--force"]).success();
+    connect(&e, &home, &["opencode", "--undo"]).success();
+    assert_eq!(
+        fs::read_to_string(agents.join("torsion-coder.md")).unwrap(),
+        "mine\n"
+    );
+}
+
+#[test]
+fn connect_without_a_model_says_what_to_do() {
+    let (e, home) = connect_env();
+    connect(&e, &home, &["opencode"])
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("torsion pull").and(predicate::str::contains("--model")));
+    assert!(!home.join(".config").exists());
+}
+
+#[test]
+fn connect_status_lists_opencode() {
+    let (e, home) = connect_env();
+    let before = stdout(&connect(&e, &home, &["--status"]).success());
+    assert!(
+        before.contains("opencode") && before.contains("not connected"),
+        "{before}"
+    );
+    connect(
+        &e,
+        &home,
+        &["opencode", "--model", "qwen35-9b:q4_k_m", "--port", "1"],
+    )
+    .success();
+    let after = stdout(&connect(&e, &home, &["--status"]).success());
+    let row = after
+        .lines()
+        .find(|l| l.starts_with("opencode"))
+        .unwrap_or_else(|| panic!("{after}"));
+    for cell in ["user", "qwen35-9b:q4_k_m", "32768", "down"] {
+        assert!(row.contains(cell), "{cell} not in {row}");
+    }
+    assert!(row.split_whitespace().any(|c| c == "1"), "{row}");
+}
+
+#[test]
+fn connect_uses_serve_config_defaults() {
+    let (e, home) = connect_env();
+    e.cmd()
+        .args(["config", "set", "serve.port", "8123"])
+        .assert()
+        .success();
+    e.cmd()
+        .args(["config", "set", "serve.ctx", "80K"])
+        .assert()
+        .success();
+    e.cmd()
+        .args(["config", "set", "serve.kv", "kv8"])
+        .assert()
+        .success();
+    e.cmd()
+        .args(["config", "get", "serve.kv"])
+        .assert()
+        .success()
+        .stdout("kv8\n");
+    e.cmd()
+        .args(["config", "set", "serve.kv", "kv3"])
+        .assert()
+        .failure();
+    connect(&e, &home, &["opencode", "--model", "m"]).success();
+    let json = fs::read_to_string(home.join(".config/opencode/opencode.json")).unwrap();
+    assert!(json.contains("127.0.0.1:8123/v1"), "{json}");
+    assert!(json.contains("\"context\": 81920"), "{json}");
+}
+
+#[test]
+fn connect_project_scope_writes_into_the_current_dir() {
+    let (e, home) = connect_env();
+    let proj = e.empty_dir("my proj");
+    e.cmd()
+        .env("TORSION_AGENT_HOME", &home)
+        .current_dir(&proj)
+        .args(["connect", "opencode", "--model", "m", "--project"])
+        .assert()
+        .success();
+    assert!(proj.join("opencode.json").is_file());
+    assert!(proj.join(".opencode/agents/torsion-coder.md").is_file());
+    assert!(!home.join(".config").exists());
+    e.cmd()
+        .env("TORSION_AGENT_HOME", &home)
+        .current_dir(&proj)
+        .args(["connect", "opencode", "--undo", "--project"])
+        .assert()
+        .success();
+    assert!(!proj.join("opencode.json").exists());
+}
+
+#[test]
+fn undo_when_not_connected_exits_1() {
+    let (e, home) = connect_env();
+    connect(&e, &home, &["opencode", "--undo"])
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("opencode is not connected"));
+}

@@ -21,6 +21,8 @@ tokio-stream = "0.1"
 serde = { version = "1", features = ["derive"] }
 # `preserve_order` keeps argument keys in the order the model wrote them, as Python dicts do.
 serde_json = { version = "1", features = ["preserve_order"] }
+# Forwarding to Anthropic. No decompression: bytes pass unchanged.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 
 [dev-dependencies]
 torsion-gguf = { path = "../torsion-gguf", features = ["testutil"] }

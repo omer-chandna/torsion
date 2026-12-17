@@ -12,22 +12,24 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{HeaderMap, Method, header};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio_stream::StreamExt;
 
 use crate::anthropic::{AnthropicError, SseState, message_json, to_chat};
-use crate::model::{Event, Hook, Job, ModelSource, Msg, ServeError, ServerConfig, spawn};
+use crate::model::{Event, Hook, Job, ModelSource, Msg, Route, ServeError, ServerConfig, spawn};
 use crate::openai::{ApiError, ChatRequest, openai_render};
+use crate::proxy::Upstream;
 use crate::render::MsgStream;
 
-/// Largest request body. It bounds the length of one word, not the work: merging a word is
+/// Largest request body served here (forwarded bodies have no limit). It bounds the length of one word, not the work: merging a word is
 /// quadratic in its length, so a body that is one long word still costs seconds of CPU.
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
 const BODY_LIMIT_TEXT: &str = "2 MiB";
@@ -42,6 +44,8 @@ pub struct AppState {
     hook: Hook,
     /// Bound to a loopback address: requests must name a loopback host (see [`guard`]).
     loopback: bool,
+    /// Where requests for other models go; used only on a loopback bind (see [`AppState::forwarding`]).
+    upstream: Option<Arc<Upstream>>,
     /// Set when shutdown begins: the engine thread stops the request in progress.
     stopping: Arc<AtomicBool>,
     /// The engine thread, joined when the server has shut down.
@@ -60,6 +64,10 @@ impl AppState {
         source: Arc<dyn ModelSource>,
         hook: Hook,
     ) -> Result<Self, ServeError> {
+        let upstream = match &cfg.upstream {
+            Some(base) => Some(Arc::new(Upstream::new(base)?)),
+            None => None,
+        };
         let stopping = Arc::new(AtomicBool::new(false));
         let (queue, engine) = spawn(cfg, source.clone(), hook.clone(), stopping.clone())?;
         Ok(Self {
@@ -69,9 +77,16 @@ impl AppState {
             ping_every: cfg.ping_every,
             hook,
             loopback: is_loopback_host(&cfg.host),
+            upstream,
             stopping,
             engine: Arc::new(Mutex::new(Some(engine))),
         })
+    }
+
+    /// The upstream to forward to: only on a loopback bind, where no other machine can reach this
+    /// server and spend the user's Anthropic login.
+    fn forwarding(&self) -> Option<&Upstream> {
+        self.upstream.as_deref().filter(|_| self.loopback)
     }
 }
 
@@ -83,11 +98,24 @@ pub fn router(state: AppState) -> Router {
         .route("/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .route("/chat/completions", post(chat))
-        .route("/v1/messages", post(messages))
-        .route("/messages", post(messages))
-        .route("/v1/messages/count_tokens", post(count_tokens))
-        .route("/messages/count_tokens", post(count_tokens))
-        .fallback(not_found)
+        // Forwarded bodies have no size limit; `routed` applies it to the ones served here.
+        .route(
+            "/v1/messages",
+            post(messages).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/messages",
+            post(messages).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/v1/messages/count_tokens",
+            post(count_tokens).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/messages/count_tokens",
+            post(count_tokens).layer(DefaultBodyLimit::disable()),
+        )
+        .fallback(fallback)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
@@ -218,7 +246,15 @@ where
     Fut: Future<Output = ()> + Send + 'static,
 {
     if let Ok(addr) = listener.local_addr() {
-        eprintln!("[serve] OpenAI-compatible API on http://{addr}/v1");
+        let forwarding = match (state.forwarding(), &state.upstream) {
+            (Some(u), _) => format!(", forwarding other models to {}", u.base()),
+            (None, Some(u)) => format!(
+                "; not forwarding other models to {}: the server is not on a loopback address",
+                u.base()
+            ),
+            (None, None) => String::new(),
+        };
+        eprintln!("[serve] OpenAI-compatible API on http://{addr}/v1{forwarding}");
     }
     let (stopping, engine, hook) = (
         state.stopping.clone(),
@@ -270,22 +306,83 @@ async fn health() -> impl IntoResponse {
     axum::Json(json!({"status": "ok"}))
 }
 
-async fn not_found() -> ApiError {
+fn not_found() -> ApiError {
     let mut e = ApiError::invalid("not found");
-    e.status = axum::http::StatusCode::NOT_FOUND;
+    e.status = StatusCode::NOT_FOUND;
     e
 }
 
-async fn models(State(s): State<AppState>) -> Response {
+/// Paths this server does not serve: forwarded when forwarding is on, else a 404.
+async fn fallback(State(s): State<AppState>, req: Request) -> Response {
+    let Some(up) = s.forwarding() else {
+        return not_found().into_response();
+    };
+    let (parts, body) = req.into_parts();
+    let body = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(b) => b,
+        Err(e) => return AnthropicError::invalid(e.to_string()).into_response(),
+    };
+    up.forward(
+        parts.method,
+        path_and_query(&parts.uri),
+        &parts.headers,
+        body,
+    )
+    .await
+}
+
+fn path_and_query(uri: &Uri) -> &str {
+    uri.path_and_query().map_or("/", |p| p.as_str())
+}
+
+async fn models(State(s): State<AppState>, uri: Uri, headers: HeaderMap) -> Response {
     let source = s.source.clone();
     let names = tokio::task::spawn_blocking(move || source.list())
         .await
         .unwrap_or_default();
+    if let Some(up) = s.forwarding()
+        && headers.contains_key("anthropic-version")
+    {
+        return anthropic_models(up, &names, &uri, &headers).await;
+    }
     let data: Vec<_> = names
         .iter()
         .map(|n| json!({"id": n, "object": "model", "created": 0, "owned_by": "torsion", "context_length": s.ctx}))
         .collect();
     axum::Json(json!({"object": "list", "data": data})).into_response()
+}
+
+/// The Anthropic model list Claude Code asks for: the local models first, then the upstream's
+/// (fetched with the client's own headers). If the upstream fails, the local models alone.
+async fn anthropic_models(
+    up: &Upstream,
+    names: &[String],
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Response {
+    let mut data: Vec<Value> = names
+        .iter()
+        .map(|n| json!({"type": "model", "id": n, "display_name": n, "created_at": "1970-01-01T00:00:00Z"}))
+        .collect();
+    let mut has_more = false;
+    // This answer is read here, and the client has no decompression: ask for it plain.
+    let mut h = headers.clone();
+    h.remove(header::ACCEPT_ENCODING);
+    if let Ok(r) = up
+        .send(Method::GET, path_and_query(uri), &h, Bytes::new())
+        .await
+        && r.status().is_success()
+        && let Ok(bytes) = r.bytes().await
+        && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+        && let Some(theirs) = v["data"].as_array()
+    {
+        data.extend(theirs.iter().cloned());
+        has_more = v["has_more"].as_bool().unwrap_or(false);
+    }
+    let first = data.first().map(|m| m["id"].clone()).unwrap_or(Value::Null);
+    let last = data.last().map(|m| m["id"].clone()).unwrap_or(Value::Null);
+    axum::Json(json!({"data": data, "has_more": has_more, "first_id": first, "last_id": last}))
+        .into_response()
 }
 
 async fn chat(State(s): State<AppState>, body: Result<Bytes, BytesRejection>) -> Response {
@@ -336,19 +433,68 @@ async fn chat(State(s): State<AppState>, body: Result<Bytes, BytesRejection>) ->
     }
 }
 
-/// A Messages request off the wire, translated and checked, or the Anthropic error to answer with.
-fn messages_request(body: Result<Bytes, BytesRejection>) -> Result<ChatRequest, AnthropicError> {
-    let body = match body {
-        Ok(b) => b,
-        Err(e) if e.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE => {
-            return Err(ApiError::too_large(format!(
-                "the request body is over the {BODY_LIMIT_TEXT} limit"
-            ))
-            .into());
-        }
-        Err(e) => return Err(AnthropicError::invalid(e.body_text())),
+/// A Messages request whose model is served here, or the response already given: forwarded, or
+/// refused. Reads only `model` from the body.
+async fn routed(
+    s: &AppState,
+    method: Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Bytes, Response> {
+    #[derive(Deserialize)]
+    struct Pick {
+        model: Option<String>,
+    }
+    let body = body.map_err(|e| AnthropicError::invalid(e.body_text()).into_response())?;
+    let pick: Pick = serde_json::from_slice(&body)
+        .map_err(|e| AnthropicError::invalid(format!("bad JSON: {e}")).into_response())?;
+    let Some(model) = pick.model else {
+        return local_body(body);
     };
-    let v: serde_json::Value = serde_json::from_slice(&body)
+    let source = s.source.clone();
+    let name = model.clone();
+    let route = tokio::task::spawn_blocking(move || source.route(&name))
+        .await
+        .unwrap_or(Route::Local);
+    match (route, &s.upstream, s.forwarding()) {
+        (Route::Local, _, _) => local_body(body),
+        (Route::Upstream, _, Some(up)) => {
+            Err(up.forward(method, path_and_query(uri), headers, body).await)
+        }
+        (Route::Upstream, Some(_), None) => Err(AnthropicError {
+            status: StatusCode::FORBIDDEN,
+            kind: "permission_error",
+            message: "forwarding to Anthropic is off because torsion serve is not on a loopback \
+                      address"
+                .into(),
+        }
+        .into_response()),
+        (Route::Upstream, None, _) => Err(AnthropicError {
+            status: StatusCode::NOT_FOUND,
+            kind: "not_found_error",
+            message: format!(
+                "`{model}` is not a model torsion serve runs, and forwarding to Anthropic is off: \
+                 run `torsion connect claude-code`, then restart `torsion serve`"
+            ),
+        }
+        .into_response()),
+    }
+}
+
+fn local_body(body: Bytes) -> Result<Bytes, Response> {
+    if body.len() > BODY_LIMIT {
+        return Err(AnthropicError::from(ApiError::too_large(format!(
+            "the request body is over the {BODY_LIMIT_TEXT} limit"
+        )))
+        .into_response());
+    }
+    Ok(body)
+}
+
+/// A Messages request off the wire, translated and checked, or the Anthropic error to answer with.
+fn messages_request(body: &[u8]) -> Result<ChatRequest, AnthropicError> {
+    let v: serde_json::Value = serde_json::from_slice(body)
         .map_err(|e| AnthropicError::invalid(format!("bad JSON: {e}")))?;
     let req = to_chat(&v)?;
     req.check()?;
@@ -369,8 +515,18 @@ fn enqueue(
     Ok(rx)
 }
 
-async fn messages(State(s): State<AppState>, body: Result<Bytes, BytesRejection>) -> Response {
-    let req = match messages_request(body) {
+async fn messages(
+    State(s): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let body = match routed(&s, method, &uri, &headers, body).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let req = match messages_request(&body) {
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
@@ -412,8 +568,18 @@ async fn messages(State(s): State<AppState>, body: Result<Bytes, BytesRejection>
     }
 }
 
-async fn count_tokens(State(s): State<AppState>, body: Result<Bytes, BytesRejection>) -> Response {
-    let mut req = match messages_request(body) {
+async fn count_tokens(
+    State(s): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let body = match routed(&s, method, &uri, &headers, body).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let mut req = match messages_request(&body) {
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };

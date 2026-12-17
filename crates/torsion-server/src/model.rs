@@ -40,6 +40,25 @@ pub trait ModelSource: Send + Sync {
     fn resolve(&self, name: &str) -> Result<ModelSpec, ServeError>;
     /// Names for `GET /v1/models`.
     fn list(&self) -> Vec<String>;
+    /// Whether a request for `name` is served here or forwarded to the upstream. Called for every
+    /// Messages request, off the engine thread: it must answer from what is already known and
+    /// never scan the disk. By default, `Local` iff [`list`](Self::list) has `name`.
+    fn route(&self, name: &str) -> Route {
+        if self.list().iter().any(|n| n == name) {
+            Route::Local
+        } else {
+            Route::Upstream
+        }
+    }
+}
+
+/// Where a Messages request goes (see [`ModelSource::route`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// A model this server runs.
+    Local,
+    /// Anyone else's: forwarded to the upstream, when forwarding is on.
+    Upstream,
 }
 
 /// KV cache precision (`--kv`).
@@ -75,6 +94,10 @@ pub struct ServerConfig {
     /// A streaming Messages response sends a `ping` event when nothing else was sent for this long.
     #[doc(hidden)]
     pub ping_every: Duration,
+    /// Where Messages requests for models this server does not run, and paths it does not serve,
+    /// are forwarded unchanged: a base URL such as `https://api.anthropic.com`, with no trailing
+    /// slash. `None` turns forwarding off; so does a bind that is not a loopback address.
+    pub upstream: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -86,6 +109,7 @@ impl Default for ServerConfig {
             kv: KvMode::Fp16,
             idle_unload: Duration::from_secs(3600),
             ping_every: Duration::from_secs(10),
+            upstream: None,
         }
     }
 }

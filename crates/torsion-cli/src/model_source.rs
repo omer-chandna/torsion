@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use torsion_catalog::Catalog;
 use torsion_gguf::GgufFile;
-use torsion_server::{ModelSource, ModelSpec, ServeError, Unusable};
+use torsion_server::{ModelSource, ModelSpec, Route, ServeError, Unusable};
 use torsion_sys::engine::{EngineDesc, builtin_engines};
 use torsion_sys::plugin::{CudaPlugin, PluginError};
 
@@ -365,6 +365,18 @@ impl ModelSource for CliModelSource {
         Err(unknown(name))
     }
 
+    /// `Local` for every name `resolve` would try here, incomplete models and GGUF paths included
+    /// (the engine thread says what is wrong with them); from the last scan, never a new one.
+    fn route(&self, name: &str) -> Route {
+        if !matches(&self.cached(), name).is_empty()
+            || local_gguf_path(name, cfg!(windows)).is_some()
+        {
+            Route::Local
+        } else {
+            Route::Upstream
+        }
+    }
+
     /// Complete models that an engine here runs: what a request can name and get an answer.
     fn list(&self) -> Vec<String> {
         let found: Vec<Entry> = self
@@ -451,6 +463,24 @@ mod tests {
 
     fn count(calls: &std::sync::atomic::AtomicUsize) -> usize {
         calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn route_uses_the_cached_list_and_never_rescans() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = toy_gguf(dir.path(), "m.gguf", "toy");
+        let mut half = entry("half:1b", &path, "toy", &[]);
+        half.complete = false;
+        let entries = shared(vec![entry("toy-model:1b", &path, "toy", &["cat:q4"]), half]);
+        let (s, calls) = counting_source(entries, shared(Instant::now()));
+        let after_new = count(&calls);
+        assert_eq!(s.route("claude-opus-5-5"), Route::Upstream);
+        assert_eq!(s.route("toy-model:1b"), Route::Local);
+        assert_eq!(s.route("CAT:Q4"), Route::Local);
+        // Not listed (incomplete), but local: the engine thread explains what is wrong with it.
+        assert_eq!(s.route("half:1b"), Route::Local);
+        assert_eq!(s.route(path.to_str().unwrap()), Route::Local);
+        assert_eq!(count(&calls), after_new);
     }
 
     #[test]

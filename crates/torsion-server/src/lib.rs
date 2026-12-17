@@ -1,6 +1,7 @@
-//! OpenAI-compatible server for Torsion.
+//! OpenAI- and Anthropic-compatible server for Torsion.
 //!
-//! `GET /v1/models` and `POST /v1/chat/completions` (streaming and not, with tools), served by one
+//! `GET /v1/models`, `POST /v1/chat/completions` (streaming and not, with tools) and the Anthropic Messages API
+//! (`POST /v1/messages`, `POST /v1/messages/count_tokens`; see `anthropic.rs`), served by one
 //! engine thread: it owns the engine, the tokenizer and the prefix cache, takes requests off a
 //! queue one at a time, loads the model a request names when it first needs it, and drops it
 //! after `idle_unload` without requests. The HTTP side never blocks on the engine.
@@ -24,6 +25,7 @@
 //! must match those references, so this is kept on purpose. The request body is limited to 2 MiB
 //! (byte-pair merging is quadratic in the length of one pre-token word).
 
+mod anthropic;
 mod app;
 mod model;
 mod openai;

@@ -180,7 +180,7 @@ pub(crate) enum Msg {
         id: String,
         created: u64,
         model: String,
-        #[allow(dead_code)] // read by the Messages front door (next commit)
+        #[allow(dead_code)] // read by the streaming Messages front door (next commit)
         prompt_tokens: usize,
     },
     /// Text as it is decoded (content and reasoning; either may be empty).
@@ -190,7 +190,6 @@ pub(crate) enum Msg {
     /// The request failed; before `Started` the HTTP side answers with the error's status.
     Fail(ApiError),
     /// A `count_only` request: the rendered prompt's token count.
-    #[allow(dead_code)] // sent by the Messages front door's count_tokens (next commit)
     Count(usize),
 }
 
@@ -391,11 +390,26 @@ impl Worker {
             .map_err(|e| ApiError::invalid(format!("cannot render the conversation: {e}")))?;
         let ids = t.tok.encode(&text);
         let prompt = ids.len();
-        let max_new = match req.max_new() {
+        if req.count_only {
+            out.send(Msg::Count(prompt));
+            return Ok(());
+        }
+        let room = ctx.saturating_sub(prompt);
+        let mut max_new = match req.max_new() {
             Some(0) => return Err(ApiError::invalid("max_tokens must be at least 1")),
             Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
-            None => ctx.saturating_sub(prompt),
+            None => room,
         };
+        if let Some(floor) = req.output_floor {
+            // The wording Claude Code recognizes, so it compacts the conversation (spec §10 d).
+            if prompt.saturating_add(floor) > ctx {
+                return Err(ApiError::context_length(format!(
+                    "prompt is too long: {prompt} tokens > {} maximum",
+                    ctx.saturating_sub(floor)
+                )));
+            }
+            max_new = max_new.min(room);
+        }
         if prompt.saturating_add(max_new) > ctx || max_new == 0 {
             return Err(ApiError::context_length(format!(
                 "this request needs {prompt} prompt tokens plus {max_new} completion tokens, but the \

@@ -22,6 +22,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio_stream::StreamExt;
 
+use crate::anthropic::{AnthropicError, message_json, to_chat};
 use crate::model::{Event, Hook, Job, ModelSource, Msg, ServeError, ServerConfig, spawn};
 use crate::openai::{ApiError, ChatRequest, openai_render};
 use crate::render::MsgStream;
@@ -80,6 +81,10 @@ pub fn router(state: AppState) -> Router {
         .route("/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .route("/chat/completions", post(chat))
+        .route("/v1/messages", post(messages))
+        .route("/messages", post(messages))
+        .route("/v1/messages/count_tokens", post(count_tokens))
+        .route("/messages/count_tokens", post(count_tokens))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
@@ -325,6 +330,85 @@ async fn chat(State(s): State<AppState>, body: Result<Bytes, BytesRejection>) ->
             Some(Msg::Fail(e)) => return e.into_response(),
             Some(_) => {}
             None => return ApiError::server("the request was dropped").into_response(),
+        }
+    }
+}
+
+/// A Messages request off the wire, translated and checked, or the Anthropic error to answer with.
+fn messages_request(body: Result<Bytes, BytesRejection>) -> Result<ChatRequest, AnthropicError> {
+    let body = match body {
+        Ok(b) => b,
+        Err(e) if e.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE => {
+            return Err(ApiError::too_large(format!(
+                "the request body is over the {BODY_LIMIT_TEXT} limit"
+            ))
+            .into());
+        }
+        Err(e) => return Err(AnthropicError::invalid(e.body_text())),
+    };
+    let v: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|e| AnthropicError::invalid(format!("bad JSON: {e}")))?;
+    let req = to_chat(&v)?;
+    req.check()?;
+    Ok(req)
+}
+
+/// Queues `req` on the engine thread; the receiver gets its messages.
+fn enqueue(
+    s: &AppState,
+    req: ChatRequest,
+) -> Result<tokio::sync::mpsc::UnboundedReceiver<Msg>, ApiError> {
+    let (tx, rx) = unbounded_channel();
+    // Before the send: once queued, the engine thread may take the job (and report it started).
+    (s.hook)(Event::Enqueued);
+    s.queue
+        .send(Job { req, tx })
+        .map_err(|_| ApiError::server("the engine thread is not running"))?;
+    Ok(rx)
+}
+
+async fn messages(State(s): State<AppState>, body: Result<Bytes, BytesRejection>) -> Response {
+    let req = match messages_request(body) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    let mut rx = match enqueue(&s, req) {
+        Ok(rx) => rx,
+        Err(e) => return AnthropicError::from(e).into_response(),
+    };
+    loop {
+        match rx.recv().await {
+            Some(Msg::Done(c)) => return axum::Json(message_json(&c)).into_response(),
+            Some(Msg::Fail(e)) => return AnthropicError::from(e).into_response(),
+            Some(_) => {}
+            None => {
+                return AnthropicError::from(ApiError::server("the request was dropped"))
+                    .into_response();
+            }
+        }
+    }
+}
+
+async fn count_tokens(State(s): State<AppState>, body: Result<Bytes, BytesRejection>) -> Response {
+    let mut req = match messages_request(body) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    req.count_only = true;
+    req.stream = Some(false);
+    let mut rx = match enqueue(&s, req) {
+        Ok(rx) => rx,
+        Err(e) => return AnthropicError::from(e).into_response(),
+    };
+    loop {
+        match rx.recv().await {
+            Some(Msg::Count(n)) => return axum::Json(json!({"input_tokens": n})).into_response(),
+            Some(Msg::Fail(e)) => return AnthropicError::from(e).into_response(),
+            Some(_) => {}
+            None => {
+                return AnthropicError::from(ApiError::server("the request was dropped"))
+                    .into_response();
+            }
         }
     }
 }

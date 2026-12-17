@@ -28,6 +28,13 @@ pub struct ChatRequest {
     pub stop: Option<Value>,
     /// Choices to generate; only 1 is served.
     pub n: Option<u64>,
+    /// Set by the Messages front door: `max_tokens` is clamped to the context the prompt leaves, and the prompt is
+    /// refused only when it does not leave this many tokens for output.
+    #[serde(skip)]
+    pub output_floor: Option<usize>,
+    /// Set by `count_tokens`: render and tokenize, answer the count, generate nothing.
+    #[serde(skip)]
+    pub count_only: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -92,7 +99,6 @@ pub struct Completion {
     pub tool_calls: Vec<ToolCall>,
     pub finish: &'static str,
     /// The stop string that ended generation, if one did.
-    #[allow(dead_code)] // read by the Messages front door (next commit)
     pub stop_sequence: Option<String>,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,

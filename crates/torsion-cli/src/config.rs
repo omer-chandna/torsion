@@ -25,7 +25,15 @@ pub const KEYS: &[&str] = &[
     "paths.hf_hub_dir",
     "paths.llama_cpp_dir",
     "memory.ram_safety_gb",
+    "serve.port",
+    "serve.ctx",
+    "serve.kv",
 ];
+
+/// `torsion serve`'s port, context and KV mode when neither a flag nor the config sets them.
+pub const DEFAULT_SERVE_PORT: u16 = 8090;
+pub const DEFAULT_SERVE_CTX: u64 = 32768;
+pub const DEFAULT_SERVE_KV: &str = "fp16";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -94,12 +102,25 @@ impl Default for MemoryConfig {
     }
 }
 
+/// Defaults shared by `torsion serve` and `torsion connect`, so the two agree.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct ServeConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctx: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Config {
     pub recommend: RecommendConfig,
     pub paths: PathsConfig,
     pub memory: MemoryConfig,
+    pub serve: ServeConfig,
 }
 
 /// Fails unless `s` is `any` or a quant Torsion knows; the error lists the known names.
@@ -287,6 +308,37 @@ impl Config {
                         .map_err(|_| anyhow!("invalid size '{value}' (expected GB, e.g. 2.0)"))?
                 };
             }
+            "serve.port" => {
+                self.serve.port = if none {
+                    None
+                } else {
+                    let port: u16 = value
+                        .parse()
+                        .map_err(|_| anyhow!("invalid port '{value}'"))?;
+                    if port == 0 {
+                        bail!("invalid port '0' (use 1-65535)");
+                    }
+                    Some(port)
+                };
+            }
+            "serve.ctx" => {
+                self.serve.ctx = if none {
+                    None
+                } else {
+                    match parse_ctx(value)? {
+                        0 => bail!("invalid context length '0'"),
+                        n => Some(n),
+                    }
+                };
+            }
+            "serve.kv" => {
+                if !none {
+                    value
+                        .parse::<torsion_server::KvMode>()
+                        .map_err(|e| anyhow!(e))?;
+                }
+                self.serve.kv = opt(value);
+            }
             _ => bail!("unknown key '{key}'"),
         }
         Ok(())
@@ -317,8 +369,23 @@ impl Config {
                     .join(",")
             }),
             "memory.ram_safety_gb" => Some(self.memory.ram_safety_gb.to_string()),
+            "serve.port" => self.serve.port.map(|v| v.to_string()),
+            "serve.ctx" => self.serve.ctx.map(|v| v.to_string()),
+            "serve.kv" => self.serve.kv.clone(),
             _ => None,
         }
+    }
+
+    pub fn serve_port(&self) -> u16 {
+        self.serve.port.unwrap_or(DEFAULT_SERVE_PORT)
+    }
+
+    pub fn serve_ctx(&self) -> u64 {
+        self.serve.ctx.unwrap_or(DEFAULT_SERVE_CTX)
+    }
+
+    pub fn serve_kv(&self) -> &str {
+        self.serve.kv.as_deref().unwrap_or(DEFAULT_SERVE_KV)
     }
 
     /// The RAM safety margin in bytes (decimal GB).
@@ -375,6 +442,29 @@ mod tests {
         );
         assert!(unknown_keys("not = = toml [").is_empty());
         assert!(unknown_keys(&toml::to_string_pretty(&Config::default()).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn serve_keys_default_set_and_validate() {
+        let mut c = Config::default();
+        assert_eq!(
+            (c.serve_port(), c.serve_ctx(), c.serve_kv()),
+            (8090, 32768, "fp16")
+        );
+        c.set("serve.port", "8123").unwrap();
+        c.set("serve.ctx", "80K").unwrap();
+        c.set("serve.kv", "kv8").unwrap();
+        assert_eq!(
+            (c.serve_port(), c.serve_ctx(), c.serve_kv()),
+            (8123, 81920, "kv8")
+        );
+        assert_eq!(c.get("serve.ctx").as_deref(), Some("81920"));
+        assert!(c.set("serve.kv", "kv3").is_err());
+        assert!(c.set("serve.port", "99999").is_err());
+        assert!(c.set("serve.port", "0").is_err());
+        assert!(c.set("serve.ctx", "0").is_err());
+        c.set("serve.kv", "none").unwrap();
+        assert_eq!(c.serve_kv(), "fp16");
     }
 
     #[test]

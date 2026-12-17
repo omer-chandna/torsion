@@ -26,6 +26,8 @@ torsion models                # GGUFs already on disk (Ollama, LM Studio, Huggin
 torsion pull qwen4-35b-a3b:q6_k   # resumable, SHA-256 verified download (~51 GB; q4_k_m is ~35 GB)
 torsion config set recommend.quant q5_k_m
 torsion config get recommend.quant
+torsion config set serve.ctx 80K   # torsion serve and torsion connect defaults: serve.port, serve.ctx, serve.kv
+torsion config set serve.kv kv8
 torsion config path
 ```
 
@@ -48,7 +50,29 @@ The server reuses the previous request's prompt: when a conversation grows by a 
 
 The API has no authentication. It reads a POST body only when it is sent as `Content-Type: application/json` (else 415), and on a loopback address (the default is 127.0.0.1) it answers only requests addressed to `localhost`, `127.0.0.1` or `[::1]` (else 403), so web pages open in your browser cannot use it. A `--host` that is not a loopback address lets every machine that can reach it use the API; `torsion serve` warns when it starts that way.
 
-A request whose prompt plus `max_tokens` is longer than `--ctx` gets a 400 `context_length_exceeded`, so give OpenCode a model limit that fits. In `opencode.json`:
+A request whose prompt plus `max_tokens` is longer than `--ctx` gets a 400 `context_length_exceeded`, so the agent must know the context `torsion serve` runs with.
+
+### Connect a coding agent
+
+`torsion connect opencode` makes a local model OpenCode's coder: OpenCode's own model keeps the conversation and the planning, and hands substantial coding to a `torsion-coder` subagent that runs on `torsion serve`.
+
+```
+torsion connect opencode                       # every project; the coder runs the only model torsion serve can run here
+torsion connect opencode --model qwen35-9b:q4_k_m --ctx 80K
+torsion connect opencode --project             # only the current directory's project
+torsion connect --status                       # what is connected, and whether torsion serve is up
+torsion connect opencode --undo                # put everything back (add --project for a project)
+```
+
+It writes three things, and prints each path:
+
+- a `torsion` provider in `~/.config/opencode/opencode.json` (or `opencode.jsonc`, keeping its comments), with the model's context and output limits;
+- the subagent, `~/.config/opencode/agents/torsion-coder.md`;
+- a marked delegation block in `~/.config/opencode/AGENTS.md`, or in the `CLAUDE.md` OpenCode already reads when there is no `AGENTS.md`.
+
+With `--project` the same go to `opencode.json`, `.opencode/agents/` and `AGENTS.md` in the current directory. `--port` and `--ctx` default to the config's `serve.port` and `serve.ctx`, so set those once and `torsion serve` and `torsion connect` agree. After changing `--ctx`, run `torsion connect` again so OpenCode's limit follows. Connect refuses to overwrite a file or setting it did not write, and names it; `--force` overwrites it, and `--undo` still puts your version back. Undo restores each file as it was, unless you changed it since: then it removes only Torsion's entries and keeps your changes. A file whose Torsion part you changed is left as it is, and undo names it and the backup of its original. Connect writes through symlinks (a config linked into a dotfiles directory stays linked) and keeps each file's permissions. Like OpenCode, it uses `$XDG_CONFIG_HOME/opencode` in place of `~/.config/opencode` when that variable is set. The backups live in the data directory, under `connect/`, readable only by you.
+
+To set OpenCode up by hand instead, add this to `opencode.json`:
 
 ```json
 {
@@ -70,6 +94,8 @@ A request whose prompt plus `max_tokens` is longer than `--ctx` gets a 400 `cont
 ```
 
 Replace `<name from torsion models>` with the name `torsion models` prints for your GGUF (a catalog id such as `qwen4-35b-a3b:q6_k` also works, and is needed when two quants share a name); it is the key under `models`. Keep `context` equal to `--ctx`.
+
+If OpenCode hangs at start on a machine with no internet access, it is fetching its model list: start it with `OPENCODE_DISABLE_MODELS_FETCH=1`.
 
 `torsion bench` runs six coding prompts (warm-up, then the best of `--reps` runs of 256 tokens each), prints decode and prompt tokens per second per task and their geometric mean, and with `--output` saves those numbers and the generated tokens as JSON.
 

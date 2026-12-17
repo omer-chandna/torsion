@@ -2,6 +2,7 @@
 
 pub mod bench;
 pub mod config;
+pub mod connect;
 pub mod hw;
 pub mod models;
 pub mod pull;

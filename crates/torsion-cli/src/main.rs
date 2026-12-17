@@ -1,5 +1,6 @@
 mod commands;
 mod config;
+mod connect;
 mod model_source;
 mod paths;
 mod table;
@@ -30,6 +31,8 @@ enum Command {
     Serve(commands::serve::Args),
     /// Measure decode speed on a model.
     Bench(commands::bench::Args),
+    /// Connect a coding agent to torsion serve, e.g. `torsion connect opencode`.
+    Connect(commands::connect::Args),
 }
 
 fn version_string() -> String {
@@ -57,6 +60,7 @@ fn main() {
         Command::Config(a) => commands::config::run(a),
         Command::Serve(a) => commands::serve::run(a),
         Command::Bench(a) => commands::bench::run(a),
+        Command::Connect(a) => commands::connect::run(a),
     };
     if let Err(e) = result {
         eprintln!("error: {e:#}");

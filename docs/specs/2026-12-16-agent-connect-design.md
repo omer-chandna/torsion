@@ -96,8 +96,9 @@ IDE, chat UI or agent of its own.
     logins depend on it), forwarding error bodies unmodified, and streaming without buffering.
   - **OpenCode**: agents are Markdown files (`~/.config/opencode/agents/<name>.md`) with `mode: subagent` and
     `model: provider/model`; a subagent may use a different provider than the primary agent. So OpenCode needs no
-    pass-through: Torsion is just one more provider. OpenCode's provider config format has changed since the
-    README was written (`providers.<id>.package` / `settings.baseURL`, not `provider.<id>.npm` / `options`).
+    pass-through: Torsion is just one more provider. OpenCode's docs on main describe a V2 provider format
+    (`providers.<id>.package` / `settings.baseURL`), but the current release (1.19.6) runs the V1 format
+    (`provider.<id>.npm` / `options.baseURL`), which V2 also reads; connect writes V1 (§10).
 - Torsion's server runs one generation at a time on one engine thread (main §2 non-goal "serving many users").
 
 ## 4. Approaches considered — **chosen: 1**
@@ -136,10 +137,11 @@ $ torsion usage --since 7d
 ```
 
 - `--model <name>`: the local model for the coder (a name from `torsion models` or a catalog id). Default: the
-  downloaded model that `torsion recommend` ranks first among those an engine in this build runs; if none,
-  connect stops and says what to `torsion pull`.
+  only model an engine in this build runs; with none, connect stops and says what to `torsion pull`; with several,
+  it lists them and asks for `--model`.
 - `--project`: write the agent's project-level config in the current directory instead of the user-level one.
-- `--port`: the port `torsion serve` uses (default 8090; also read from config `serve.port` if set).
+- `--port`, `--ctx`: what `torsion serve` uses. Both commands default to config `serve.port` / `serve.ctx`, then
+  8090 / 32768, so they agree unless one is overridden.
 - Connect checks that a `torsion serve` answers on that port and warns (does not fail) if not.
 
 ### 5.2 Wiring per agent
@@ -148,7 +150,7 @@ $ torsion usage --since 7d
 |---|---|---|
 | API Torsion serves locally | Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`) | OpenAI Chat Completions (exists) |
 | Frontier traffic | forwarded by Torsion to `https://api.anthropic.com` | direct from OpenCode; Torsion never sees it |
-| Settings written | `~/.claude/settings.json` `env`: `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (= `--ctx`) | `~/.config/opencode/opencode.json(c)`: `providers.torsion` (openai-compatible package, `settings.baseURL`, the model with `limit.context`/`limit.output`) |
+| Settings written | `~/.claude/settings.json` `env`: `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (= `--ctx`) | `~/.config/opencode/opencode.json(c)`: `provider.torsion` (V1 shape, read by OpenCode 1 and 2: `npm: @ai-sdk/openai-compatible`, `options.baseURL`, the model with `limit.context`/`limit.output`; see 10) |
 | Coder definition | `~/.claude/agents/torsion-coder.md` (`model: <local id>`, description, system prompt) | `~/.config/opencode/agents/torsion-coder.md` (`mode: subagent`, `model: torsion/<local id>`) |
 | Delegation block | `~/.claude/CLAUDE.md` | `~/.config/opencode/AGENTS.md` |
 
@@ -243,8 +245,10 @@ One canonical text lives in the repo (`crates/torsion-cli/assets/coder/`), rende
 
 **Delegation block** (approved by the author, 2026-12-16): frontier models often ignore a custom subagent's
 description and skip reviews nothing reminds them of, so connect also appends a short block to the agent's global
-instructions file (table in 5.2), between `<!-- torsion-connect:begin -->` and `<!-- torsion-connect:end -->`
-markers. It states the same protocol as the description in imperative form: delegate substantial implementation
+instructions file (table in 5.2), between `<!-- torsion-connect:begin <agent> -->` and
+`<!-- torsion-connect:end <agent> -->` markers. OpenCode reads a folder's `CLAUDE.md` only when it has no
+`AGENTS.md` (and `~/.claude/CLAUDE.md` when there is no global `AGENTS.md`), so connect never creates an
+`AGENTS.md` that would hide one: the block goes into the file OpenCode already reads. It states the same protocol as the description in imperative form: delegate substantial implementation
 to `torsion-coder` by default, one at a time, with a self-contained task; review its diff before accepting or
 reporting done; send back with notes at most twice, then finish yourself; do small edits yourself. With
 `--project`, the block goes into the project's `CLAUDE.md` / `AGENTS.md` instead. (Builder's call: no
@@ -275,11 +279,11 @@ frontier traffic does not pass through Torsion, so its frontier columns stay emp
 
 ### 5.8 Config editing, backup and undo
 
-- Before the first change to an agent, connect copies every file it will touch into
-  `~/.torsion/connect/<agent>/<timestamp>/` with a manifest (path, existed or not, SHA-256 after Torsion's
-  write). `--undo` restores the newest backup: files that did not exist are deleted, others restored — but only
-  if the current file still matches the SHA-256 Torsion wrote; otherwise it stops and prints what to remove by
-  hand, so later user edits are never lost.
+- One backup per connection (agent + scope), in `<data>/connect/<key>/`: the first connect copies each file it
+  will touch and records whether it existed; later connects add files not yet recorded and update the SHA-256 of
+  what Torsion wrote. `--undo` returns every file to its state before the first connect (files that did not exist
+  are deleted) — but only where the current file still matches the SHA-256 Torsion wrote; a file the user changed
+  since is left alone and reported, so later user edits are never lost.
 - Edits are minimal and structural: JSON via a parse–modify–write that keeps key order; JSONC (OpenCode) via an
   edit that preserves comments, or if the builder finds no reliable way, connect prints the snippet and asks the
   user to paste it; TOML via `toml_edit` (keeps comments and layout).
@@ -365,3 +369,71 @@ are built and tested against it.
 - The JSONC editing method for OpenCode.
 - How `torsion serve` learns the config override for the upstream (config file keys, flags).
 - A later, separate design: running `torsion serve` as a login service so connected agents never find it down.
+
+## 10. Spike findings (C0, 2026-12-16)
+
+Run in a dev container against fake servers that log every request (path, method, header names, `model`, token
+limits, tool names) and script the frontier model to delegate once to `torsion-coder`. No GPU, no real account.
+
+### OpenCode 1.19.6 (`opencode-ai` on npm, the current release)
+
+- **The release still runs the V1 config.** With the V2 shape (`providers` / `package` / `settings.baseURL`, as
+  OpenCode's docs on `main` describe) it logs `configuration compatibility diagnostic … path=["providers"]
+  kind=unsupported action="Omitted native setting that cannot be represented in V1"` and the provider is missing.
+  The V1 shape (`provider.<id>.npm = "@ai-sdk/openai-compatible"`, `options.baseURL`, `models.<id>.limit`) works,
+  and OpenCode's V2 migration guide says V2 reads V1 config unchanged. **So connect writes the V1 shape**
+  (`provider.torsion`), which the README already documents; section 5.2's V2 keys are superseded.
+- A subagent file `~/.config/opencode/agents/torsion-coder.md` with `mode: subagent` and
+  `model: torsion/qwen35-9b:q4_k_m` (a `:` in the model id is fine) routes the coder's requests to the Torsion
+  provider while the primary agent stays on its own provider: the primary's requests reached the "frontier"
+  server, the coder's (`x-opencode-parent-session-id` set) reached the "torsion" server with
+  `model: qwen35-9b:q4_k_m`.
+- No API key or `env` entry is needed for the Torsion provider.
+- The coder's `max_tokens` is the model's `limit.output` (8192 sent for `limit.output = 8192`); the primary sent
+  32000. So for OpenCode, `limit.output` alone keeps prompt + output inside `--ctx` as long as
+  `limit.context` = `--ctx`.
+- The coder gets `bash, edit, glob, grep, read, skill, webfetch, write` and no `task` tool, so it cannot start
+  subagents of its own; no permission rule is needed.
+- The coder's first request was ~15.6 KB (OpenCode's system prompt plus tools, ~4K tokens) before the task text:
+  the common prefix the prefix cache reuses between coder tasks.
+- The subagent tool is `task(description, prompt, subagent_type, task_id?)`; the primary chooses by the agent's
+  `description`, as designed.
+- In an offline environment OpenCode hangs fetching its model catalog unless `OPENCODE_DISABLE_MODELS_FETCH=1`
+  (worth a line in the README's troubleshooting, not something connect sets).
+
+### Claude Code 2.1.350
+
+- **(a) A non-Claude model id in a subagent works.** `model: qwen35-9b:q4_k_m` in
+  `~/.claude/agents/torsion-coder.md` sends that subagent's requests to `ANTHROPIC_BASE_URL` with
+  `"model": "qwen35-9b:q4_k_m"`; the main conversation's requests keep `claude-opus-5-5`. The `haiku` fallback is
+  not needed.
+- **(b) The coder is sent `max_tokens: 32000`** (the main model: 128000), with or without
+  `CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768`. The clamp in 5.4 is required: without it every coder request at
+  `--ctx 32768` would be refused.
+- **(c)** `CLAUDE_CODE_MAX_CONTEXT_TOKENS` had no visible effect on request size or `max_tokens` in a one-turn
+  task; whether it moves the coder's compaction point is checked in the live run (C2 checklist).
+- **(d) The too-long wording is recognized.** A 400 `invalid_request_error` with message
+  `prompt is too long: 40000 tokens > 32768 maximum` is parsed: the subagent ends with "Prompt is too long · the
+  request is ~40000 tokens (limit 32768) but this conversation is only ~2196 tokens … A single-exchange
+  conversation cannot be compacted", and the main model receives a `failed` task notification with that text. A
+  longer coder conversation would be compacted. So a request whose fixed prefix (system prompt + tools) alone
+  exceeds `--ctx` cannot be rescued by compaction: `--ctx` must be well above the coder's ~7K-token prefix.
+- **(e) Traffic to the base URL:** one `HEAD /api/hello`, then only `POST /v1/messages?beta=true` (streaming). No
+  `count_tokens`, no `GET /v1/models` (discovery is off by default). Request headers: `anthropic-version`,
+  `anthropic-beta` (the coder's list differs from the main model's), `x-api-key` (API key login; `Authorization`
+  with a subscription login per the gateway docs), `x-app`, `X-Claude-Code-Session-Id`,
+  `x-claude-code-agent-id` (subagent requests only), `anthropic-dangerous-direct-browser-access`, `X-Stainless-*`.
+  Bodies carry `thinking`, `output_config`, `context_management`, `metadata`, `cache_control` blocks, which the
+  Messages front door must accept and ignore for local models.
+- **Subagents run in the background by default** ("Async agent launched successfully"): the main model can
+  continue, and can launch a second coder before the first ends. Torsion's queue serializes them; the delegation
+  block's "one at a time" rule matters more than expected.
+- **The coder is offered the `Agent` tool** (and `Skill`, `ToolSearch`). The C2 agent file should drop `Agent`
+  from the coder's tools (`disallowedTools`), so it cannot start subagents of its own.
+- The coder's first request was ~28 KB (~7K tokens) of Claude Code system prompt and tools before the task.
+- **(f) Gateway-gated features:** `cli.js` has one first-party base-URL check (host `api.anthropic.com`) with four
+  call sites. Those traced gate account features that also need an OAuth token or key: settings sync
+  (`/api/claude_code/user_settings`) and two account-level checks; event logging posts to `api.anthropic.com`
+  directly. Tool search stayed on behind the gateway (the `ToolSearch` tool was offered). No inference feature
+  was seen turned off. C2 maps the four call sites exactly and fills the 5.9 table; until then connect's warning
+  list for Claude Code is: settings sync.

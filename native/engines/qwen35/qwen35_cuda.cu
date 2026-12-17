@@ -1759,14 +1759,29 @@ Act act_hq(const Bufs& b) { return b.pf ? Act{nullptr, nullptr, b.a16} : Act{b.h
 Act act_aq(const Bufs& b) { return b.pf ? Act{nullptr, nullptr, b.a16} : Act{b.aq, b.ad, nullptr}; }
 Act act_fq(const Bufs& b) { return b.pf ? Act{nullptr, nullptr, b.a16} : Act{b.fq, b.fd, nullptr}; }
 
-// Pipelined int8 GEMM for one Q4_K / Q6_K matrix. BN tokens per block, S cp.async stages, MB blocks per SM; the
-// shared-memory limit is raised on first use of each instantiation (std::call_once: engines may run on any thread).
-template <int BN, int S, int MB>
+// Pipelined int8 GEMM for one Q4_K / Q6_K matrix. BN tokens per block, S cp.async stages, MB blocks per SM; U4 >= 0
+// runs Q4_K matrices on k_mmq4u (unpacked shared-memory tiles, loop order U4) instead of k_mmq4. Q6_K matrices always
+// run k_mmq6. The shared-memory limit is raised on first use of each instantiation (std::call_once: engines may run
+// on any thread).
+template <int BN, int S, int MB, int U4 = -1>
 void mmq_launch(const QMat& W, const int8_t* xq, const float* xd, const float* xsd, float* y, int T, int ldy,
                 int nsplit, cudaStream_t s) {
     using namespace akd::qgemm;
     static constexpr int S6 = S > 2 ? 2 : S;  // Q6_K's 176-byte weight rows: 3 stages of 64 tokens would exceed 99 KB
     const dim3 g((T + BN - 1) / BN, (W.rows + BM - 1) / BM, nsplit);
+    if constexpr (U4 >= 0) {
+        if (W.type == 1) {
+            static std::once_flag once;
+            std::call_once(once, [] {
+                cudaFuncSetAttribute(reinterpret_cast<const void*>(k_mmq4u<BN, S, false, U4>),
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(u4_smem_bytes<BN, S>()));
+            });
+            k_mmq4u<BN, S, false, U4>
+                <<<g, NT, u4_smem_bytes<BN, S>(), s>>>(W.w, xq, xd, xsd, y, W.rows, W.K, T, ldy, nsplit);
+            return;
+        }
+    }
     if (W.type == 1) {
         static std::once_flag once;
         std::call_once(once, [] {
@@ -1786,30 +1801,47 @@ void mmq_launch(const QMat& W, const int8_t* xq, const float* xd, const float* x
 
 // Configurations (tunable mmq_short for chunks <= 64 tokens, default 0; mmq_long above, default 2):
 //   0: BN 64, 3 stages, 1 block / SM     1: BN 64, 2 stages, 2 blocks / SM     2: BN 128, 2 stages, 1 block / SM
-// RTX 4060 GEMM ms per chunk (T = 64 / 128 / 256 / 512 / 1024):
+//   3: as 2, Q4_K on k_mmq4u (loop order 0)                4: as 0, Q4_K on k_mmq4u (loop order 1)
+// Q6_K matrices run k_mmq6 at the configuration's BN, stages and blocks per SM in every configuration. Configurations
+// 0-2, RTX 4060 GEMM ms per chunk (T = 64 / 128 / 256 / 512 / 1024, qwen-coder-kernel's gemm bench):
 //   0: 49.1 / 77.6 / 149.7 / 288.6 / 560.7   1: 54.8 / 83.9 / 155.0 / 296.4 / 572.4   2: 70.2 / 66.1 / 119.1 / 234.1 / 440.7
-// Tile size (data reuse) matters more than occupancy.
+// Tile size (data reuse) matters more than occupancy. All Q4_K GEMMs of one T-token chunk of Qwen3.8 9B (FFN gate +
+// up fused, 32 layers), ms, Nsight Compute, config 0 / 2 / 3 / 4:
+//   T = 64: 30.6 / 48.7 / 47.4 / 30.9   128: 53.3 / 51.8 / 47.4 / 51.0   256: 103.0 / 90.6 / 80.6 / 96.7
+//   512: 196.8 / 174.8 / 154.2 / 183.3   1024: 358.8 / 308.2 / 273.0 / 329.1
 void mmq_dispatch(const QMat& W, const int8_t* xq, const float* xd, const float* xsd, float* y, int T, int ldy,
                   int cfg, int nsplit, cudaStream_t s) {
     if (cfg == 1) mmq_launch<64, 2, 2>(W, xq, xd, xsd, y, T, ldy, nsplit, s);
     else if (cfg == 2) mmq_launch<128, 2, 1>(W, xq, xd, xsd, y, T, ldy, nsplit, s);
+    else if (cfg == 3) mmq_launch<128, 2, 1, 0>(W, xq, xd, xsd, y, T, ldy, nsplit, s);
+    else if (cfg == 4) mmq_launch<64, 3, 1, 1>(W, xq, xd, xsd, y, T, ldy, nsplit, s);
     else mmq_launch<64, 3, 1>(W, xq, xd, xsd, y, T, ldy, nsplit, s);
 }
 
-// Fused FFN gate + up + SiLU (k_mmq4<..., GLU>): fp16 silu(gate) * up of T columns into o16 (ff apart). Activations
-// must already be quantized (xq8 / xd8 / xsd8).
-template <int BN, int S>
+// Fused FFN gate + up + SiLU (k_mmq4<..., GLU>, or k_mmq4u<..., GLU, U4> when U4 >= 0): fp16 silu(gate) * up of T
+// columns into o16 (ff apart). Activations must already be quantized (xq8 / xd8 / xsd8).
+template <int BN, int S, int U4 = -1>
 void glu_launch(const QMat& G, const QMat& U, const int8_t* xq, const float* xd, const float* xsd, __half* o16, int T,
                 cudaStream_t s) {
     using namespace akd::qgemm;
-    static std::once_flag once;
-    std::call_once(once, [] {
-        cudaFuncSetAttribute(reinterpret_cast<const void*>(k_mmq4<BN, S, 1, 0, true>),
-                             cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(p4_smem_bytes<BN, S>()));
-    });
     const dim3 g((T + BN - 1) / BN, (G.rows + BM / 2 - 1) / (BM / 2), 1);
-    k_mmq4<BN, S, 1, 0, true><<<g, NT, p4_smem_bytes<BN, S>(), s>>>(G.w, xq, xd, xsd, reinterpret_cast<float*>(o16),
-                                                                     G.rows, G.K, T, G.rows, 1, U.w);
+    if constexpr (U4 >= 0) {
+        static std::once_flag once;
+        std::call_once(once, [] {
+            cudaFuncSetAttribute(reinterpret_cast<const void*>(k_mmq4u<BN, S, true, U4>),
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(u4_smem_bytes<BN, S>()));
+        });
+        k_mmq4u<BN, S, true, U4><<<g, NT, u4_smem_bytes<BN, S>(), s>>>(
+            G.w, xq, xd, xsd, reinterpret_cast<float*>(o16), G.rows, G.K, T, G.rows, 1, U.w);
+    } else {
+        static std::once_flag once;
+        std::call_once(once, [] {
+            cudaFuncSetAttribute(reinterpret_cast<const void*>(k_mmq4<BN, S, 1, 0, true>),
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(p4_smem_bytes<BN, S>()));
+        });
+        k_mmq4<BN, S, 1, 0, true><<<g, NT, p4_smem_bytes<BN, S>(), s>>>(
+            G.w, xq, xd, xsd, reinterpret_cast<float*>(o16), G.rows, G.K, T, G.rows, 1, U.w);
+    }
 }
 
 // Floats of split-K partials the split choice budgets for a chunk of kPfCols columns (4 splits of a d-row matrix over
@@ -2013,6 +2045,8 @@ ak_status emit_ffn(ak_q35_model* m, const Bufs& b, const Layer& L, int T, Prof* 
         k_quant_x8<<<dim3(L.wgate.K / 256, T), 256, 0, s>>>(hq.h, L.wgate.K, m->xq8, m->xd8, m->xsd8);
         const int cfg = T <= 64 ? m->mmq_short : m->mmq_long;
         if (cfg == 2) glu_launch<128, 2>(L.wgate, L.wup, m->xq8, m->xd8, m->xsd8, fq.h, T, s);
+        else if (cfg == 3) glu_launch<128, 2, 0>(L.wgate, L.wup, m->xq8, m->xd8, m->xsd8, fq.h, T, s);
+        else if (cfg == 4) glu_launch<64, 3, 1>(L.wgate, L.wup, m->xq8, m->xd8, m->xsd8, fq.h, T, s);
         else glu_launch<64, 3>(L.wgate, L.wup, m->xq8, m->xd8, m->xsd8, fq.h, T, s);
         st = ck(cudaGetLastError());
         mark(p, s, kKGemvGateUp);
@@ -2330,12 +2364,13 @@ ak_status ensure_pf(ak_q35_model* m) {
 }
 
 // Next GEMM chunk length for `rem` tokens left: the balanced share ceil(rem / parts), parts = ceil(rem / pf_cols),
-// rounded up to a whole token tile (the BN of the configuration the chunk will use: 128 for config 2, else 64) so the
-// last tile of every chunk but the final one is full, and never past the remainder or pf_cols.
+// rounded up to a whole token tile (the BN of the configuration the chunk will use: 128 for configs 2 and 3, else 64)
+// so the last tile of every chunk but the final one is full, and never past the remainder or pf_cols.
 int pf_chunk_len(const ak_q35_model* m, int rem) {
     const int parts = (rem + m->pf_cols - 1) / m->pf_cols;
     const int share = (rem + parts - 1) / parts;
-    const int tile = (share <= 64 ? m->mmq_short : m->mmq_long) == 2 ? 128 : 64;
+    const int cfg = share <= 64 ? m->mmq_short : m->mmq_long;
+    const int tile = cfg == 2 || cfg == 3 ? 128 : 64;
     return std::min(rem, std::min(m->pf_cols, (share + tile - 1) / tile * tile));
 }
 
@@ -2924,8 +2959,8 @@ const torsion_tunable kTunables[kTCount] = {
     {"glu_fused", 1, 0, 1, 1, nullptr},
     {"kv8", 1, 0, 1, 0, nullptr},
     {"pf_cols", 0, kPfMin + 1, 4096, kPfCols, nullptr},
-    {"mmq_short", 0, 0, 2, 0, nullptr},
-    {"mmq_long", 0, 0, 2, 2, nullptr},
+    {"mmq_short", 0, 0, 4, 0, nullptr},
+    {"mmq_long", 0, 0, 4, 2, nullptr},
     {"draft_vocab", 0, 1, 1 << 30, 65536, nullptr},
 };
 

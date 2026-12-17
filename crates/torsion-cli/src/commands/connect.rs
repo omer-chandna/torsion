@@ -200,8 +200,8 @@ fn status() -> Result<()> {
         {
             rows.push(vec![
                 agent.id().to_string(),
+                "-".to_string(),
                 "not connected".to_string(),
-                String::new(),
                 String::new(),
                 String::new(),
                 String::new(),

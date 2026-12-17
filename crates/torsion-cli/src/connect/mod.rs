@@ -4,7 +4,9 @@
 //! touches, and undoes them.
 
 pub mod block;
+pub mod coder;
 pub mod jsonc;
+pub mod opencode;
 pub mod store;
 
 use serde::{Deserialize, Serialize};

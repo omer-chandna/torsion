@@ -1760,9 +1760,9 @@ Act act_aq(const Bufs& b) { return b.pf ? Act{nullptr, nullptr, b.a16} : Act{b.a
 Act act_fq(const Bufs& b) { return b.pf ? Act{nullptr, nullptr, b.a16} : Act{b.fq, b.fd, nullptr}; }
 
 // Pipelined int8 GEMM for one Q4_K / Q6_K matrix. BN tokens per block, S cp.async stages, MB blocks per SM; U4 >= 0
-// runs Q4_K matrices on k_mmq4u (unpacked shared-memory tiles, loop order U4) instead of k_mmq4. Q6_K matrices always
-// run k_mmq6. The shared-memory limit is raised on first use of each instantiation (std::call_once: engines may run
-// on any thread).
+// runs the kernels on unpacked shared-memory tiles instead of k_mmq4 / k_mmq6: Q4_K matrices on k_mmq4u (loop order
+// U4), Q6_K matrices on k_mmq6u. The shared-memory limit is raised on first use of each instantiation
+// (std::call_once: engines may run on any thread).
 template <int BN, int S, int MB, int U4 = -1>
 void mmq_launch(const QMat& W, const int8_t* xq, const float* xd, const float* xsd, float* y, int T, int ldy,
                 int nsplit, cudaStream_t s) {
@@ -1779,8 +1779,17 @@ void mmq_launch(const QMat& W, const int8_t* xq, const float* xd, const float* x
             });
             k_mmq4u<BN, S, false, U4>
                 <<<g, NT, u4_smem_bytes<BN, S>(), s>>>(W.w, xq, xd, xsd, y, W.rows, W.K, T, ldy, nsplit);
-            return;
+        } else {
+            static std::once_flag once;
+            std::call_once(once, [] {
+                cudaFuncSetAttribute(reinterpret_cast<const void*>(k_mmq6u<BN, S>),
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(u6_smem_bytes<BN, S>()));
+            });
+            k_mmq6u<BN, S>
+                <<<g, NT, u6_smem_bytes<BN, S>(), s>>>(W.w, xq, xd, xsd, y, W.rows, W.K, T, ldy, nsplit);
         }
+        return;
     }
     if (W.type == 1) {
         static std::once_flag once;
@@ -1801,14 +1810,18 @@ void mmq_launch(const QMat& W, const int8_t* xq, const float* xd, const float* x
 
 // Configurations (tunable mmq_short for chunks <= 64 tokens, default 0; mmq_long above, default 2):
 //   0: BN 64, 3 stages, 1 block / SM     1: BN 64, 2 stages, 2 blocks / SM     2: BN 128, 2 stages, 1 block / SM
-//   3: as 2, Q4_K on k_mmq4u (loop order 0)                4: as 0, Q4_K on k_mmq4u (loop order 1)
-// Q6_K matrices run k_mmq6 at the configuration's BN, stages and blocks per SM in every configuration. Configurations
-// 0-2, RTX 4060 GEMM ms per chunk (T = 64 / 128 / 256 / 512 / 1024, qwen-coder-kernel's gemm bench):
+//   3: as 2 on k_mmq4u (loop order 0) / k_mmq6u            4: as 0 on k_mmq4u (loop order 1) / k_mmq6u
+// Q6_K matrices run k_mmq6 at the configuration's BN, at most 2 stages and its blocks per SM in configurations 0-2,
+// k_mmq6u at the configuration's BN and stages in 3 and 4. Configurations 0-2, RTX 4060 GEMM ms per chunk
+// (T = 64 / 128 / 256 / 512 / 1024, qwen-coder-kernel's gemm bench):
 //   0: 49.1 / 77.6 / 149.7 / 288.6 / 560.7   1: 54.8 / 83.9 / 155.0 / 296.4 / 572.4   2: 70.2 / 66.1 / 119.1 / 234.1 / 440.7
 // Tile size (data reuse) matters more than occupancy. All Q4_K GEMMs of one T-token chunk of Qwen3.8 9B (FFN gate +
 // up fused, 32 layers), ms, Nsight Compute, config 0 / 2 / 3 / 4:
 //   T = 64: 30.6 / 48.7 / 47.4 / 30.9   128: 53.3 / 51.8 / 47.4 / 51.0   256: 103.0 / 90.6 / 80.6 / 96.7
 //   512: 196.8 / 174.8 / 154.2 / 183.3   1024: 358.8 / 308.2 / 273.0 / 329.1
+// All Q6_K GEMMs of the same chunks (k_mmq6 in 0 / 2, k_mmq6u in 3 / 4):
+//   T = 64: 11.1 / 15.2 / 14.1 / 9.6   128: 17.7 / 15.3 / 14.0 / 14.4   256: 34.1 / 24.6 / 21.8 / 26.8
+//   512: 63.5 / 47.3 / 41.0 / 49.0   1024: 114.3 / 81.9 / 71.5 / 89.2
 void mmq_dispatch(const QMat& W, const int8_t* xq, const float* xd, const float* xsd, float* y, int T, int ldy,
                   int cfg, int nsplit, cudaStream_t s) {
     if (cfg == 1) mmq_launch<64, 2, 2>(W, xq, xd, xsd, y, T, ldy, nsplit, s);
@@ -1879,9 +1892,10 @@ int splitk_choose(const ak_q35_model* m, int blocks, int per_sm, int K, int T, i
 // whatever pf_cols, mmq_short and mmq_long are. A column's sums then depend neither on the length of the chunk it ran
 // in (a restored prefix ran in the chunks of an earlier request and must give the bits of a fresh prefill of the whole
 // sequence) nor on a tunable (every value of pf_cols and the mmq configurations is arithmetic-preserving). Splits
-// change the order of the K sum (k_splitk_sum adds the planes); the tile configuration does not (k_mmq4 / k_mmq6
-// accumulate each output over K in the same order for every BN and stage count). The scratch is sized for the chosen
-// splits at the largest chunk (ensure_pf): z * T * rows <= splitk_budget * pf_cols / kPfCols for every T <= pf_cols.
+// change the order of the K sum (k_splitk_sum adds the planes); the tile configuration does not (k_mmq4 / k_mmq4u and
+// k_mmq6 / k_mmq6u accumulate each output over K in the same order for every BN, stage count and loop order). The
+// scratch is sized for the chosen splits at the largest chunk (ensure_pf): z * T * rows <= splitk_budget * pf_cols /
+// kPfCols for every T <= pf_cols.
 int prefill_splits(const ak_q35_model* m, const QMat& W) {
     using akd::qgemm::BM;
     constexpr int T = kPfCols, bn = 128;

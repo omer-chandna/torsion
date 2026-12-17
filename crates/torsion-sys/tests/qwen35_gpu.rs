@@ -381,6 +381,15 @@ fn prefill_is_bit_identical_across_tunables() {
     for cols in [1000, 512, 4096, 200, 130] {
         sets.push(vec![("pf_cols", cols)]);
     }
+    // Configurations 3+ (the unpacked-tile kernels) on the unfused gate / up path and in chunks that are not
+    // whole tiles (130 = 128 + 2; 40 < the 64-token tile, so every short chunk is a partial tile).
+    for v in range("mmq_long").filter(|&v| v >= 3) {
+        sets.push(vec![("glu_fused", 0), ("mmq_long", v)]);
+        sets.push(vec![("pf_cols", 130), ("mmq_long", v)]);
+    }
+    for v in range("mmq_short").filter(|&v| v >= 3) {
+        sets.push(vec![("pf_cols", 40), ("glu_fused", 0), ("mmq_short", v)]);
+    }
     for set in &sets {
         // One qwen35 engine per process: it is dropped at the end of each iteration.
         let mut e = create(&desc, set);

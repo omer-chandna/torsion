@@ -78,7 +78,8 @@ restore that leaves 1-70 tokens now takes ~41-68 ms instead of 21-62 ms, and the
    - per stage, the block's loader warps unpack the raw Q4_K / Q6_K bytes once into int8 tiles and per-32 float
      scales (`d * sc`, `dmin * m`, computed with today's expressions) in shared memory;
    - compute warps load operands with `ldmatrix` and run the same `mma` and the same epilogue
-     (`fmaf(ra * xd, c, fmaf(-rb, xs, o))`, sub-blocks in K order), so every output is bit-identical;
+     (Q4_K: `fmaf(ra * xd, c, fmaf(-rb, xs, o))`, sub-blocks in K order; Q6_K: `fmaf(rs * xd, c, o)` per 16-group in
+     `k_mmq6`'s order, per 128-wide stage k / 16 = 0, 2, 4, 6, 1, 3, 5, 7), so every output is bit-identical;
    - selected through the existing `mmq_short` / `mmq_long` tunables, so the old kernels stay available for A/B and
      as a fallback.
    - Gate: bit-identical outputs against the current kernels on every matrix shape of the model (bench and GPU

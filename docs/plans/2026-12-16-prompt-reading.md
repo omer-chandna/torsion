@@ -180,8 +180,9 @@ fn prefill_is_bit_identical_across_tunables() {
 **Files:** as Task 3, kernel `k_mmq6u<BM, BN, S>`.
 
 **Interfaces:** as Task 3; the Q6_K epilogue to keep is `k_mmq6`'s
-`o = fmaf(rs * xd, i2f_small(c), o)` per 16-group, groups in K order (`qgemm.cuh` ~1109-1112), with `rs` computed
-by today's expression.
+`o = fmaf(rs * xd, i2f_small(c), o)` per 16-group, groups in `k_mmq6`'s order (`qgemm.cuh` ~1109-1112): per
+128-wide stage the 16-groups k / 16 = 0, 2, 4, 6, 1, 3, 5, 7 (its loop runs `l / 16` outside the quarter `q`), not K
+order; `rs` computed by today's expression.
 
 - [ ] **Step 1-5:** as Task 3 for Q6_K (the config value selects both kernels by weight type, like today's
   `mmq_launch`). Commit `perf(qwen35): Q6_K int8 GEMM on unpacked shared-memory tiles`.

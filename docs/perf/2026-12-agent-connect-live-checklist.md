@@ -45,11 +45,14 @@ delegated and reviewed, and the tests pass.
 ## C2: Claude Code (after the C2 plan lands)
 
 1. `torsion connect claude-code` on your subscription login; note any feature warning: ______
-2. Claude Code works as usual for a plain question (no coder): ______
-3. The task. Token counts: `/cost` or `/status`, and `torsion usage` once C3 lands.
-4. Over a long coder task, does the coder compact before hitting `--ctx` (with `CLAUDE_CODE_MAX_CONTEXT_TOKENS` set
+2. Restart `torsion serve` (it decides at start whether to forward; its first line should end with
+   `forwarding other models to https://api.anthropic.com`): ______
+3. Claude Code works as usual for a plain question (no coder): ______
+4. Ask the coder to list its tools (or check `/agents`): `Agent` must not be among them (`disallowedTools`): ______
+5. The task. Token counts: `/cost` or `/status`, and `torsion usage` once C3 lands.
+6. Over a long coder task, does the coder compact before hitting `--ctx` (with `CLAUDE_CODE_MAX_CONTEXT_TOKENS` set
    by connect)? ______
-5. `torsion connect claude-code --undo`, then the baseline run.
+7. `torsion connect claude-code --undo`, restart `torsion serve`, then the baseline run.
 
 ## Anything that broke
 

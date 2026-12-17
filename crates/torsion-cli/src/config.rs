@@ -28,6 +28,8 @@ pub const KEYS: &[&str] = &[
     "serve.port",
     "serve.ctx",
     "serve.kv",
+    "connect.accept_feature_loss",
+    "connect.anthropic_upstream",
 ];
 
 /// `torsion serve`'s port, context and KV mode when neither a flag nor the config sets them.
@@ -114,6 +116,18 @@ pub struct ServeConfig {
     pub kv: Option<String>,
 }
 
+/// `torsion connect` and the forwarding it sets up.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct ConnectConfig {
+    /// Connect Claude Code without asking about the features it loses behind a gateway.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accept_feature_loss: Option<bool>,
+    /// Where `torsion serve` forwards Claude Code's own traffic [default: https://api.anthropic.com].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anthropic_upstream: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Config {
@@ -121,6 +135,28 @@ pub struct Config {
     pub paths: PathsConfig,
     pub memory: MemoryConfig,
     pub serve: ServeConfig,
+    pub connect: ConnectConfig,
+}
+
+/// Parses an upstream base URL: `http://` or `https://`, a host, an optional port, and no path, query or
+/// fragment. A trailing `/` is dropped.
+pub fn parse_upstream(s: &str) -> Result<String> {
+    let url = s.trim().trim_end_matches('/');
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    match rest {
+        Some(authority)
+            if !authority.is_empty()
+                && !authority.contains(['/', '?', '#', '@'])
+                && !authority.chars().any(char::is_whitespace) =>
+        {
+            Ok(url.to_string())
+        }
+        _ => bail!(
+            "invalid upstream '{s}' (use http:// or https:// with a host and no path, e.g. https://api.anthropic.com)"
+        ),
+    }
 }
 
 /// Fails unless `s` is `any` or a quant Torsion knows; the error lists the known names.
@@ -339,6 +375,21 @@ impl Config {
                 }
                 self.serve.kv = opt(value);
             }
+            "connect.accept_feature_loss" => {
+                self.connect.accept_feature_loss = match value.to_ascii_lowercase().as_str() {
+                    _ if none => None,
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => bail!("invalid value '{value}' (use true or false)"),
+                };
+            }
+            "connect.anthropic_upstream" => {
+                self.connect.anthropic_upstream = if none {
+                    None
+                } else {
+                    Some(parse_upstream(value)?)
+                };
+            }
             _ => bail!("unknown key '{key}'"),
         }
         Ok(())
@@ -372,6 +423,10 @@ impl Config {
             "serve.port" => self.serve.port.map(|v| v.to_string()),
             "serve.ctx" => self.serve.ctx.map(|v| v.to_string()),
             "serve.kv" => self.serve.kv.clone(),
+            "connect.accept_feature_loss" => {
+                self.connect.accept_feature_loss.map(|v| v.to_string())
+            }
+            "connect.anthropic_upstream" => self.connect.anthropic_upstream.clone(),
             _ => None,
         }
     }
@@ -465,6 +520,53 @@ mod tests {
         assert!(c.set("serve.ctx", "0").is_err());
         c.set("serve.kv", "none").unwrap();
         assert_eq!(c.serve_kv(), "fp16");
+    }
+
+    #[test]
+    fn connect_keys_set_get_and_validate() {
+        let mut c = Config::default();
+        assert_eq!(c.get("connect.accept_feature_loss"), None);
+        assert_eq!(c.get("connect.anthropic_upstream"), None);
+        c.set("connect.accept_feature_loss", "true").unwrap();
+        assert_eq!(c.connect.accept_feature_loss, Some(true));
+        assert_eq!(
+            c.get("connect.accept_feature_loss").as_deref(),
+            Some("true")
+        );
+        c.set(
+            "connect.anthropic_upstream",
+            "https://llm.corp.example:8443/",
+        )
+        .unwrap();
+        assert_eq!(
+            c.get("connect.anthropic_upstream").as_deref(),
+            Some("https://llm.corp.example:8443")
+        );
+        c.set("connect.anthropic_upstream", "http://localhost:9000")
+            .unwrap();
+        for bad in ["yes", "1", ""] {
+            assert!(c.set("connect.accept_feature_loss", bad).is_err(), "{bad}");
+        }
+        for bad in [
+            "llm.corp.example",
+            "ftp://x",
+            "https://",
+            "https://x/v1",
+            "https://x?a=b",
+            "https://x#f",
+        ] {
+            assert!(c.set("connect.anthropic_upstream", bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            c.get("connect.anthropic_upstream").as_deref(),
+            Some("http://localhost:9000")
+        );
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(unknown_keys(&text).is_empty(), "{text}");
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), c);
+        c.set("connect.anthropic_upstream", "none").unwrap();
+        c.set("connect.accept_feature_loss", "none").unwrap();
+        assert_eq!(c.connect, ConnectConfig::default());
     }
 
     #[test]

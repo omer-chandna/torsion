@@ -4,6 +4,7 @@
 //! touches, and undoes them.
 
 pub mod block;
+pub mod claude_code;
 pub mod coder;
 pub mod jsonc;
 pub mod opencode;
@@ -16,10 +17,12 @@ use std::path::PathBuf;
 /// Where an agent's configuration is written: the user's own (under their home) or one project's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
-    /// `config` is the XDG config home (`$XDG_CONFIG_HOME`, else `home/.config`), where OpenCode looks on every OS.
+    /// `config` is the XDG config home (`$XDG_CONFIG_HOME`, else `home/.config`), where OpenCode looks on every OS;
+    /// `claude` is Claude Code's config dir (`$CLAUDE_CONFIG_DIR`, else `home/.claude`).
     User {
         home: PathBuf,
         config: PathBuf,
+        claude: PathBuf,
     },
     Project {
         dir: PathBuf,
@@ -28,10 +31,16 @@ pub enum Scope {
 
 #[cfg(test)]
 impl Scope {
-    /// User scope with the config home at `home/.config`, as when `XDG_CONFIG_HOME` is unset.
+    /// User scope with the config home at `home/.config` and Claude Code's at `home/.claude`, as when
+    /// `XDG_CONFIG_HOME` and `CLAUDE_CONFIG_DIR` are unset.
     pub fn user(home: PathBuf) -> Scope {
         let config = home.join(".config");
-        Scope::User { home, config }
+        let claude = home.join(".claude");
+        Scope::User {
+            home,
+            config,
+            claude,
+        }
     }
 }
 

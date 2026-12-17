@@ -1,5 +1,9 @@
 use crate::commands;
+use crate::config::Config;
+use crate::connect::store::Store;
+use crate::connect::{self, Meta, claude_code};
 use crate::model_source::CliModelSource;
+use crate::paths;
 use anyhow::{Context, Result};
 use clap::Parser;
 use std::sync::Arc;
@@ -36,6 +40,22 @@ fn host_warning(host: &str) -> Option<String> {
     })
 }
 
+/// Anthropic's API, where Claude Code's own traffic goes unless `connect.anthropic_upstream` says otherwise.
+const ANTHROPIC_API: &str = "https://api.anthropic.com";
+
+/// Where to forward models this server does not run: only while Claude Code is connected (at any scope).
+pub fn upstream_for(cfg: &Config, connections: &[(String, Meta)]) -> Option<String> {
+    connections
+        .iter()
+        .any(|(key, _)| connect::agent_of(key) == claude_code::ID)
+        .then(|| {
+            cfg.connect
+                .anthropic_upstream
+                .clone()
+                .unwrap_or_else(|| ANTHROPIC_API.to_string())
+        })
+}
+
 /// Accepts what `serve.ctx` accepts: a number, `80K` or `1M`.
 fn parse_ctx(s: &str) -> Result<usize, String> {
     match crate::config::parse_ctx(s) {
@@ -57,6 +77,14 @@ pub fn run(args: Args) -> Result<()> {
         Some(kv) => kv,
         None => cfg.serve_kv().parse().map_err(anyhow::Error::msg)?,
     };
+    let upstream = upstream_for(&cfg, &Store::new(paths::connect_dir()).list());
+    if upstream.is_some() && !torsion_server::is_loopback_host(&args.host) {
+        eprintln!(
+            "warning: Claude Code is connected, but its own requests are not forwarded to Anthropic while --host \
+             {} is not a loopback address",
+            args.host
+        );
+    }
     let source = CliModelSource::from_config(cfg, catalog);
     if let Some(note) = source.plugin_note() {
         eprintln!("note: no GPU engine: {note}");
@@ -66,6 +94,7 @@ pub fn run(args: Args) -> Result<()> {
         port,
         ctx,
         kv,
+        upstream,
         ..ServerConfig::default()
     };
     tokio::runtime::Builder::new_multi_thread()
@@ -79,6 +108,37 @@ pub fn run(args: Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_only_while_claude_code_is_connected() {
+        let meta = Meta {
+            model: "m".into(),
+            port: 8090,
+            ctx: 32768,
+            scope: "/h".into(),
+        };
+        let mut cfg = Config::default();
+        let conn = |keys: &[&str]| -> Vec<(String, Meta)> {
+            keys.iter().map(|k| (k.to_string(), meta.clone())).collect()
+        };
+        assert_eq!(upstream_for(&cfg, &[]), None);
+        assert_eq!(upstream_for(&cfg, &conn(&["opencode"])), None);
+        assert_eq!(
+            upstream_for(&cfg, &conn(&["opencode", "claude-code"])).as_deref(),
+            Some("https://api.anthropic.com")
+        );
+        assert_eq!(
+            upstream_for(&cfg, &conn(&["claude-code@0123456789ab"])).as_deref(),
+            Some("https://api.anthropic.com")
+        );
+        cfg.set("connect.anthropic_upstream", "https://llm.corp.example")
+            .unwrap();
+        assert_eq!(
+            upstream_for(&cfg, &conn(&["claude-code"])).as_deref(),
+            Some("https://llm.corp.example")
+        );
+        assert_eq!(upstream_for(&cfg, &conn(&["opencode"])), None);
+    }
 
     #[test]
     fn only_a_non_loopback_host_is_warned_about() {

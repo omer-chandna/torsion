@@ -52,6 +52,8 @@ The API has no authentication. It reads a POST body only when it is sent as `Con
 
 A request whose prompt plus `max_tokens` is longer than `--ctx` gets a 400 `context_length_exceeded`, so the agent must know the context `torsion serve` runs with.
 
+It also answers the Anthropic Messages API (`POST /v1/messages`, streaming or not, and `/v1/messages/count_tokens`) for its local models, which is how Claude Code's coder reaches it. There `max_tokens` is cut to the context left after the prompt, and a prompt that leaves less than 1,024 tokens gets the error Claude Code compacts on: `prompt is too long: N tokens > M maximum`, where `M` is `--ctx` − 1024.
+
 ### Connect a coding agent
 
 `torsion connect opencode` makes a local model OpenCode's coder: OpenCode's own model keeps the conversation and the planning, and hands substantial coding to a `torsion-coder` subagent that runs on `torsion serve`.
@@ -96,6 +98,28 @@ To set OpenCode up by hand instead, add this to `opencode.json`:
 Replace `<name from torsion models>` with the name `torsion models` prints for your GGUF (a catalog id such as `qwen4-35b-a3b:q6_k` also works, and is needed when two quants share a name); it is the key under `models`. Keep `context` equal to `--ctx`.
 
 If OpenCode hangs at start on a machine with no internet access, it is fetching its model list: start it with `OPENCODE_DISABLE_MODELS_FETCH=1`.
+
+### Connect Claude Code
+
+`torsion connect claude-code` does the same for Claude Code: your Claude model keeps the conversation, plans and reviews, and hands substantial coding to a `torsion-coder` subagent on the local model.
+
+```
+torsion connect claude-code                    # asks before going on (see below); --yes for scripts
+torsion connect claude-code --model qwen35-9b:q4_k_m --ctx 80K
+torsion connect claude-code --undo
+```
+
+It points Claude Code at `torsion serve` and writes:
+
+- `ANTHROPIC_BASE_URL` (`http://127.0.0.1:<port>`) and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (the coder's `--ctx`) in the `env` of `~/.claude/settings.json`, leaving everything else in it as it is;
+- the subagent, `~/.claude/agents/torsion-coder.md`, which cannot start subagents of its own;
+- a marked delegation block in `~/.claude/CLAUDE.md`.
+
+With `--project` they go to `.claude/settings.local.json`, `.claude/agents/` and `CLAUDE.md` in the current directory. Like Claude Code, it uses `$CLAUDE_CONFIG_DIR` in place of `~/.claude` when that is set.
+
+Every request goes to `torsion serve`. The coder's run on the local model; everything else, the main conversation included, is forwarded to Anthropic unchanged: your login, headers and request bodies pass through as they are, and nothing is logged. `torsion serve` forwards only while Claude Code is connected and only on a loopback address, and it decides at start, so **restart `torsion serve` after connect** (and after undo), and keep it running while you use Claude Code. If Claude Code already sends its requests through a company gateway (`ANTHROPIC_BASE_URL` set), connect refuses and says so: make that gateway Torsion's upstream with `torsion config set connect.anthropic_upstream https://<gateway>`, then connect with `--force`.
+
+Behind a gateway, Claude Code turns off a few account features that Torsion cannot turn back on. Today that is settings sync: your Claude Code settings do not sync to your other devices while connected. Connect lists them and asks whether to go on: `y`es, `n`o (the default; nothing changes), or `a`lways (go on, and stop asking: it sets `connect.accept_feature_loss`). Without a terminal, pass `--yes`. `--undo` puts the three files back as they were, as for OpenCode.
 
 `torsion bench` runs six coding prompts (warm-up, then the best of `--reps` runs of 256 tokens each), prints decode and prompt tokens per second per task and their geometric mean, and with `--output` saves those numbers and the generated tokens as JSON.
 

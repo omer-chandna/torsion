@@ -7,8 +7,9 @@ blanks and commit this file with the results. Machine: RTX 4060 8 GB, Ryzen 5 76
 
 - Torsion build (commit): ______
 - Coder model (`torsion models` name): ______ (until `qwen4exp` lands: the `qwen35` 9B model)
-- Server: `torsion serve --ctx 32768` (or the `serve.ctx` you set; it must be well above the coder's fixed prefix:
-  ~4K tokens in OpenCode, ~7K in Claude Code)
+- Server: `torsion config set serve.ctx 81920` and `torsion config set serve.kv kv8` once (80K fits the 8 GB card
+  with the 8-bit KV cache, as measured in qwen-coder-kernel), then `torsion serve`; `torsion connect` reads the same
+  values. The context must stay well above the coder's fixed prefix: ~4K tokens in OpenCode, ~7K in Claude Code.
 
 ### The task
 

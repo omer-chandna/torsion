@@ -422,8 +422,8 @@ git commit -m "feat(connect): the torsion-coder texts and the OpenCode target"
 **Files:**
 - Create: `crates/torsion-cli/src/commands/connect.rs`
 - Modify: `crates/torsion-cli/src/commands/mod.rs`, `crates/torsion-cli/src/main.rs` (subcommand)
-- Modify: `crates/torsion-cli/src/config.rs` (keys `serve.port`, `serve.ctx`; a `ServeConfig { port: Option<u16>, ctx: Option<u64> }` section)
-- Modify: `crates/torsion-cli/src/commands/serve.rs` (`--port`/`--ctx` default to the config values, then 8090 / 32768)
+- Modify: `crates/torsion-cli/src/config.rs` (keys `serve.port`, `serve.ctx`, `serve.kv`; a `ServeConfig { port: Option<u16>, ctx: Option<u64>, kv: Option<String> }` section; `serve.kv` accepts what `--kv` accepts)
+- Modify: `crates/torsion-cli/src/commands/serve.rs` (`--port`/`--ctx`/`--kv` default to the config values, then 8090 / 32768 / fp16)
 - Modify: `crates/torsion-cli/tests/cli.rs`
 - Modify: `README.md`
 

@@ -66,6 +66,15 @@ cargo test --release -p torsion-tokenizer --test qwen35_model -- --ignored --tes
 `cargo test --release --features cuda -- --ignored --test-threads=1` runs all of them, including
 the hardware measurements in `torsion-hw`, whose thresholds are for the author's machine.
 
+Kernel bit-equality checks: `native/tools/qgemm_bitcheck/` holds two standalone programs that compare the unpacked-tile int8 GEMMs (`k_mmq4u`, `k_mmq6u`) with the kernels they must equal bit for bit (`k_mmq4`, `k_mmq6`) on random weights, over every tile shape the engine runs, partial tiles, split K and the fused gate + up. They need a GPU and are not part of the cargo or CMake builds. Run them after touching `native/cuda/qgemm.cuh`; each prints `OK: 0 mismatches` and exits 0:
+
+```
+nvcc -O3 -std=c++17 -arch=sm_89 -I native/cuda -o check_mmq4u native/tools/qgemm_bitcheck/check_mmq4u.cu && ./check_mmq4u
+nvcc -O3 -std=c++17 -arch=sm_89 -I native/cuda -o check_mmq6u native/tools/qgemm_bitcheck/check_mmq6u.cu && ./check_mmq6u
+```
+
+(`-arch` is your GPU's compute capability, at least `sm_80`; on Windows run from a shell with the MSVC environment loaded.)
+
 Prompt-reading speed: `cargo run --release --features cuda -p torsion-sys --example prompt_timing -- [--reps N] [--set name=value]...` prints Torsion's prefill times as JSON, and `python bench/prompt_speed.py --model <gguf> --llama-bin <llama.cpp build/bin>` compares them with `llama-bench` in interleaved rounds.
 
 ## Test hooks

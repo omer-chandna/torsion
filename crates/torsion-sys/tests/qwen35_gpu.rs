@@ -409,8 +409,7 @@ fn prefill_is_bit_identical_across_tunables() {
 }
 
 /// Tokens left to prefill after a restore in the tail tests: every chunk-length band of the tile choice
-/// (`mmq_short` / `mmq_long` 5: the skinny kernel up to 8 tokens, then 32-, 64-, 96- and 128-token tiles) and
-/// both sides of each band edge.
+/// (`mmq_short` / `mmq_long` 5: 32-, 64-, 96- and 128-token tiles) and both sides of each band edge.
 const TAILS: [usize; 12] = [129, 128, 97, 96, 65, 64, 33, 32, 9, 8, 7, 1];
 
 /// sha256 of the logits of a restored prefill of the last `left` tokens of `prompt`, for each `left` in

@@ -57,7 +57,7 @@ Measured on 2026-12-16 for the design (`docs/specs/2026-12-16-prompt-reading-des
 | Rest | 50 ms | 54 ms |
 | **Total** | **642 ms** | **497 ms** |
 
-The gap is in the int8 GEMMs (gate + up, other Q4_K, Q6_K): about 125 of the 145 ms.
+The gap is in the int8 GEMMs (gate + up, other Q4_K, Q6_K): about 135 of the 145 ms (52 + 50 + 33).
 
 ## After
 
@@ -81,6 +81,8 @@ Prompt tok/s, median of 3 interleaved rounds:
 | to python (984) | 2222.4 | 2146.0 | 0.966 | 1964.9 (0.900) |
 | **geometric mean** | 2163.0 | 1990.8 | **0.920** | 1720.8 (0.806) |
 
+The "Before (ratio)" column is the ratio against the llama.cpp run of the Before table above, not the llama.cpp column of this table.
+
 Restored-prefix TTFT of the "refactor" prompt, ms:
 
 | Tokens left | 1 | 7 | 70 |
@@ -95,20 +97,28 @@ to 0.920, short of 1.0. The restored remainder of 70 tokens is under its pre-P40
 
 Decode is unchanged: `python bench/ab_qwen35.py --model <gguf> --qck-dir <qwen-coder-kernel> --python <its python>
 --rounds 3 --reps 2` passes (geometric mean 150.5 vs qwen-coder-kernel's 146.1 tok/s, ratio 1.030; Torsion's tokens
-equal the reference's on every task).
+equal the reference's on every task; Torsion and qwen-coder-kernel (`qck`, the read-only port source) differ on the two
+re-frozen tasks "add comments" and "implement" by design, see `revisions` and `qck_greedy_tokens` in
+`bench/data/qwen38_9b_reference.json`).
 
 ### What changed
 
 - Chunks are cut in whole token tiles (`pf_chunk_len`).
 - `k_mmq4u` / `k_mmq6u` unpack each weight tile once per block into int8 in shared memory and feed `ldmatrix`, with
   `k_mmq4` / `k_mmq6`'s per-output order and float expressions (Q6_K: 16-groups per 128-wide stage in `k_mmq6`'s order
-  0, 2, 4, 6, 1, 3, 5, 7). Per GEMM 9-14% faster than the old kernels at 64-1024 tokens.
+  0, 2, 4, 6, 1, 3, 5, 7). Per chunk of 64-1024 tokens, against the old
+  kernels' default for that length (Nsight Compute, the model's GEMMs): Q4_K about equal at 64 tokens (30.9 vs 30.6 ms)
+  and 9-12% faster at 128-1024; Q6_K 8-14% faster at 64-1024.
 - `mmq_short` / `mmq_long` value 5 (the new default for both) runs them with the smallest token tile of 32 / 64 / 96 /
   128 that covers the chunk, so a short chunk (a restored remainder, a short prompt) computes one partly filled tile
   instead of a 128-wide one. Values 0-4 still select the older fixed configurations.
 
 GPU time of every kernel of a restored prefill of the last N tokens of "refactor" (Nsight Compute,
 `gpu__time_duration.sum`, ms; all 64-token tiles = configuration 4):
+
+```text
+ncu.exe --metrics gpu__time_duration.sum --cache-control none --clock-control none --csv --print-units base --kernel-name-base demangled <test or example binary, restoring a prefix and prefilling N tokens>
+```
 
 | N | 1 | 4 | 7 | 16 | 32 | 48 | 64 |
 |---|---:|---:|---:|---:|---:|---:|---:|

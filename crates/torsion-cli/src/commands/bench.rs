@@ -8,6 +8,7 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use torsion_gguf::GgufFile;
 use torsion_runtime::{GenOutput, GenRequest, generate};
+use torsion_server::placement::place;
 use torsion_server::{ModelSource, ServeError};
 use torsion_tokenizer::{ChatTemplate, Tokenizer};
 
@@ -36,6 +37,10 @@ pub struct Args {
     /// Write the results (per task speed and generated tokens) to this JSON file.
     #[arg(long)]
     output: Option<PathBuf>,
+    /// RAM for the experts' RAM tier, in GB (models with routed experts). Default: the RAM
+    /// available at load minus 2 GB.
+    #[arg(long, value_name = "GB", value_parser = commands::parse_ram_budget)]
+    ram_budget: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -90,10 +95,34 @@ pub fn run(args: Args) -> Result<()> {
         })
         .collect::<Result<_>>()?;
 
-    let mut engine = spec
-        .engine
-        .create(&spec.gguf, CTX, &[])
-        .with_context(|| format!("cannot load `{}`", spec.name))?;
+    // A model with routed experts gets a placement (VRAM cache, RAM tier, file tier); the others
+    // are created as before.
+    let placed = place(
+        &spec.engine,
+        &spec.gguf,
+        &torsion_hw::detect,
+        CTX,
+        &[],
+        args.ram_budget,
+    )
+    .map_err(|e| anyhow::anyhow!("cannot load `{}`: {e}", spec.name))?;
+    let mut engine = match &placed {
+        None => spec.engine.create(&spec.gguf, CTX, &[]),
+        Some(p) => {
+            eprintln!("placement: {}", p.plan);
+            for n in &p.plan.notes {
+                eprintln!("note: {n}");
+            }
+            spec.engine.create_with(
+                &spec.gguf,
+                p.plan.ctx as usize,
+                &[],
+                Some(&p.placement),
+                Some(p.io.clone()),
+            )
+        }
+    }
+    .with_context(|| format!("cannot load `{}`", spec.name))?;
     let go = |e: &mut _, prompt: &[i32], max_new: usize| -> Result<GenOutput> {
         let req = GenRequest {
             prompt,

@@ -27,6 +27,7 @@ use crate::openai::{
     ApiError, ChatRequest, Completion, chunk, new_id, now, tool_call_json, usage_chunk,
 };
 use crate::parse::{Delta, OutputParser, extract_tool_calls, split_cut_off_call};
+use crate::placement::{self, PlaceError};
 
 // --------------------------------------------------------------------------------- public types
 
@@ -74,6 +75,8 @@ pub struct ServerConfig {
     /// Context length in tokens (the engine's KV cache size).
     pub ctx: usize,
     pub kv: KvMode,
+    /// RAM for an engine's expert tier (`--ram-budget`); `None` = RAM available at load minus 2 GB.
+    pub ram_budget: Option<u64>,
     /// The engine is dropped after this long without a request.
     pub idle_unload: Duration,
 }
@@ -85,6 +88,7 @@ impl Default for ServerConfig {
             port: 8090,
             ctx: 32768,
             kv: KvMode::Fp16,
+            ram_budget: None,
             idle_unload: Duration::from_secs(3600),
         }
     }
@@ -206,6 +210,7 @@ pub(crate) fn spawn(
         rx,
         ctx: cfg.ctx,
         kv: cfg.kv,
+        ram_budget: cfg.ram_budget,
         idle: cfg.idle_unload,
         source,
         hook,
@@ -244,6 +249,7 @@ struct Worker {
     rx: Receiver<Job>,
     ctx: usize,
     kv: KvMode,
+    ram_budget: Option<u64>,
     idle: Duration,
     source: Arc<dyn ModelSource>,
     hook: Hook,
@@ -364,7 +370,7 @@ impl Worker {
             return Ok(());
         }
         self.unload();
-        let l = load(spec, key, self.ctx, self.kv)?;
+        let l = load(spec, key, self.ctx, self.kv, self.ram_budget)?;
         self.loaded = Some(l);
         (self.hook)(Event::Loaded);
         Ok(())
@@ -396,7 +402,7 @@ impl Worker {
             .map_err(|e| ApiError::invalid(format!("cannot render the conversation: {e}")))?;
         let ids = t.tok.encode(&text);
         let prompt = ids.len();
-        let max_new = match req.max_new() {
+        let mut max_new = match req.max_new() {
             Some(0) => return Err(ApiError::invalid("max_tokens must be at least 1")),
             Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
             None => ctx.saturating_sub(prompt),
@@ -412,6 +418,12 @@ impl Worker {
         // swapped.
         self.ensure_loaded(&spec)?;
         let l = self.loaded.as_mut().expect("loaded above");
+        max_new = fit_engine_ctx(
+            prompt,
+            max_new,
+            req.max_new().is_some(),
+            l.engine.info().max_seq,
+        )?;
 
         let mut parser = if text.ends_with("<think>\n") {
             OutputParser::starting_in_think()
@@ -656,6 +668,28 @@ fn check_loaded(name: &str, info: &ModelInfo) -> Result<(), ApiError> {
     }
 }
 
+/// The completion budget once the engine is loaded: its context can be smaller than the one
+/// asked for (the placement planner lowers it when VRAM is short). A budget the user did not set
+/// is cut to fit; one they set that does not fit is refused.
+fn fit_engine_ctx(
+    prompt: usize,
+    max_new: usize,
+    explicit: bool,
+    engine_ctx: usize,
+) -> Result<usize, ApiError> {
+    if prompt.saturating_add(max_new) <= engine_ctx {
+        return Ok(max_new);
+    }
+    if !explicit && prompt < engine_ctx {
+        return Ok(engine_ctx - prompt);
+    }
+    Err(ApiError::context_length(format!(
+        "this request needs {prompt} prompt tokens plus {max_new} completion tokens, but the \
+         model is loaded with a context of {engine_ctx} tokens (the context was lowered to fit \
+         the GPU's memory); shorten the conversation or lower max_tokens"
+    )))
+}
+
 /// A 500 for a load that failed in a way that may not last (memory, the device, I/O).
 fn load_failed(message: String) -> ApiError {
     let mut e = ApiError::server(message);
@@ -670,19 +704,49 @@ fn load(
     key: (PathBuf, String),
     ctx: usize,
     kv: KvMode,
+    ram_budget: Option<u64>,
 ) -> Result<Loaded, ApiError> {
     let tunables = tunable_values(&spec.engine, kv).map_err(load_failed)?;
-    let engine = spec
-        .engine
-        .create(&spec.gguf, ctx, &tunables)
-        .map_err(|e| {
-            let m = format!("cannot load `{}`: {e}", spec.name);
-            if e.status == Status::Unsupported {
-                unusable(Unusable::Unsupported, m)
-            } else {
-                load_failed(m)
+    // An engine with routed experts gets a placement; the planner may lower the context.
+    let placed = placement::place(
+        &spec.engine,
+        &spec.gguf,
+        &torsion_hw::detect,
+        ctx,
+        &tunables,
+        ram_budget,
+    )
+    .map_err(|e| match e {
+        PlaceError::DoesNotFit(m) => unusable(
+            Unusable::Unsupported,
+            format!("`{}` does not fit this machine: {m}", spec.name),
+        ),
+        PlaceError::Failed(m) => load_failed(format!("cannot load `{}`: {m}", spec.name)),
+    })?;
+    let created = match &placed {
+        None => spec.engine.create(&spec.gguf, ctx, &tunables),
+        Some(p) => {
+            eprintln!("[serve] placement: {}", p.plan);
+            for n in &p.plan.notes {
+                eprintln!("[serve] note: {n}");
             }
-        })?;
+            spec.engine.create_with(
+                &spec.gguf,
+                p.plan.ctx as usize,
+                &tunables,
+                Some(&p.placement),
+                Some(p.io.clone()),
+            )
+        }
+    };
+    let engine = created.map_err(|e| {
+        let m = format!("cannot load `{}`: {e}", spec.name);
+        if e.status == Status::Unsupported {
+            unusable(Unusable::Unsupported, m)
+        } else {
+            load_failed(m)
+        }
+    })?;
     let info = engine.info();
     // On failure `engine` is dropped here, so nothing stays loaded.
     check_loaded(&spec.name, info)?;
@@ -723,6 +787,17 @@ mod tests {
 
     /// Decoding needs the MTP head: without one, the load fails with a 400 (every request would
     /// fail anyway) instead of leaving a model loaded that answers each request with a 500.
+    #[test]
+    fn a_lowered_engine_context_cuts_or_refuses_the_budget() {
+        // Fits: untouched.
+        assert_eq!(fit_engine_ctx(10, 100, true, 4096).unwrap(), 100);
+        // A default budget is cut to what the engine has.
+        assert_eq!(fit_engine_ctx(10, 5000, false, 4096).unwrap(), 4086);
+        // An explicit one that does not fit, or a prompt that fills the context, is refused.
+        assert!(fit_engine_ctx(10, 5000, true, 4096).is_err());
+        assert!(fit_engine_ctx(4096, 5000, false, 4096).is_err());
+    }
+
     #[test]
     fn a_model_without_an_mtp_head_is_refused_at_load() {
         let e = check_loaded("m", &info(false)).unwrap_err();

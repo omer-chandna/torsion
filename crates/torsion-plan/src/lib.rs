@@ -1,0 +1,402 @@
+//! Placement planner (design spec 6.4): from the hardware profile and a model's layout, how much
+//! VRAM the expert cache gets, how much pinned RAM the RAM tier gets, and the tier each routed
+//! expert starts in. The engine receives the result through ABI v3 (`torsion_placement`).
+//!
+//! Rules applied (spec 6.4 rules 1-4 and 6, ruling M3-R5):
+//! 1. VRAM first goes to the engine's own need (dense weights, KV, state, scratch, as the engine
+//!    reports it) plus a reserve; what is left is the expert cache. The cache must hold at least
+//!    one layer's experts, else the model does not fit.
+//! 2. The RAM tier gets the RAM available at load minus 2 GB (or the `ram_budget` override).
+//! 3. Starting tiers: in each layer the lowest expert ids go to RAM, the rest to the file tier.
+//!    VRAM slots fill on demand at run time, so no expert starts in VRAM, unless the cache can
+//!    hold every expert, in which case all of them start there and no RAM is used (tiers are
+//!    exclusive).
+//! 4. Context: the request if it fits, else the largest power of two below it that does, never
+//!    below 32768, with a note.
+
+use std::fmt;
+
+use torsion_gguf::{GgufModel, ShardTensor};
+use torsion_hw::HardwareProfile;
+
+/// Starting tiers, as `TORSION_TIER_*` in `engine.h`.
+pub const TIER_VRAM: u8 = 0;
+pub const TIER_RAM: u8 = 1;
+pub const TIER_FILE: u8 = 2;
+
+/// RAM kept free of model data when no `ram_budget` is given (decimal GB, spec 6.4 rule 1).
+pub const RAM_SAFETY_BYTES: u64 = 2_000_000_000;
+/// The context is never reduced below this.
+pub const MIN_CTX: u32 = 32768;
+/// VRAM kept back from the cache by default (driver and desktop slack on top of the engine).
+pub const DEFAULT_VRAM_RESERVE: u64 = 256 << 20;
+
+/// What the planner needs to know about a model with routed experts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelLayout {
+    /// Weights that stay in VRAM: everything but the routed experts, the tables and any MTP layer.
+    pub dense_vram_bytes: u64,
+    /// Layers with routed experts that the engine loads (the trunk; an MTP layer is excluded).
+    pub n_moe_layers: u32,
+    pub n_experts: u32,
+    /// Per layer: bytes of all `n_experts` experts (gate + up + down). Every expert of a layer has
+    /// the same size.
+    pub expert_bytes: Vec<u64>,
+    /// `token_embd` and the n-gram table, which stay in the files.
+    pub table_bytes: u64,
+    /// KV cache bytes (fp16) per token, indexer rows included.
+    pub kv_bytes_per_token: u64,
+}
+
+impl ModelLayout {
+    /// Reads the layout from the tensor table. `None` for a model without routed experts.
+    ///
+    /// Routed experts are `blk.N.ffn_{gate,up,down}_exps.weight` with the expert count as the third
+    /// dimension. Layers `>= block_count - nextn_predict_layers` are the MTP layers and are not
+    /// loaded (M3). The KV bytes per token are K and V of every trunk layer with an `attn_k`
+    /// tensor (`head_count_kv x (key_length + value_length) x 2 B`) plus, for each trunk layer
+    /// with an indexer, its row of `2 x indexer.key_length` halves (facts 4).
+    pub fn from_gguf(model: &GgufModel) -> Result<Option<Self>, PlanError> {
+        let arch = model.architecture().unwrap_or("").to_string();
+        let key = |s: &str| format!("{arch}.{s}");
+        let meta = |s: &str| model.header.get(&key(s)).and_then(|v| v.as_u64());
+
+        let is_expert = |name: &str| -> Option<u32> {
+            let rest = name.strip_prefix("blk.")?;
+            let (n, tail) = rest.split_once('.')?;
+            matches!(
+                tail,
+                "ffn_gate_exps.weight" | "ffn_up_exps.weight" | "ffn_down_exps.weight"
+            )
+            .then(|| n.parse().ok())
+            .flatten()
+        };
+        if !model
+            .tensors
+            .iter()
+            .any(|t| is_expert(&t.info.name).is_some())
+        {
+            return Ok(None);
+        }
+        let bad = |m: String| PlanError::BadLayout(m);
+
+        let block_count = meta("block_count")
+            .or_else(|| {
+                model
+                    .tensors
+                    .iter()
+                    .filter_map(|t| layer_of(&t.info.name))
+                    .max()
+                    .map(|m| u64::from(m) + 1)
+            })
+            .ok_or_else(|| bad("no block_count".into()))?;
+        let mtp = meta("nextn_predict_layers").unwrap_or(0);
+        let trunk = u32::try_from(block_count.saturating_sub(mtp))
+            .map_err(|_| bad(format!("block_count {block_count}")))?;
+
+        let nbytes = |t: &ShardTensor| {
+            t.info.n_bytes().ok_or_else(|| {
+                bad(format!(
+                    "tensor `{}` has an unsupported type or shape",
+                    t.info.name
+                ))
+            })
+        };
+
+        let mut expert_bytes = vec![0u64; trunk as usize];
+        let mut n_experts: Option<u64> = None;
+        let (mut dense, mut table) = (0u64, 0u64);
+        let mut attn_layers = 0u64;
+        let mut indexer_layers = 0u64;
+        for t in &model.tensors {
+            let name = t.info.name.as_str();
+            let bytes = nbytes(t)?;
+            if matches!(name, "token_embd.weight" | "per_layer_token_embd.weight") {
+                table += bytes;
+                continue;
+            }
+            match layer_of(name) {
+                Some(l) if l >= trunk => continue, // MTP layer: not loaded
+                Some(l) => {
+                    if is_expert(name).is_some() {
+                        let n = *t
+                            .info
+                            .dims
+                            .get(2)
+                            .ok_or_else(|| bad(format!("`{name}` has no expert dimension")))?;
+                        if *n_experts.get_or_insert(n) != n {
+                            return Err(bad(format!("`{name}` holds {n} experts, others differ")));
+                        }
+                        expert_bytes[l as usize] += bytes;
+                        continue;
+                    }
+                    if name.ends_with(".attn_k.weight") {
+                        attn_layers += 1;
+                    }
+                    if name.ends_with(".indexer.k_proj.weight") {
+                        indexer_layers += 1;
+                    }
+                    dense += bytes;
+                }
+                None => dense += bytes,
+            }
+        }
+        let n_experts = n_experts
+            .filter(|n| *n > 0)
+            .ok_or_else(|| bad("no experts".into()))?;
+        if let Some(l) = expert_bytes
+            .iter()
+            .position(|b| *b == 0 || b % n_experts != 0)
+        {
+            return Err(bad(format!(
+                "layer {l} has {} B of experts, not a whole number of bytes for each of {n_experts}",
+                expert_bytes[l]
+            )));
+        }
+
+        let mut kv = 0u64;
+        if attn_layers > 0 {
+            let need = |s: &str| {
+                meta(s).ok_or_else(|| bad(format!("{arch}.{s} is missing, needed for the KV size")))
+            };
+            let per_layer = need("attention.head_count_kv")?
+                * (need("attention.key_length")? + need("attention.value_length")?)
+                * 2;
+            kv += attn_layers * per_layer;
+        }
+        if indexer_layers > 0 {
+            let len = meta("attention.indexer.key_length")
+                .ok_or_else(|| bad(format!("{arch}.attention.indexer.key_length is missing")))?;
+            kv += indexer_layers * 2 * len * 2;
+        }
+        Ok(Some(Self {
+            dense_vram_bytes: dense,
+            n_moe_layers: trunk,
+            n_experts: n_experts as u32,
+            expert_bytes,
+            table_bytes: table,
+            kv_bytes_per_token: kv,
+        }))
+    }
+
+    /// Bytes of one expert of `layer`.
+    pub fn expert_size(&self, layer: usize) -> u64 {
+        self.expert_bytes[layer] / u64::from(self.n_experts)
+    }
+
+    pub fn total_expert_bytes(&self) -> u64 {
+        self.expert_bytes.iter().sum()
+    }
+}
+
+/// `N` of `blk.N.<anything>`.
+fn layer_of(name: &str) -> Option<u32> {
+    name.strip_prefix("blk.")?.split_once('.')?.0.parse().ok()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanRequest {
+    /// The context the user asked for.
+    pub ctx: u32,
+    /// RAM for the RAM tier; `None` = available RAM minus 2 GB.
+    pub ram_budget: Option<u64>,
+    /// VRAM left unused on top of the engine's need.
+    pub vram_reserve: u64,
+}
+
+impl PlanRequest {
+    pub fn new(ctx: u32) -> Self {
+        Self {
+            ctx,
+            ram_budget: None,
+            vram_reserve: DEFAULT_VRAM_RESERVE,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    /// VRAM for the expert slot cache.
+    pub vram_expert_bytes: u64,
+    /// Pinned RAM the RAM tier needs: the bytes of the experts that start in RAM.
+    pub ram_expert_bytes: u64,
+    /// `[n_moe_layers * n_experts]` starting tiers (`TIER_*`).
+    pub expert_tier: Vec<u8>,
+    /// The context to create the engine with (may be below the request).
+    pub ctx: u32,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PlanError {
+    #[error("no GPU in the hardware profile: the experts' cache lives in VRAM")]
+    NoGpu,
+    #[error(
+        "the model does not fit this GPU at context {ctx}: it needs {needed_vram} bytes of VRAM \
+         ({engine_vram} for the engine, {reserve} reserved, {min_cache} for one layer's experts) \
+         and {available_vram} are available; free VRAM, or use a smaller model or quantization"
+    )]
+    DoesNotFit {
+        needed_vram: u64,
+        available_vram: u64,
+        ctx: u32,
+        engine_vram: u64,
+        reserve: u64,
+        min_cache: u64,
+    },
+    #[error("cannot read the model layout: {0}")]
+    BadLayout(String),
+}
+
+impl fmt::Display for Plan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let n = |t| self.expert_tier.iter().filter(|x| **x == t).count();
+        write!(
+            f,
+            "context {}, VRAM expert cache {} MiB, RAM tier {} MiB ({} experts in VRAM, {} in RAM, {} in files)",
+            self.ctx,
+            self.vram_expert_bytes >> 20,
+            self.ram_expert_bytes >> 20,
+            n(TIER_VRAM),
+            n(TIER_RAM),
+            n(TIER_FILE)
+        )
+    }
+}
+
+/// Plans the placement.
+///
+/// `engine_vram` is what the engine needs in VRAM at `req.ctx`, expert cache excluded (the engine's
+/// `vram_bytes` with a zero cache). Its need at a smaller context is derived from it: the only
+/// part that grows with the context is the KV cache, `layout.kv_bytes_per_token` per token.
+/// VRAM available is the first GPU's free VRAM if known, else its total.
+pub fn plan(
+    hw: &HardwareProfile,
+    layout: &ModelLayout,
+    engine_vram: u64,
+    req: &PlanRequest,
+) -> Result<Plan, PlanError> {
+    let gpu = hw.gpus.first().ok_or(PlanError::NoGpu)?;
+    let avail_vram = gpu.vram_free_bytes.unwrap_or(gpu.vram_total_bytes);
+    if layout.n_moe_layers == 0
+        || layout.n_experts == 0
+        || layout.expert_bytes.len() != layout.n_moe_layers as usize
+    {
+        return Err(PlanError::BadLayout(format!(
+            "{} layers, {} experts, {} layer sizes",
+            layout.n_moe_layers,
+            layout.n_experts,
+            layout.expert_bytes.len()
+        )));
+    }
+    let min_cache = layout.expert_bytes.iter().copied().max().unwrap_or(0);
+    let engine_at =
+        |ctx: u32| engine_vram.saturating_sub(u64::from(req.ctx - ctx) * layout.kv_bytes_per_token);
+    let needed_at = |ctx: u32| {
+        engine_at(ctx)
+            .saturating_add(req.vram_reserve)
+            .saturating_add(min_cache)
+    };
+
+    // Candidates: the request, then the powers of two below it down to MIN_CTX.
+    let mut candidates = vec![req.ctx];
+    let mut c = if req.ctx.is_power_of_two() {
+        req.ctx / 2
+    } else {
+        1u32 << req.ctx.ilog2()
+    };
+    while c >= MIN_CTX && c < req.ctx {
+        candidates.push(c);
+        c /= 2;
+    }
+    let ctx = candidates
+        .iter()
+        .copied()
+        .find(|c| needed_at(*c) <= avail_vram)
+        .ok_or_else(|| PlanError::DoesNotFit {
+            needed_vram: needed_at(req.ctx),
+            available_vram: avail_vram,
+            ctx: req.ctx,
+            engine_vram: engine_at(req.ctx),
+            reserve: req.vram_reserve,
+            min_cache,
+        })?;
+    let mut notes = Vec::new();
+    if ctx != req.ctx {
+        notes.push(format!(
+            "context reduced from {} to {} tokens to fit {} MiB of VRAM",
+            req.ctx,
+            ctx,
+            avail_vram >> 20
+        ));
+    }
+
+    let total = layout.total_expert_bytes();
+    let cache = (avail_vram - engine_at(ctx).saturating_add(req.vram_reserve)).min(total);
+    let n_layers = layout.n_moe_layers as usize;
+    let n_experts = layout.n_experts as usize;
+
+    if cache >= total {
+        notes.push("every expert fits in the VRAM cache".into());
+        return Ok(Plan {
+            vram_expert_bytes: total,
+            ram_expert_bytes: 0,
+            expert_tier: vec![TIER_VRAM; n_layers * n_experts],
+            ctx,
+            notes,
+        });
+    }
+
+    let available_ram = hw.ram.available_bytes;
+    let budget = match req.ram_budget {
+        Some(b) => {
+            if b > available_ram {
+                notes.push(format!(
+                    "RAM budget {b} B is more than the {available_ram} B available now"
+                ));
+            }
+            b
+        }
+        None => available_ram.saturating_sub(RAM_SAFETY_BYTES),
+    };
+    let budget = budget.min(total);
+
+    // Each layer gets the same share of the budget (a token touches every layer): the whole
+    // experts of `budget * layer / total`, then leftover bytes go to the first layers that can
+    // take one more expert.
+    let mut k: Vec<usize> = (0..n_layers)
+        .map(|l| {
+            let share = (u128::from(budget) * u128::from(layout.expert_bytes[l])
+                / u128::from(total)) as u64;
+            ((share / layout.expert_size(l)) as usize).min(n_experts)
+        })
+        .collect();
+    let mut used: u64 = (0..n_layers)
+        .map(|l| k[l] as u64 * layout.expert_size(l))
+        .sum();
+    for (l, kl) in k.iter_mut().enumerate() {
+        if *kl < n_experts && used + layout.expert_size(l) <= budget {
+            *kl += 1;
+            used += layout.expert_size(l);
+        }
+    }
+    let mut expert_tier = vec![TIER_FILE; n_layers * n_experts];
+    for (l, kl) in k.iter().enumerate() {
+        expert_tier[l * n_experts..l * n_experts + kl].fill(TIER_RAM);
+    }
+    let n_file = expert_tier.iter().filter(|t| **t == TIER_FILE).count();
+    if n_file > 0 {
+        notes.push(format!(
+            "{} of {} experts stay in the model files and are read on demand",
+            n_file,
+            n_layers * n_experts
+        ));
+    }
+    Ok(Plan {
+        vram_expert_bytes: cache,
+        ram_expert_bytes: used,
+        expert_tier,
+        ctx,
+        notes,
+    })
+}

@@ -23,6 +23,10 @@ pub struct Args {
     /// KV cache precision: fp16, or kv8 for half the memory.
     #[arg(long, default_value = "fp16", value_parser = clap::value_parser!(KvMode))]
     kv: KvMode,
+    /// RAM for the experts' RAM tier, in GB (models with routed experts). Default: the RAM
+    /// available at load minus 2 GB.
+    #[arg(long, value_name = "GB", value_parser = commands::parse_ram_budget)]
+    ram_budget: Option<u64>,
 }
 
 /// What to say when `host` lets other machines in.
@@ -50,6 +54,7 @@ pub fn run(args: Args) -> Result<()> {
         port: args.port,
         ctx: args.ctx,
         kv: args.kv,
+        ram_budget: args.ram_budget,
         ..ServerConfig::default()
     };
     tokio::runtime::Builder::new_multi_thread()

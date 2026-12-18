@@ -33,7 +33,9 @@ binding source for every tensor, type, shape and formula below; cite its section
   f32 GEMV kernel family, in prefill as well as decode, column-batched with each column's arithmetic independent
   of the batch width. The consequences, each tested:
   - prefill logits do not depend on `pf_cols` or on chunk boundaries;
-  - prefill's last logits equal those of a token-by-token `forward` over the same tokens, bitwise;
+  - prefill and a token-by-token `forward` over the same tokens agree on every argmax, and their last logits
+    agree within 1e-3 absolute (bitwise is not required: prefill and decode may use different attention and
+    delta-rule kernels, ruling PF1);
   - expert placement never changes a bit.
   Int8 tensor-core GEMMs for the new formats are M6 performance work.
 - **Tier placement is arithmetic-preserving:** logits are bitwise identical for every placement the tests
@@ -112,8 +114,8 @@ binding source for every tensor, type, shape and formula below; cite its section
 4. **RAM too small, or pinning refused (Windows WDDM):** chunked pinning, then a clear `TORSION_ERR_OOM` that names
    the sizes; never a crash or a system-wide stall. Pinned in Task 5 (planner) and Task 8 (an engine test with a
    forced tiny budget).
-5. **Prefill at any `pf_cols` (64, 130, 1000, 2048) and prefill-then-forward:** prefill's last logits equal a
-   token-by-token forward's. Pinned in Task 10.
+5. **Prefill at any `pf_cols` (64, 130, 1000, 2048) and prefill-then-forward:** bitwise-identical prefill logits
+   for every chunking, and a token-by-token forward that agrees on every argmax. Pinned in Task 10.
 
 ---
 
@@ -421,7 +423,8 @@ typedef struct {
 
 - [ ] **Step 1: Write the failing tests.**
   - `qwen4exp_matches_llama_on_all_prompts`: 64 greedy tokens on each of the six prompts equal the reference.
-  - `qwen4exp_prefill_matches_forward`: prefill's last logits equal a token-by-token forward's on "implement".
+  - `qwen4exp_prefill_matches_forward`: on "implement", prefill and a token-by-token forward agree on every
+    argmax and within 1e-3 on the last logits (ruling PF1).
   - `qwen4exp_prefill_is_bit_identical_across_tunables`: `pf_cols` 64 / 130 / 1000 / 2048 and every `gemv_cols`.
   - `qwen4exp_logits_match_reference`: the frozen shas.
 - [ ] **Step 2: Run `bench/llama_match.py` against `torsion serve`: 6/6.**

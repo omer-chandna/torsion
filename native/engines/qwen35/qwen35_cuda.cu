@@ -44,6 +44,7 @@
 #include "error.h"
 #include "launch.h"
 #include "ops.cuh"
+#include "qtypes.h"
 
 #include "torsion/engine.h"
 
@@ -73,8 +74,6 @@ namespace {
 // Paths in the engine ABI are UTF-8 (engine.h). On Windows a narrow path given to a stream is read in
 // the ANSI code page, so every file opens through std::filesystem::path, which MSVC opens as UTF-16.
 std::filesystem::path utf8_path(const char* path) { return std::filesystem::u8path(path); }
-
-enum { kF32 = 0, kQ8 = 8, kQ4K = 12, kQ6K = 14 };
 
 constexpr int kSnapSlots = 4;  // recurrent-state snapshot slots (the source's AK_Q35_CACHE_SLOTS)
 
@@ -240,19 +239,18 @@ ak_status parse(const char* path, File* f) {
     return AK_OK;
 }
 
+// The kernel type code (qtypes.h) of a weight type qwen35's GEMVs and GEMMs take: Q8_0, Q4_K or Q6_K; else -1.
+int qcode(uint32_t t) {
+    const int c = akd::qt_code(t);
+    return c == akd::kQtQ8_0 || c == akd::kQtQ4_K || c == akd::kQtQ6_K ? c : -1;
+}
+
+// Bytes of a tensor of a type qwen35 reads (F32 or a qcode type), else 0.
 size_t tensor_bytes(const Tensor& t) {
     size_t n = 1;
     for (uint64_t d : t.dims) n *= d;
-    switch (t.type) {
-        case kF32: return n * 4;
-        case kQ8: return n / 32 * 34;
-        case kQ4K: return n / 256 * 144;
-        case kQ6K: return n / 256 * 210;
-        default: return 0;
-    }
+    return t.type == akd::kGgmlF32 || qcode(t.type) >= 0 ? akd::qt_bytes(akd::qt_code(t.type), n) : 0;
 }
-
-int qcode(uint32_t t) { return t == kQ8 ? 0 : (t == kQ4K ? 1 : (t == kQ6K ? 2 : -1)); }
 
 struct QMat {
     const uint8_t* w = nullptr;
@@ -2537,7 +2535,7 @@ struct Loader {
         if (t) {
             for (uint64_t dd : t->dims) count *= dd;
         }
-        if (!t || t->type != kF32 || count != n) {
+        if (!t || t->type != akd::kGgmlF32 || count != n) {
             ak_set_error(("qwen35: expected f32 tensor " + name).c_str());
             return AK_ERR_INVALID;
         }

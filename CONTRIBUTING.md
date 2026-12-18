@@ -67,11 +67,17 @@ cargo test --release -p torsion-tokenizer --test qwen35_model -- --ignored --tes
 `cargo test --release --features cuda -- --ignored --test-threads=1` runs all of them, including
 the hardware measurements in `torsion-hw`, whose thresholds are for the author's machine.
 
-Kernel bit-equality checks: `native/tools/qgemm_bitcheck/` holds two standalone programs that compare the unpacked-tile int8 GEMMs (`k_mmq4u`, `k_mmq6u`) with the kernels they must equal bit for bit (`k_mmq4`, `k_mmq6`) on random weights, over every tile shape the engine runs, partial tiles, split K and the fused gate + up. They need a GPU and are not part of the cargo or CMake builds. Run them after touching `native/cuda/qgemm.cuh`; each prints `OK: 0 mismatches` and exits 0:
+Kernel bit-equality checks: `native/tools/qgemm_bitcheck/` holds two standalone programs that compare the unpacked-tile int8 GEMMs (`k_mmq4u`, `k_mmq6u`) with the kernels they must equal bit for bit (`k_mmq4`, `k_mmq6`) on random weights, over every tile shape the engine runs, partial tiles, split K and the fused gate + up. They need a GPU and are not part of the cargo or CMake builds. Run them after touching `native/cuda/qgemm.cuh`; each prints `OK: 0 mismatches` and exits 0 (so does `check_qgemv` below):
 
 ```
 nvcc -O3 -std=c++17 -arch=sm_89 -I native/cuda -o check_mmq4u native/tools/qgemm_bitcheck/check_mmq4u.cu && ./check_mmq4u
 nvcc -O3 -std=c++17 -arch=sm_89 -I native/cuda -o check_mmq6u native/tools/qgemm_bitcheck/check_mmq6u.cu && ./check_mmq6u
+```
+
+`native/tools/qgemv_bitcheck/check_qgemv.cu` checks the qwen4exp weight-format kernels against the scalar CPU reference in `native/core/ref/quant_ref.cpp`, bit for bit: row dequantization (Q5_K, IQ4_XS, IQ4_NL, BF16, F16) against values frozen from ggml's own `dequantize_row_*` (`data/README`), the llama.cpp-exact q8_1 activation quantization, and the column-batched GEMVs (Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS with q8_1 activations; BF16 and F32 with f32 activations) at batch widths 1, 2, 7, 16 and 64, each column also against the other widths. Run it from the repository root after touching `native/cuda/qgemv.cuh`, `native/cuda/dequant.cuh` or the reference:
+
+```
+nvcc -O3 -std=c++17 -arch=sm_89 -I native/cuda -I native/core/ref -o check_qgemv native/tools/qgemv_bitcheck/check_qgemv.cu native/core/ref/quant_ref.cpp && ./check_qgemv
 ```
 
 (`-arch` is your GPU's compute capability, at least `sm_80`; on Windows run from a shell with the MSVC environment loaded.)

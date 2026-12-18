@@ -1,0 +1,10 @@
+Frozen dequantization vectors for check_qgemv.cu: q5_k.bin (4 blocks), iq4_xs.bin (4 blocks), iq4_nl.bin (8 blocks,
+two 128-value n-gram rows), bf16.bin and f16.bin (64 values each).
+
+Made by a scratch program (not kept) linked against ggml-base of the llama.cpp b13259 build (MSVC), which filled
+blocks with random bytes (std::mt19937 seed 20261218; fp16 block scales replaced by finite values of either sign, one
+Q5_K block with a zero min, F16 zeros of both signs and a subnormal) and dequantized them with ggml's own
+ggml_get_type_traits(type)->to_float, i.e. dequantize_row_q5_K / _iq4_xs / _iq4_nl and the BF16 / F16 row converters.
+
+Format, little-endian: u32 magic 0x56475154 ("TQGV"), u32 GGML type id, u32 value count n, u32 byte count b, then the
+b bytes of blocks and the n f32 values ggml produced from them.

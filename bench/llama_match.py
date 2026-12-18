@@ -2,6 +2,14 @@
 
     python bench/llama_match.py --model <gguf path> [--llama-bin <llama.cpp build/bin>] [--torsion <torsion binary>]
         [--n 64] [--port 8091] [--path-add <folder with the CUDA runtime DLLs for llama.cpp>]
+        [--reference <frozen reference json> [--dry-run]]
+
+--model is the GGUF file (for a split model, its first shard); it is read for the chat template.
+
+--reference (for example bench/data/qwen4_35b_reference.json) takes llama.cpp's output from a frozen file instead of
+running llama-completion: each task's `greedy_text` is the reference text, and `greedy_tokens` its token ids (--n must equal
+their count). --llama-bin is then not needed. --dry-run loads and validates the reference against the
+prompt file and the chat template, prints a summary and exits, without starting `torsion serve`.
 
 The llama.cpp folder comes from --llama-bin or LLAMA_CPP_BIN. For each of the six chat requests of
 bench/data/coding_prompts.json it runs
@@ -118,6 +126,24 @@ def llama_text(exe: Path, model: str, prompt: str, n: int, env: dict, timeout: i
     return p.stdout
 
 
+def load_reference(path: Path, tasks: list[dict], template: str, n: int) -> dict[str, str]:
+    """name -> llama.cpp's greedy text, from a frozen reference file; dies if the file does not fit this run."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    entries = data.get("tasks")
+    if not isinstance(entries, list) or [e.get("name") for e in entries] != [t["name"] for t in tasks]:
+        die(f"{path}: tasks differ from bench/data/coding_prompts.json (names or order)")
+    ref = {}
+    for e, t in zip(entries, tasks):
+        if e["prompt_text"] != llama_baseline.render(template, t["messages"]):
+            die(f"{path}: task {e['name']!r}: prompt_text is not what this GGUF's chat template renders")
+        if len(e["greedy_tokens"]) != n:
+            die(f"{path}: task {e['name']!r} has {len(e['greedy_tokens'])} greedy tokens, --n is {n}")
+        if not e.get("greedy_text"):
+            die(f"{path}: task {e['name']!r} has no greedy_text")
+        ref[e["name"]] = e["greedy_text"]
+    return ref
+
+
 def agree_len(a: str, b: str) -> int:
     return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
 
@@ -133,16 +159,22 @@ def main() -> None:
     ap.add_argument("--ctx", type=int, default=8192)
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--path-add", action="append", default=[], help="folder prepended to PATH (CUDA runtime DLLs)")
+    ap.add_argument("--reference", help="frozen llama.cpp output (json) to compare against instead of running llama.cpp")
+    ap.add_argument("--dry-run", action="store_true", help="with --reference: validate the file and exit")
     args = ap.parse_args()
 
-    if not args.llama_bin:
-        die("give --llama-bin or set LLAMA_CPP_BIN to llama.cpp's build/bin folder")
     suffix = ".exe" if os.name == "nt" else ""
-    llama = Path(args.llama_bin) / f"llama-completion{suffix}"
-    if not llama.is_file():
+    llama = Path(args.llama_bin or "") / f"llama-completion{suffix}"
+    if args.reference:
+        pass
+    elif not args.llama_bin:
+        die("give --llama-bin or set LLAMA_CPP_BIN to llama.cpp's build/bin folder, or --reference")
+    elif not llama.is_file():
         die(f"{llama} not found")
+    if args.dry_run and not args.reference:
+        die("--dry-run needs --reference")
     exe = Path(args.torsion) if args.torsion else ROOT / "target" / "release" / f"torsion{suffix}"
-    if not exe.is_file():
+    if not exe.is_file() and not args.dry_run:
         die(f"{exe} not found; build it with `cargo build --release --features cuda` or pass --torsion")
     model = Path(args.model)
     if not model.is_file():
@@ -154,9 +186,16 @@ def main() -> None:
     tasks = json.loads((ROOT / "bench" / "data" / "coding_prompts.json").read_text(encoding="utf-8"))["tasks"]
     template = llama_baseline.chat_template(str(model))
     agreeing = 0
-    # llama.cpp first, so that only one of the two holds the GPU at a time
-    ref = {t["name"]: llama_text(llama, str(model), llama_baseline.render(template, t["messages"]), args.n, env,
-                                 args.timeout) for t in tasks}
+    if args.reference:
+        ref = load_reference(Path(args.reference), tasks, template, args.n)
+        if args.dry_run:
+            print(f"{args.reference}: {len(ref)} tasks, rendered prompts and token counts consistent; dry run, "
+                  f"nothing started")
+            return
+    else:
+        # llama.cpp first, so that only one of the two holds the GPU at a time
+        ref = {t["name"]: llama_text(llama, str(model), llama_baseline.render(template, t["messages"]), args.n, env,
+                                     args.timeout) for t in tasks}
     with Serve(exe, args.port, args.ctx, args.timeout) as serve:
         for t in tasks:
             ours, n_ours = torsion_text(serve, str(model), t["messages"], args.n, args.timeout)

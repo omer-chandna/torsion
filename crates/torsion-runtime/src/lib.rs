@@ -31,7 +31,8 @@ pub enum RuntimeError {
         max_new: usize,
         max_seq: usize,
     },
-    /// The engine's model has no MTP head, which speculative decoding needs.
+    /// The model has no MTP head. [`generate`] no longer returns this (it decodes greedily instead);
+    /// hosts that require speculative decoding use it to refuse such a model.
     NoMtpHead,
     /// An engine call failed.
     Engine(EngineError),

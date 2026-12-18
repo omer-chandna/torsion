@@ -5,14 +5,17 @@
 //! plugin library alive, so the library is never unloaded while an engine exists.
 
 use std::cell::Cell;
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::fmt;
 use std::marker::PhantomData;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
 
 use libloading::Library;
+
+use crate::io::{HostIo, Placement};
 
 /// Most columns in one round (`target[16]` / `draft[16]`).
 pub const MAX_ROUND_COLS: usize = 16;
@@ -73,6 +76,32 @@ struct RawRoundOut {
 }
 
 #[repr(C)]
+struct RawHostIo {
+    ctx: *mut c_void,
+    read_at: unsafe extern "C" fn(*mut c_void, i32, u64, u64, *mut c_void) -> RawStatus,
+}
+
+#[repr(C)]
+struct RawPlacement {
+    vram_expert_bytes: u64,
+    ram_expert_bytes: u64,
+    expert_tier: *const u8,
+    n_moe_layers: i32,
+    n_experts: i32,
+    files: *const *const c_char,
+    n_files: i32,
+}
+
+#[repr(C)]
+struct RawExpertStats {
+    hits: [u64; 3],
+    bytes_in: [u64; 3],
+    stall_ms: f64,
+    n_layers: i32,
+    layer_hits: *mut u64,
+}
+
+#[repr(C)]
 struct RawEngine {
     _private: [u8; 0],
 }
@@ -88,11 +117,19 @@ struct RawDesc {
     min_compute: i32,
     tunables: *const RawTunable,
     n_tunables: i32,
-    vram_bytes: unsafe extern "C" fn(*const c_char, i32, *const i32, *mut u64) -> RawStatus,
+    vram_bytes: unsafe extern "C" fn(
+        *const c_char,
+        i32,
+        *const i32,
+        *const RawPlacement,
+        *mut u64,
+    ) -> RawStatus,
     create: unsafe extern "C" fn(
         *const c_char,
         i32,
         *const i32,
+        *const RawPlacement,
+        *const RawHostIo,
         *mut *mut RawEngine,
         *mut RawModelInfo,
     ) -> RawStatus,
@@ -114,6 +151,8 @@ struct RawDesc {
     restore: unsafe extern "C" fn(*mut RawEngine, i32) -> RawStatus,
     drop_slot: unsafe extern "C" fn(*mut RawEngine, i32) -> RawStatus,
     profile: unsafe extern "C" fn(*mut RawEngine, *mut f32, *mut i32, i32) -> RawStatus,
+    /// NULL: the engine has no expert statistics (`Status::Unsupported`).
+    expert_stats: Option<unsafe extern "C" fn(*mut RawEngine, *mut RawExpertStats) -> RawStatus>,
 }
 
 type LastErrorFn = unsafe extern "C" fn() -> *const c_char;
@@ -263,6 +302,18 @@ pub enum TunableKind {
     Enum(Vec<String>),
 }
 
+/// Expert traffic since create (`torsion_expert_stats`); index `i` of an array is tier `i`
+/// (`TIER_VRAM`, `TIER_RAM`, `TIER_FILE`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExpertStats {
+    pub hits: [u64; 3],
+    pub bytes_in: [u64; 3],
+    /// Time waiting for RAM->VRAM copies and file reads.
+    pub stall_ms: f64,
+    /// Hits per layer and tier.
+    pub layer_hits: Vec<[u64; 3]>,
+}
+
 /// A knob the engine exposes (`torsion_tunable`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tunable {
@@ -303,6 +354,13 @@ pub trait Engine {
     fn drop_slot(&mut self, slot: usize) -> Result<(), EngineError>;
     /// `(total ms, count)` per profile kind ([`PROFILE_KINDS`] entries).
     fn profile(&mut self) -> Result<Vec<(f32, i32)>, EngineError>;
+    /// Expert statistics; `Status::Unsupported` for an engine without experts.
+    fn expert_stats(&mut self) -> Result<ExpertStats, EngineError> {
+        Err(EngineError::host(
+            Status::Unsupported,
+            "this engine has no expert statistics",
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -447,13 +505,34 @@ impl EngineDesc {
         max_seq: usize,
         tunables: &[i32],
     ) -> Result<u64, EngineError> {
+        self.vram_bytes_with(gguf, max_seq, tunables, None)
+    }
+
+    /// [`EngineDesc::vram_bytes`] with a placement: the VRAM needed besides
+    /// `placement.vram_expert_bytes`.
+    pub fn vram_bytes_with(
+        &self,
+        gguf: &Path,
+        max_seq: usize,
+        tunables: &[i32],
+        placement: Option<&Placement>,
+    ) -> Result<u64, EngineError> {
         let path = c_path(gguf)?;
         let max_seq = to_i32(max_seq, "max_seq")?;
         let tunables = self.tunables_ptr(tunables)?;
+        let backing = placement.map(RawPlacementBacking::new).transpose()?;
         let mut out = 0u64;
         // SAFETY: `path` is NUL-terminated, `tunables` is NULL or holds one value per tunable
-        // (`tunables_ptr`) and `out` is a valid u64.
-        let st = unsafe { (self.d().vram_bytes)(path.as_ptr(), max_seq, tunables, &mut out) };
+        // (`tunables_ptr`), the placement (if any) is backed by `backing` and `out` is a valid u64.
+        let st = unsafe {
+            (self.d().vram_bytes)(
+                path.as_ptr(),
+                max_seq,
+                tunables,
+                backing.as_ref().map_or(ptr::null(), |b| &raw const b.raw),
+                &mut out,
+            )
+        };
         self.check(st)?;
         Ok(out)
     }
@@ -467,14 +546,44 @@ impl EngineDesc {
         max_seq: usize,
         tunables: &[i32],
     ) -> Result<NativeEngine, EngineError> {
+        self.create_with(gguf, max_seq, tunables, None, None)
+    }
+
+    /// [`EngineDesc::create`] for engines with experts: `placement` says how much VRAM and RAM the
+    /// experts get and where each starts, `io` reads what stays in the files. The engine keeps `io`
+    /// (and the placement's backing arrays) alive until it is dropped.
+    pub fn create_with(
+        &self,
+        gguf: &Path,
+        max_seq: usize,
+        tunables: &[i32],
+        placement: Option<&Placement>,
+        io: Option<Arc<dyn HostIo>>,
+    ) -> Result<NativeEngine, EngineError> {
         let path = c_path(gguf)?;
         let max_seq = to_i32(max_seq, "max_seq")?;
         let tunables = self.tunables_ptr(tunables)?;
+        let backing = placement.map(RawPlacementBacking::new).transpose()?;
+        let io_ctx = io.map(|io| Box::new(IoCtx { io }));
+        let raw_io = io_ctx.as_ref().map(|c| RawHostIo {
+            ctx: (&raw const **c).cast_mut().cast(),
+            read_at: read_at_trampoline,
+        });
         let mut raw: *mut RawEngine = ptr::null_mut();
         let mut info = RawModelInfo::default();
-        // SAFETY: arguments as in `vram_bytes`; `raw` and `info` are valid out-parameters.
-        let st =
-            unsafe { (self.d().create)(path.as_ptr(), max_seq, tunables, &mut raw, &mut info) };
+        // SAFETY: arguments as in `vram_bytes_with`; the host io's ctx points at `io_ctx`, which
+        // the engine keeps alive until it is destroyed; `raw` and `info` are valid out-parameters.
+        let st = unsafe {
+            (self.d().create)(
+                path.as_ptr(),
+                max_seq,
+                tunables,
+                backing.as_ref().map_or(ptr::null(), |b| &raw const b.raw),
+                raw_io.as_ref().map_or(ptr::null(), |r| r as *const _),
+                &mut raw,
+                &mut info,
+            )
+        };
         self.check(st)?;
         if raw.is_null() {
             return Err(EngineError::host(
@@ -496,7 +605,94 @@ impl EngineDesc {
             desc: self.clone(),
             raw,
             info,
+            _io: io_ctx,
+            _placement: backing,
             _not_sync: PhantomData,
+        })
+    }
+}
+
+/// What the host io's `ctx` points at.
+struct IoCtx {
+    io: Arc<dyn HostIo>,
+}
+
+/// `torsion_host_io.read_at`. Never unwinds into the engine: a panic is a `TORSION_ERR_IO`.
+unsafe extern "C" fn read_at_trampoline(
+    ctx: *mut c_void,
+    file: i32,
+    offset: u64,
+    len: u64,
+    dst: *mut c_void,
+) -> RawStatus {
+    let run = || -> RawStatus {
+        if ctx.is_null() || (dst.is_null() && len != 0) {
+            return 1;
+        }
+        let Ok(len) = usize::try_from(len) else {
+            return 1;
+        };
+        if len == 0 {
+            return 0;
+        }
+        // SAFETY: `ctx` is the `IoCtx` the host passed to create, alive until the engine is
+        // destroyed; `dst` holds `len` writable bytes by the `read_at` contract.
+        let (ctx, dst) = unsafe {
+            (
+                &*ctx.cast::<IoCtx>(),
+                std::slice::from_raw_parts_mut(dst.cast::<u8>(), len),
+            )
+        };
+        match ctx.io.read_at(file, offset, dst) {
+            Ok(()) => 0,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => 1,
+            Err(_) => 4,
+        }
+    };
+    catch_unwind(AssertUnwindSafe(run)).unwrap_or(4)
+}
+
+/// A placement in C layout plus the arrays it points into.
+struct RawPlacementBacking {
+    raw: RawPlacement,
+    _tier: Vec<u8>,
+    _paths: Vec<CString>,
+    _ptrs: Vec<*const c_char>,
+}
+
+impl RawPlacementBacking {
+    fn new(p: &Placement) -> Result<Self, EngineError> {
+        p.validate()
+            .map_err(|m| EngineError::host(Status::Invalid, format!("placement: {m}")))?;
+        let paths = p
+            .files
+            .iter()
+            .map(|f| c_path(f))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ptrs: Vec<*const c_char> = paths.iter().map(|c| c.as_ptr()).collect();
+        let tier = p.expert_tier.clone();
+        let raw = RawPlacement {
+            vram_expert_bytes: p.vram_expert_bytes,
+            ram_expert_bytes: p.ram_expert_bytes,
+            expert_tier: if tier.is_empty() {
+                ptr::null()
+            } else {
+                tier.as_ptr()
+            },
+            n_moe_layers: to_i32(p.n_moe_layers, "n_moe_layers")?,
+            n_experts: to_i32(p.n_experts, "n_experts")?,
+            files: if ptrs.is_empty() {
+                ptr::null()
+            } else {
+                ptrs.as_ptr()
+            },
+            n_files: to_i32(ptrs.len(), "file count")?,
+        };
+        Ok(Self {
+            raw,
+            _tier: tier,
+            _paths: paths,
+            _ptrs: ptrs,
         })
     }
 }
@@ -580,6 +776,10 @@ pub struct NativeEngine {
     desc: EngineDesc,
     raw: *mut RawEngine,
     info: ModelInfo,
+    /// What the engine's host io points at; dropped after `destroy`.
+    _io: Option<Box<IoCtx>>,
+    /// The placement's arrays (the engine copies what it keeps during create; held anyway).
+    _placement: Option<RawPlacementBacking>,
     _not_sync: PhantomData<Cell<()>>,
 }
 
@@ -768,5 +968,41 @@ impl Engine for NativeEngine {
         };
         self.desc.check(st)?;
         Ok(ms.into_iter().zip(count).collect())
+    }
+
+    fn expert_stats(&mut self) -> Result<ExpertStats, EngineError> {
+        let Some(f) = self.desc.d().expert_stats else {
+            return Err(EngineError::host(
+                Status::Unsupported,
+                format!("engine {} has no expert statistics", self.desc.name()),
+            ));
+        };
+        let mut raw = RawExpertStats {
+            hits: [0; 3],
+            bytes_in: [0; 3],
+            stall_ms: 0.0,
+            n_layers: 0,
+            layer_hits: ptr::null_mut(),
+        };
+        // SAFETY: `raw` is valid; with no layer buffer the engine only reports the layer count.
+        let st = unsafe { f(self.raw, &mut raw) };
+        self.desc.check(st)?;
+        let n = usize::try_from(raw.n_layers).unwrap_or(0);
+        let mut flat = vec![0u64; n * 3];
+        if n > 0 {
+            raw.layer_hits = flat.as_mut_ptr();
+            // SAFETY: `flat` holds `n_layers` x 3 counters, the capacity declared in `n_layers`.
+            let st = unsafe { f(self.raw, &mut raw) };
+            self.desc.check(st)?;
+        }
+        let have = usize::try_from(raw.n_layers).unwrap_or(0).min(n);
+        Ok(ExpertStats {
+            hits: raw.hits,
+            bytes_in: raw.bytes_in,
+            stall_ms: raw.stall_ms,
+            layer_hits: (0..have)
+                .map(|l| [flat[l * 3], flat[l * 3 + 1], flat[l * 3 + 2]])
+                .collect(),
+        })
     }
 }

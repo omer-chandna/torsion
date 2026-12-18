@@ -8,6 +8,7 @@
 use std::ops::ControlFlow;
 use std::path::Path;
 
+use torsion_runtime::PrefixCache;
 use torsion_runtime::lookup::lookup;
 use torsion_runtime::{
     Finish, GenOutput, GenRequest, Reuse, RuntimeError, generate, greedy_reference,
@@ -584,14 +585,101 @@ fn refuses_requests_that_cannot_run() {
     );
 }
 
+fn toy_greedy() -> NativeEngine {
+    builtin_engines()
+        .into_iter()
+        .find(|d| d.name() == "toy_greedy")
+        .expect("toy_greedy engine is registered")
+        .create(Path::new("toy.gguf"), MAX_SEQ, &[])
+        .expect("toy_greedy engine creates")
+}
+
+/// A greedy-only engine (`has_mtp == false`) decodes plain greedy through `forward`, one column per
+/// token, and the tokens equal the greedy reference.
 #[test]
-fn no_mtp_head_is_refused() {
-    let mut e = Recorder::new(toy());
-    e.info.has_mtp = false;
+fn engine_without_mtp_generates_greedily() {
+    let mut e = Recorder::new(toy_greedy());
+    assert!(!e.info().has_mtp);
+    assert_eq!(e.info().n_snapshot_slots, 0);
     let p = noise(71, 20);
-    let err = generate(&mut e, &request(&p, 5), &mut |_| ControlFlow::Continue(()));
-    assert_eq!(err.unwrap_err(), RuntimeError::NoMtpHead);
-    assert!(e.calls.is_empty());
+    let out = run(&mut e, &request(&p, 12));
+    assert_eq!(out.tokens, greedy(&p, 12));
+    assert_eq!(out.finish, Finish::Length);
+    assert_eq!(out.stats, Default::default());
+    let mut want = vec![Call::Prefill {
+        n: 20,
+        start: 0,
+        snaps: Vec::new(),
+    }];
+    want.extend((0..11).map(|i| Call::Forward { n: 1, pos: 20 + i }));
+    assert_eq!(e.calls, want);
+}
+
+#[test]
+fn greedy_engine_stops_streams_and_cancels_like_speculation() {
+    let p = noise(72, 20);
+    let full = greedy(&p, 12);
+    // A stop token ends the run without being emitted.
+    let stop = [full[5]];
+    let first = full.iter().position(|t| *t == stop[0]).unwrap();
+    let req = GenRequest {
+        prompt: &p,
+        max_new: 12,
+        stop: &stop,
+        reuse: None,
+    };
+    let mut streamed = Vec::new();
+    let out = generate(&mut toy_greedy(), &req, &mut |t| {
+        streamed.extend_from_slice(t);
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(out.finish, Finish::Stop);
+    assert_eq!(out.tokens, full[..first]);
+    assert_eq!(streamed, out.tokens);
+    // Cancelling after the third token.
+    let mut seen = 0;
+    let out = generate(&mut toy_greedy(), &request(&p, 12), &mut |t| {
+        seen += t.len();
+        if seen >= 3 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .unwrap();
+    assert_eq!(out.finish, Finish::Cancelled);
+    assert_eq!(out.tokens, full[..3]);
+    // One token: the prefill's.
+    let out = run(&mut toy_greedy(), &request(&p, 1));
+    assert_eq!(out.tokens, full[..1]);
+    assert_eq!(out.finish, Finish::Length);
+}
+
+/// With no snapshot slots the prefix cache plans nothing: no restore, no snapshot, and repeated
+/// prompts prefill from 0.
+#[test]
+fn greedy_engine_skips_the_prefix_cache() {
+    let mut e = Recorder::new(toy_greedy());
+    let mut cache = PrefixCache::new(e.info().n_snapshot_slots);
+    let p = noise(73, 30);
+    for _ in 0..2 {
+        let got = cache
+            .generate(&mut e, &request(&p, 6), &[10, 20], &mut |_| {
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(got.cached_tokens, 0);
+        assert_eq!(got.out.tokens, greedy(&p, 6));
+    }
+    assert!(e.calls.iter().all(|c| matches!(
+        c,
+        Call::Prefill {
+            start: 0,
+            snaps,
+            ..
+        } if snaps.is_empty()
+    ) || matches!(c, Call::Forward { .. })));
 }
 
 /// A snapshot taken by one request's prefill, restored by the next: the follow-up's tokens equal a

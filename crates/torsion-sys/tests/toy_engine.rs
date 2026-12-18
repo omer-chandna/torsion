@@ -1,11 +1,15 @@
 //! The CPU toy engine through the safe wrapper: no GPU needed.
 
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use torsion_sys::engine::{
     Engine, EngineDesc, EngineError, NativeEngine, RoundIn, RoundKind, Snap, Status,
     builtin_engines,
 };
+use torsion_sys::{HostIo, Placement, ShardIo};
 
 const VOCAB: i32 = 64;
 
@@ -440,4 +444,163 @@ fn tunables_of_the_wrong_length_are_refused() {
         .vram_bytes(Path::new("toy.gguf"), 256, &[1, 2])
         .unwrap_err();
     assert_eq!(err.status, Status::Invalid);
+}
+
+// ---------------------------------------------------------------------------------------------
+// ABI v3: placement, host reads, expert stats, greedy-only engines
+
+fn test_file(dir: &Path, name: &str, len: usize) -> (PathBuf, Vec<u8>) {
+    let data: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+    let path = dir.join(name);
+    std::fs::write(&path, &data).unwrap();
+    (path, data)
+}
+
+/// 3 layers x 4 experts: layer l starts `l` experts in RAM, the rest in the file tier.
+fn placement(path: &Path) -> Placement {
+    let mut p = Placement::new(vec![path.to_path_buf()]);
+    p.vram_expert_bytes = 1 << 20;
+    p.ram_expert_bytes = 2 << 20;
+    p.n_moe_layers = 3;
+    p.n_experts = 4;
+    p.expert_tier = (0..12).map(|i| if i % 4 < i / 4 { 1 } else { 2 }).collect();
+    p
+}
+
+/// Created with a placement and a host io, the toy engine reads 100 bytes at offset 1120 (not
+/// sector aligned) of file 0 through `read_at`, and reports what it saw through `expert_stats`.
+#[test]
+fn toy_reads_through_the_host_io_and_reports_the_placement() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, data) = test_file(dir.path(), "m.bin", 20_000);
+    let p = placement(&path);
+    let io: Arc<dyn HostIo> = Arc::new(ShardIo::open(&p.files).unwrap());
+    let mut e = toy_desc()
+        .create_with(&path, 256, &[], Some(&p), Some(io))
+        .expect("toy engine creates with a placement");
+    let stats = e.expert_stats().unwrap();
+    let sum: u64 = data[1120..1220].iter().map(|b| *b as u64).sum();
+    assert_eq!(stats.hits, [sum, 3, 1]);
+    assert_eq!(stats.bytes_in, [0, 0, 100]);
+    assert_eq!(
+        stats.layer_hits,
+        vec![[0, 0, 4], [0, 1, 3], [0, 2, 2]],
+        "the tier bytes reach the engine"
+    );
+    // The engine still decodes.
+    assert!(e.prefill(&prompt(), 0, &[], false).is_ok());
+}
+
+#[test]
+fn engines_without_experts_report_unsupported_stats() {
+    let mut e = toy();
+    let err = e.expert_stats().unwrap_err();
+    assert_eq!(err.status, Status::Unsupported, "{err}");
+    // NULL placement and io: the plain create.
+    assert!(e.prefill(&prompt(), 0, &[], false).is_ok());
+}
+
+/// A host io that fails (or panics) makes create fail with an error status; the panic does not
+/// cross the C boundary.
+#[test]
+fn host_io_failures_and_panics_are_errors() {
+    struct Bad(bool, AtomicUsize);
+    impl HostIo for Bad {
+        fn read_at(&self, _: i32, _: u64, _: &mut [u8]) -> io::Result<()> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            if self.0 {
+                panic!("host io panics");
+            }
+            Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short"))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (path, _) = test_file(dir.path(), "m.bin", 100);
+    let p = placement(&path);
+    for panics in [false, true] {
+        let bad = Arc::new(Bad(panics, AtomicUsize::new(0)));
+        let Err(err) = toy_desc().create_with(&path, 256, &[], Some(&p), Some(bad.clone())) else {
+            panic!("a failing read fails create");
+        };
+        assert_eq!(err.status, Status::Io, "{err}");
+        assert_eq!(bad.1.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// `ShardIo` reads any range, not only sector-aligned ones, across shards and in pieces longer than
+/// its bounce buffer; a range past the end of the file is an error, never a partial fill. Several
+/// threads read at once.
+#[test]
+fn shard_io_reads_any_range_concurrently() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, da) = test_file(dir.path(), "a.bin", 9 << 20);
+    let (b, db) = test_file(dir.path(), "b.bin", 5000);
+    let io = Arc::new(ShardIo::open(&[a, b]).unwrap());
+    let mut buf = vec![0u8; 1];
+    io.read_at(0, 4097, &mut buf).unwrap();
+    assert_eq!(buf, &da[4097..4098]);
+    let mut big = vec![0u8; (6 << 20) + 17];
+    io.read_at(0, 1120, &mut big).unwrap();
+    assert_eq!(big[..], da[1120..1120 + big.len()]);
+    let mut tail = vec![0u8; 100];
+    io.read_at(1, 4900, &mut tail).unwrap();
+    assert_eq!(tail, &db[4900..]);
+    let mut over = vec![0u8; 101];
+    let err = io.read_at(1, 4900, &mut over).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    assert!(io.read_at(0, 9 << 20, &mut [0u8; 1]).is_err());
+    assert!(io.read_at(2, 0, &mut [0u8; 1]).is_err());
+    assert!(io.read_at(-1, 0, &mut [0u8; 1]).is_err());
+    io.read_at(0, 5, &mut []).unwrap();
+    let da = Arc::new(da);
+    let handles: Vec<_> = (0..4u64)
+        .map(|t| {
+            let (io, da) = (io.clone(), da.clone());
+            std::thread::spawn(move || {
+                for i in 0..50u64 {
+                    let off = (t * 7919 + i * 104_729) % (8 << 20) + 1;
+                    let len = ((i * 37 + t) % 9000 + 1) as usize;
+                    let mut buf = vec![0u8; len];
+                    io.read_at(0, off, &mut buf).unwrap();
+                    assert_eq!(buf[..], da[off as usize..off as usize + len]);
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+}
+
+#[test]
+fn placement_with_a_wrong_tier_array_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, _) = test_file(dir.path(), "m.bin", 100);
+    let mut p = placement(&path);
+    p.expert_tier.pop();
+    let Err(err) = toy_desc().create_with(&path, 256, &[], Some(&p), None) else {
+        panic!("a tier array of the wrong size is refused");
+    };
+    assert_eq!(err.status, Status::Invalid);
+    assert!(err.message.contains("expert_tier"), "{err}");
+}
+
+#[test]
+fn greedy_toy_reports_no_mtp_and_refuses_rounds_and_snapshots() {
+    let desc = builtin_engines()
+        .into_iter()
+        .find(|d| d.name() == "toy_greedy")
+        .expect("toy_greedy is registered");
+    let mut e = desc.create(Path::new("toy.gguf"), 256, &[]).unwrap();
+    assert!(!e.info().has_mtp);
+    assert_eq!(e.info().n_snapshot_slots, 0);
+    e.prefill(&prompt(), 0, &[], false).unwrap();
+    assert_eq!(
+        e.round(&mtp_round(1, 2)).unwrap_err().status,
+        Status::Unsupported
+    );
+    assert_eq!(e.snapshot(0).unwrap_err().status, Status::Unsupported);
+    assert_eq!(e.restore(0).unwrap_err().status, Status::Unsupported);
+    assert_eq!(e.commit(1).unwrap_err().status, Status::Unsupported);
+    assert_eq!(e.forward(&[1], prompt().len()).unwrap().len(), 1);
 }

@@ -229,6 +229,15 @@ impl PrefixCache {
                 "a request through the prefix cache plans its own reuse".into(),
             ));
         }
+        if self.slots.is_empty() {
+            // An engine without snapshot slots (`n_snapshot_slots == 0`): nothing to restore or
+            // snapshot, so no snapshot call is ever made.
+            let out = generate(e, req, on_tokens)?;
+            return Ok(CachedGen {
+                out,
+                cached_tokens: 0,
+            });
+        }
         let before = self.clone();
         let reuse = self.plan(req.prompt, snap_points);
         let cached_tokens = reuse.start;

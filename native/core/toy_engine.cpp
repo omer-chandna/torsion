@@ -11,7 +11,9 @@
 //   and prefill(start > 0) refuse what qwen35 refuses when that record no longer matches.
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 #include "error.h"
@@ -27,6 +29,18 @@ constexpr int32_t kProfileKinds = 3;  // first, chain, verify
 
 struct torsion_engine {
     int32_t max_seq = 0;
+    // "toy_greedy" reports no MTP head and no snapshot slots, like qwen4exp: round, commit, snapshot,
+    // restore and drop_slot are unsupported.
+    bool greedy = false;
+    // ABI v3 test hooks. Created with a placement and a host io, the engine reads 100 bytes at offset
+    // 1120 (not sector aligned) of file 0 through io.read_at, and expert_stats reports: hits[0] = the
+    // sum of those bytes, hits[1] = experts the placement starts in RAM, hits[2] = reads done,
+    // bytes_in[2] = bytes read, layer_hits = the placement's tier counts per layer.
+    bool has_io = false;
+    uint64_t probe_sum = 0, reads = 0, read_bytes = 0, tier_ram = 0;
+    std::vector<uint64_t> layer_tiers;  // [n_moe_layers * 3]
+    int32_t max_seq_unused = 0;
+
     std::vector<int32_t> hist;  // committed tokens, positions [0, hist.size())
     // kv[i]: the token a pass last wrote at position i (qwen35's KV record). A pass truncates it at its
     // first column, so it outlives restores and keeps a round's rejected columns past the committed end.
@@ -68,31 +82,66 @@ torsion_status check_max_seq(int32_t max_seq) {
     return TORSION_OK;
 }
 
-torsion_status toy_vram_bytes(const char *, int32_t max_seq, const int32_t *, uint64_t *out) {
+torsion_status toy_vram_bytes(const char *, int32_t max_seq, const int32_t *, const torsion_placement *,
+                              uint64_t *out) {
     if (out == nullptr) return torsion_fail(TORSION_ERR_INVALID, "out is NULL");
     if (torsion_status s = check_max_seq(max_seq)) return s;
     *out = static_cast<uint64_t>(max_seq) * sizeof(int32_t);
     return TORSION_OK;
 }
 
-torsion_status toy_create(const char *, int32_t max_seq, const int32_t *, torsion_engine **out,
-                          torsion_model_info *info) {
+torsion_status create_impl(bool greedy, int32_t max_seq, const torsion_placement *placement,
+                           const torsion_host_io *io, torsion_engine **out, torsion_model_info *info) {
     return torsion_guard([&] {
         if (out == nullptr || info == nullptr) return torsion_fail(TORSION_ERR_INVALID, "out or info is NULL");
         if (torsion_status s = check_max_seq(max_seq)) return s;
-        auto *e = new torsion_engine;
+        auto e = std::make_unique<torsion_engine>();
         e->max_seq = max_seq;
-        *out = e;
+        e->greedy = greedy;
+        if (placement != nullptr && io != nullptr) {
+            if (io->read_at == nullptr) return torsion_fail(TORSION_ERR_INVALID, "create: io.read_at is NULL");
+            if (placement->n_files < 1 || placement->files == nullptr)
+                return torsion_fail(TORSION_ERR_INVALID, "create: the placement lists no files");
+            unsigned char probe[100];
+            if (torsion_status s = io->read_at(io->ctx, 0, 1120, sizeof probe, probe))
+                return torsion_fail(s, "create: reading 100 bytes at 1120 of file 0 failed");
+            for (unsigned char b : probe) e->probe_sum += b;
+            e->has_io = true;
+            e->reads = 1;
+            e->read_bytes = sizeof probe;
+            if (placement->expert_tier != nullptr && placement->n_moe_layers > 0 && placement->n_experts > 0) {
+                e->layer_tiers.assign(static_cast<size_t>(placement->n_moe_layers) * 3, 0);
+                for (int32_t l = 0; l < placement->n_moe_layers; ++l)
+                    for (int32_t x = 0; x < placement->n_experts; ++x) {
+                        const uint8_t t = placement->expert_tier[static_cast<size_t>(l) * placement->n_experts + x];
+                        if (t > TORSION_TIER_FILE) return torsion_fail(TORSION_ERR_INVALID, "create: tier %u outside 0..2", t);
+                        e->layer_tiers[static_cast<size_t>(l) * 3 + t] += 1;
+                        if (t == TORSION_TIER_RAM) e->tier_ram += 1;
+                    }
+            }
+        }
+        *out = e.release();
         info->vocab = kVocab;
         info->n_layers = 1;
         info->d_model = 1;
         info->max_seq = max_seq;
-        info->has_mtp = 1;
+        info->has_mtp = greedy ? 0 : 1;
         info->max_cols = kMaxCols;
-        info->n_snapshot_slots = kSlots;
+        info->n_snapshot_slots = greedy ? 0 : kSlots;
         info->vram_bytes = static_cast<uint64_t>(max_seq) * sizeof(int32_t);
         return TORSION_OK;
     });
+}
+
+torsion_status toy_create(const char *, int32_t max_seq, const int32_t *, const torsion_placement *placement,
+                          const torsion_host_io *io, torsion_engine **out, torsion_model_info *info) {
+    return create_impl(false, max_seq, placement, io, out, info);
+}
+
+torsion_status toy_greedy_create(const char *, int32_t max_seq, const int32_t *,
+                                 const torsion_placement *placement, const torsion_host_io *io,
+                                 torsion_engine **out, torsion_model_info *info) {
+    return create_impl(true, max_seq, placement, io, out, info);
 }
 
 void toy_destroy(torsion_engine *e) { delete e; }
@@ -113,6 +162,7 @@ torsion_status toy_prefill(torsion_engine *e, const int32_t *tokens, int32_t n, 
             return torsion_fail(TORSION_ERR_INVALID, "prefill: tokens [0, %d) differ from the sequence the engine holds", start);
         for (int32_t i = 0; i < n; ++i)
             if (!token_ok(tokens[i])) return torsion_fail(TORSION_ERR_INVALID, "prefill: token %d at %d outside the vocabulary", tokens[i], i);
+        if (e->greedy && n_snaps > 0) return torsion_fail(TORSION_ERR_UNSUPPORTED, "prefill: this engine has no snapshot slots");
         for (int32_t i = 0; i < n_snaps; ++i) {
             if (torsion_status s = check_slot(snaps[i].slot)) return s;
             if (snaps[i].pos <= start || snaps[i].pos >= n)
@@ -166,6 +216,7 @@ torsion_status toy_forward(torsion_engine *e, const int32_t *tokens, int32_t n, 
 torsion_status toy_round(torsion_engine *e, const torsion_round_in *in, torsion_round_out *out) {
     return torsion_guard([&] {
         if (e == nullptr || in == nullptr || out == nullptr) return torsion_fail(TORSION_ERR_INVALID, "round: NULL argument");
+        if (e->greedy) return torsion_fail(TORSION_ERR_UNSUPPORTED, "round: this engine is greedy-only");
         if (e->pending != 0)
             return torsion_fail(TORSION_ERR_INVALID, "round: the previous round has not been committed (call commit)");
         if (e->hist.empty()) return torsion_fail(TORSION_ERR_INVALID, "round: no prefill yet");
@@ -249,6 +300,7 @@ torsion_status toy_round(torsion_engine *e, const torsion_round_in *in, torsion_
 
 torsion_status toy_commit(torsion_engine *e, int32_t n) {
     if (e == nullptr) return torsion_fail(TORSION_ERR_INVALID, "commit: NULL engine");
+    if (e->greedy) return torsion_fail(TORSION_ERR_UNSUPPORTED, "commit: this engine is greedy-only");
     if (e->pending == 0) return torsion_fail(TORSION_ERR_INVALID, "commit: no round to commit");
     if (n < 1 || n > e->pending) return torsion_fail(TORSION_ERR_INVALID, "commit: %d outside 1..%d", n, e->pending);
     e->hist.resize(e->hist.size() - static_cast<size_t>(e->pending - n));
@@ -259,6 +311,7 @@ torsion_status toy_commit(torsion_engine *e, int32_t n) {
 torsion_status toy_snapshot(torsion_engine *e, int32_t slot) {
     return torsion_guard([&] {
         if (e == nullptr) return torsion_fail(TORSION_ERR_INVALID, "snapshot: NULL engine");
+        if (e->greedy) return torsion_fail(TORSION_ERR_UNSUPPORTED, "snapshot: this engine is greedy-only");
         if (torsion_status s = check_slot(slot)) return s;
         if (e->pending != 0) return torsion_fail(TORSION_ERR_INVALID, "snapshot: the previous round has not been committed (call commit)");
         e->slots[slot] = e->hist;
@@ -270,6 +323,7 @@ torsion_status toy_snapshot(torsion_engine *e, int32_t slot) {
 torsion_status toy_restore(torsion_engine *e, int32_t slot) {
     return torsion_guard([&] {
         if (e == nullptr) return torsion_fail(TORSION_ERR_INVALID, "restore: NULL engine");
+        if (e->greedy) return torsion_fail(TORSION_ERR_UNSUPPORTED, "restore: this engine is greedy-only");
         if (torsion_status s = check_slot(slot)) return s;
         if (!e->used[slot]) return torsion_fail(TORSION_ERR_INVALID, "restore: slot %d is empty", slot);
         const std::vector<int32_t> &pre = e->slots[slot];
@@ -286,6 +340,7 @@ torsion_status toy_restore(torsion_engine *e, int32_t slot) {
 
 torsion_status toy_drop_slot(torsion_engine *e, int32_t slot) {
     if (e == nullptr) return torsion_fail(TORSION_ERR_INVALID, "drop_slot: NULL engine");
+    if (e->greedy) return torsion_fail(TORSION_ERR_UNSUPPORTED, "drop_slot: this engine is greedy-only");
     if (torsion_status s = check_slot(slot)) return s;
     e->slots[slot].clear();
     e->used[slot] = false;
@@ -302,7 +357,25 @@ torsion_status toy_profile(torsion_engine *e, float *ms, int32_t *count, int32_t
     return TORSION_OK;
 }
 
+torsion_status toy_expert_stats(torsion_engine *e, torsion_expert_stats *st) {
+    if (e == nullptr || st == nullptr) return torsion_fail(TORSION_ERR_INVALID, "expert_stats: NULL argument");
+    if (!e->has_io) return torsion_fail(TORSION_ERR_UNSUPPORTED, "expert_stats: the toy engine has no experts");
+    std::memset(st->hits, 0, sizeof st->hits);
+    std::memset(st->bytes_in, 0, sizeof st->bytes_in);
+    st->hits[TORSION_TIER_VRAM] = e->probe_sum;
+    st->hits[TORSION_TIER_RAM] = e->tier_ram;
+    st->hits[TORSION_TIER_FILE] = e->reads;
+    st->bytes_in[TORSION_TIER_FILE] = e->read_bytes;
+    st->stall_ms = 0.0;
+    const int32_t have = static_cast<int32_t>(e->layer_tiers.size() / 3);
+    const int32_t cap = st->layer_hits != nullptr ? st->n_layers : 0;
+    for (int32_t i = 0; i < std::min(cap, have) * 3; ++i) st->layer_hits[i] = e->layer_tiers[static_cast<size_t>(i)];
+    st->n_layers = have;
+    return TORSION_OK;
+}
+
 const char *const kArchitectures[] = {"toy"};
+const char *const kGreedyArchitectures[] = {"toy-greedy"};
 
 }  // namespace
 
@@ -312,7 +385,19 @@ const torsion_engine_desc &torsion_toy_engine_desc() {
         0,               nullptr,     0,              toy_vram_bytes,
         toy_create,      toy_destroy, toy_prefill,    toy_forward,
         toy_round,       toy_commit,  toy_snapshot,   toy_restore,
-        toy_drop_slot,   toy_profile,
+        toy_drop_slot,   toy_profile, toy_expert_stats,
+    };
+    return desc;
+}
+
+// The toy engine as a greedy-only engine (has_mtp = 0, n_snapshot_slots = 0), for the runtime tests.
+const torsion_engine_desc &torsion_toy_greedy_engine_desc() {
+    static const torsion_engine_desc desc = {
+        "toy_greedy",    "cpu",       kGreedyArchitectures, 1,
+        0,               nullptr,     0,              toy_vram_bytes,
+        toy_greedy_create, toy_destroy, toy_prefill,  toy_forward,
+        toy_round,       toy_commit,  toy_snapshot,   toy_restore,
+        toy_drop_slot,   toy_profile, toy_expert_stats,
     };
     return desc;
 }

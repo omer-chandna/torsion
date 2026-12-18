@@ -14,6 +14,7 @@ cuda = []
 
 [dependencies]
 libloading = "0.8"
+torsion-stream = { path = "../torsion-stream" }
 
 [build-dependencies]
 cmake = "0.1"

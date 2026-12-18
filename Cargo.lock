@@ -1805,6 +1805,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "torsion-stream",
 ]
 
 [[package]]

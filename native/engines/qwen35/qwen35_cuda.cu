@@ -3165,7 +3165,9 @@ torsion_status check_slot(int32_t slot, const char* fn) {
 // Engine ABI
 // ------------------------------------------------------------------------------------------------
 
-torsion_status q_vram_bytes(const char* gguf, int32_t max_seq, const int32_t* tunables, uint64_t* out) {
+// ABI v3: qwen35 has no experts and reads nothing through the host, so placement and io are ignored.
+torsion_status q_vram_bytes(const char* gguf, int32_t max_seq, const int32_t* tunables, const torsion_placement*,
+                            uint64_t* out) {
     return torsion_guard([&]() -> torsion_status {
         if (!gguf || !out) return torsion_fail(TORSION_ERR_INVALID, "vram_bytes: NULL argument");
         *out = 0;
@@ -3209,8 +3211,8 @@ torsion_status init_device(int* dev, size_t* free_b, size_t* total_b) {
     return st == AK_OK ? TORSION_OK : TORSION_ERR_DEVICE;
 }
 
-torsion_status q_create(const char* gguf, int32_t max_seq, const int32_t* tunables, torsion_engine** out,
-                        torsion_model_info* info) {
+torsion_status q_create(const char* gguf, int32_t max_seq, const int32_t* tunables, const torsion_placement*,
+                        const torsion_host_io*, torsion_engine** out, torsion_model_info* info) {
     return torsion_guard([&]() -> torsion_status {
         if (!gguf || !out || !info) return torsion_fail(TORSION_ERR_INVALID, "create: NULL argument");
         *out = nullptr;
@@ -3632,6 +3634,10 @@ torsion_status q_profile(torsion_engine* e, float* ms, int32_t* count, int32_t n
     return TORSION_OK;
 }
 
+torsion_status q_expert_stats(torsion_engine*, torsion_expert_stats*) {
+    return torsion_fail(TORSION_ERR_UNSUPPORTED, "expert_stats: qwen35 has no experts");
+}
+
 const char* const kArchitectures[] = {"qwen35"};
 
 }  // namespace
@@ -3640,7 +3646,7 @@ const torsion_engine_desc& torsion_qwen35_cuda_desc() {
     static const torsion_engine_desc desc = {
         "qwen35",     "cuda",    kArchitectures, 1,         80,        kTunables, kTCount,
         q_vram_bytes, q_create,  q_destroy,      q_prefill, q_forward, q_round,   q_commit,
-        q_snapshot,   q_restore, q_drop_slot,    q_profile,
+        q_snapshot,   q_restore, q_drop_slot,    q_profile, q_expert_stats,
     };
     return desc;
 }

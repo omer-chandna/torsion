@@ -93,8 +93,11 @@ def main() -> None:
         env["PATH"] = os.pathsep.join(args.path_add + [env.get("PATH", "")])
 
     tasks = json.loads(REFERENCE.read_text(encoding="utf-8"))["tasks"]
-    names = {len(t["prompt_ids"]): t["name"] for t in tasks}
     lengths = [len(t["prompt_ids"]) for t in tasks]
+    if len(set(lengths)) != len(lengths):
+        # prompt_timing and llama-bench results are matched by prompt length, so equal lengths would merge tasks
+        die("two reference prompts have the same length; the results are keyed by length")
+    names = dict(zip(lengths, (t["name"] for t in tasks)))
 
     rounds = []
     for r in range(args.rounds):

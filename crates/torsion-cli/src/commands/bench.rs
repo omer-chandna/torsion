@@ -71,6 +71,7 @@ fn round(x: f64, places: i32) -> f64 {
 
 pub fn run(args: Args) -> Result<()> {
     let cfg = commands::load_config()?;
+    let ram_safety = cfg.ram_safety_bytes();
     let catalog = commands::load_catalog()?;
     let source = CliModelSource::from_config(cfg, catalog);
     let spec = source.resolve(&args.model).map_err(|e| match e {
@@ -104,6 +105,7 @@ pub fn run(args: Args) -> Result<()> {
         CTX,
         &[],
         args.ram_budget,
+        ram_safety,
     )
     .map_err(|e| anyhow::anyhow!("cannot load `{}`: {e}", spec.name))?;
     let mut engine = match &placed {

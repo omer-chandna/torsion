@@ -44,6 +44,7 @@ pub fn run(args: Args) -> Result<()> {
         eprintln!("{w}");
     }
     let cfg = commands::load_config()?;
+    let ram_safety = cfg.ram_safety_bytes();
     let catalog = commands::load_catalog()?;
     let source = CliModelSource::from_config(cfg, catalog);
     if let Some(note) = source.plugin_note() {
@@ -55,6 +56,7 @@ pub fn run(args: Args) -> Result<()> {
         ctx: args.ctx,
         kv: args.kv,
         ram_budget: args.ram_budget,
+        ram_safety,
         ..ServerConfig::default()
     };
     tokio::runtime::Builder::new_multi_thread()

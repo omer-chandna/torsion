@@ -77,6 +77,8 @@ pub struct ServerConfig {
     pub kv: KvMode,
     /// RAM for an engine's expert tier (`--ram-budget`); `None` = RAM available at load minus 2 GB.
     pub ram_budget: Option<u64>,
+    /// RAM kept free of model data when `ram_budget` is `None` (`memory.ram_safety_gb`).
+    pub ram_safety: u64,
     /// The engine is dropped after this long without a request.
     pub idle_unload: Duration,
 }
@@ -89,6 +91,7 @@ impl Default for ServerConfig {
             ctx: 32768,
             kv: KvMode::Fp16,
             ram_budget: None,
+            ram_safety: torsion_plan::RAM_SAFETY_BYTES,
             idle_unload: Duration::from_secs(3600),
         }
     }
@@ -211,6 +214,7 @@ pub(crate) fn spawn(
         ctx: cfg.ctx,
         kv: cfg.kv,
         ram_budget: cfg.ram_budget,
+        ram_safety: cfg.ram_safety,
         idle: cfg.idle_unload,
         source,
         hook,
@@ -250,6 +254,7 @@ struct Worker {
     ctx: usize,
     kv: KvMode,
     ram_budget: Option<u64>,
+    ram_safety: u64,
     idle: Duration,
     source: Arc<dyn ModelSource>,
     hook: Hook,
@@ -370,7 +375,14 @@ impl Worker {
             return Ok(());
         }
         self.unload();
-        let l = load(spec, key, self.ctx, self.kv, self.ram_budget)?;
+        let l = load(
+            spec,
+            key,
+            self.ctx,
+            self.kv,
+            self.ram_budget,
+            self.ram_safety,
+        )?;
         self.loaded = Some(l);
         (self.hook)(Event::Loaded);
         Ok(())
@@ -705,6 +717,7 @@ fn load(
     ctx: usize,
     kv: KvMode,
     ram_budget: Option<u64>,
+    ram_safety: u64,
 ) -> Result<Loaded, ApiError> {
     let tunables = tunable_values(&spec.engine, kv).map_err(load_failed)?;
     // An engine with routed experts gets a placement; the planner may lower the context.
@@ -715,6 +728,7 @@ fn load(
         ctx,
         &tunables,
         ram_budget,
+        ram_safety,
     )
     .map_err(|e| match e {
         PlaceError::DoesNotFit(m) => unusable(

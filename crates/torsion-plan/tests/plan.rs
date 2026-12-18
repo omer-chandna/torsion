@@ -66,6 +66,7 @@ fn req(ctx: u32) -> PlanRequest {
     PlanRequest {
         ctx,
         ram_budget: None,
+        ram_safety: 2 * GB,
         vram_reserve: 256 * MIB,
     }
 }
@@ -336,4 +337,53 @@ fn a_dense_model_has_no_layout() {
     std::fs::write(&p, b.build()).unwrap();
     let m = GgufModel::open(&p).unwrap();
     assert!(ModelLayout::from_gguf(&m).unwrap().is_none());
+}
+
+#[test]
+fn ram_safety_margin_is_configurable() {
+    let l = q4_layout();
+    let mut r = req(32768);
+    r.ram_safety = 6 * GB; // 20.3 - 6 = 14.3 GB of budget
+    let p = plan(&hw(8_600_000_000, None, 20_300_000_000), &l, 4 * GB, &r).unwrap();
+    assert!(
+        p.ram_expert_bytes <= 14_300_000_000
+            && p.ram_expert_bytes > 14_300_000_000 - 40 * 2_301_952
+    );
+    // An explicit budget wins over the margin.
+    r.ram_budget = Some(5 * GB);
+    let p = plan(&hw(8_600_000_000, None, 20_300_000_000), &l, 4 * GB, &r).unwrap();
+    assert!(p.ram_expert_bytes <= 5 * GB);
+}
+
+#[test]
+fn a_zero_context_is_a_request_error() {
+    let l = q4_layout();
+    let err = plan(&hw(8 * GB, None, 20 * GB), &l, 4 * GB, &req(0)).unwrap_err();
+    assert!(matches!(err, PlanError::BadRequest(_)), "{err:?}");
+}
+
+#[test]
+fn does_not_fit_reports_the_smallest_context_tried() {
+    let l = q4_layout();
+    let kv = l.kv_bytes_per_token;
+    let engine_at_256k = 4 * GB + 262_144 * kv;
+    let err = plan(
+        &hw(4_500_000_000, None, 20 * GB),
+        &l,
+        engine_at_256k,
+        &req(262_144),
+    )
+    .unwrap_err();
+    let PlanError::DoesNotFit {
+        ctx,
+        needed_vram,
+        engine_vram,
+        ..
+    } = err
+    else {
+        panic!("{err:?}")
+    };
+    assert_eq!(ctx, 32768);
+    assert_eq!(engine_vram, 4 * GB + 32_768 * kv);
+    assert_eq!(needed_vram, engine_vram + 256 * MIB + l.expert_bytes[39]);
 }

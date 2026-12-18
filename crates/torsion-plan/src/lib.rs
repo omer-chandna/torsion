@@ -6,8 +6,12 @@
 //! 1. VRAM first goes to the engine's own need (dense weights, KV, state, scratch, as the engine
 //!    reports it) plus a reserve; what is left is the expert cache. The cache must hold at least
 //!    one layer's experts, else the model does not fit.
-//! 2. The RAM tier gets the RAM available at load minus 2 GB (or the `ram_budget` override).
-//! 3. Starting tiers: in each layer the lowest expert ids go to RAM, the rest to the file tier.
+//! 2. The RAM tier gets the RAM available at load minus a safety margin (`ram_safety`, 2 GB by
+//!    default, from `memory.ram_safety_gb`), or the `ram_budget` override.
+//! 3. Starting tiers (the reading of M3-R5 taken): in each layer the lowest expert ids go to RAM,
+//!    the rest to the file tier. The RAM budget is shared by the layers in proportion to their
+//!    expert bytes, not spent layer 0 first, because every token touches every layer: filling
+//!    the first layers would leave the last ones entirely on the file tier.
 //!    VRAM slots fill on demand at run time, so no expert starts in VRAM, unless the cache can
 //!    hold every expert, in which case all of them start there and no RAM is used (tiers are
 //!    exclusive).
@@ -24,7 +28,7 @@ pub const TIER_VRAM: u8 = 0;
 pub const TIER_RAM: u8 = 1;
 pub const TIER_FILE: u8 = 2;
 
-/// RAM kept free of model data when no `ram_budget` is given (decimal GB, spec 6.4 rule 1).
+/// Default RAM kept free of model data when no `ram_budget` is given (decimal GB, spec 6.4 rule 1).
 pub const RAM_SAFETY_BYTES: u64 = 2_000_000_000;
 /// The context is never reduced below this.
 pub const MIN_CTX: u32 = 32768;
@@ -198,8 +202,10 @@ fn layer_of(name: &str) -> Option<u32> {
 pub struct PlanRequest {
     /// The context the user asked for.
     pub ctx: u32,
-    /// RAM for the RAM tier; `None` = available RAM minus 2 GB.
+    /// RAM for the RAM tier; `None` = available RAM minus `ram_safety`.
     pub ram_budget: Option<u64>,
+    /// RAM kept free of model data when `ram_budget` is `None` (`memory.ram_safety_gb`).
+    pub ram_safety: u64,
     /// VRAM left unused on top of the engine's need.
     pub vram_reserve: u64,
 }
@@ -209,6 +215,7 @@ impl PlanRequest {
         Self {
             ctx,
             ram_budget: None,
+            ram_safety: RAM_SAFETY_BYTES,
             vram_reserve: DEFAULT_VRAM_RESERVE,
         }
     }
@@ -232,7 +239,7 @@ pub enum PlanError {
     #[error("no GPU in the hardware profile: the experts' cache lives in VRAM")]
     NoGpu,
     #[error(
-        "the model does not fit this GPU at context {ctx}: it needs {needed_vram} bytes of VRAM \
+        "the model does not fit this GPU at context {ctx} (the smallest tried): it needs {needed_vram} bytes of VRAM \
          ({engine_vram} for the engine, {reserve} reserved, {min_cache} for one layer's experts) \
          and {available_vram} are available; free VRAM, or use a smaller model or quantization"
     )]
@@ -244,6 +251,8 @@ pub enum PlanError {
         reserve: u64,
         min_cache: u64,
     },
+    #[error("bad request: {0}")]
+    BadRequest(String),
     #[error("cannot read the model layout: {0}")]
     BadLayout(String),
 }
@@ -268,7 +277,9 @@ impl fmt::Display for Plan {
 ///
 /// `engine_vram` is what the engine needs in VRAM at `req.ctx`, expert cache excluded (the engine's
 /// `vram_bytes` with a zero cache). Its need at a smaller context is derived from it: the only
-/// part that grows with the context is the KV cache, `layout.kv_bytes_per_token` per token.
+/// part that grows with the context is the KV cache, `layout.kv_bytes_per_token` per token. That is
+/// the fp16 size, so under `kv8` the fallback is conservative (it may lower the context more than
+/// needed).
 /// VRAM available is the first GPU's free VRAM if known, else its total.
 pub fn plan(
     hw: &HardwareProfile,
@@ -276,6 +287,11 @@ pub fn plan(
     engine_vram: u64,
     req: &PlanRequest,
 ) -> Result<Plan, PlanError> {
+    if req.ctx == 0 {
+        return Err(PlanError::BadRequest(
+            "the context must be at least 1 token".into(),
+        ));
+    }
     let gpu = hw.gpus.first().ok_or(PlanError::NoGpu)?;
     let avail_vram = gpu.vram_free_bytes.unwrap_or(gpu.vram_total_bytes);
     if layout.n_moe_layers == 0
@@ -313,13 +329,17 @@ pub fn plan(
         .iter()
         .copied()
         .find(|c| needed_at(*c) <= avail_vram)
-        .ok_or_else(|| PlanError::DoesNotFit {
-            needed_vram: needed_at(req.ctx),
-            available_vram: avail_vram,
-            ctx: req.ctx,
-            engine_vram: engine_at(req.ctx),
-            reserve: req.vram_reserve,
-            min_cache,
+        .ok_or_else(|| {
+            // Report the smallest context tried: the floor, if the ladder went down to it.
+            let last = *candidates.last().expect("the request is a candidate");
+            PlanError::DoesNotFit {
+                needed_vram: needed_at(last),
+                available_vram: avail_vram,
+                ctx: last,
+                engine_vram: engine_at(last),
+                reserve: req.vram_reserve,
+                min_cache,
+            }
         })?;
     let mut notes = Vec::new();
     if ctx != req.ctx {
@@ -357,7 +377,7 @@ pub fn plan(
             }
             b
         }
-        None => available_ram.saturating_sub(RAM_SAFETY_BYTES),
+        None => available_ram.saturating_sub(req.ram_safety),
     };
     let budget = budget.min(total);
 

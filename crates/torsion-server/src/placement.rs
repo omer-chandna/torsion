@@ -45,6 +45,7 @@ pub fn plan_placement(
     hw: &dyn Fn() -> HardwareProfile,
     ctx: usize,
     ram_budget: Option<u64>,
+    ram_safety: u64,
     engine_vram: &mut dyn FnMut(&Placement) -> Result<u64, String>,
 ) -> Result<Option<(Placement, Plan)>, PlaceError> {
     let layout = match ModelLayout::from_gguf(model) {
@@ -59,8 +60,9 @@ pub fn plan_placement(
     let ctx32 = u32::try_from(ctx).map_err(|_| PlaceError::Failed(format!("context {ctx}")))?;
     let mut req = PlanRequest::new(ctx32);
     req.ram_budget = ram_budget;
+    req.ram_safety = ram_safety;
     let plan = torsion_plan::plan(&hw(), &layout, need, &req).map_err(|e| match e {
-        PlanError::BadLayout(_) => PlaceError::Failed(e.to_string()),
+        PlanError::BadLayout(_) | PlanError::BadRequest(_) => PlaceError::Failed(e.to_string()),
         e => PlaceError::DoesNotFit(e.to_string()),
     })?;
     placement.vram_expert_bytes = plan.vram_expert_bytes;
@@ -78,6 +80,7 @@ pub fn place(
     ctx: usize,
     tunables: &[i32],
     ram_budget: Option<u64>,
+    ram_safety: u64,
 ) -> Result<Option<Placed>, PlaceError> {
     let Ok(model) = GgufModel::open(gguf) else {
         return Ok(None);
@@ -87,7 +90,9 @@ pub fn place(
             .vram_bytes_with(gguf, ctx, tunables, Some(p))
             .map_err(|e| format!("cannot size the engine for `{}`: {e}", gguf.display()))
     };
-    let Some((placement, plan)) = plan_placement(&model, hw, ctx, ram_budget, &mut need)? else {
+    let Some((placement, plan)) =
+        plan_placement(&model, hw, ctx, ram_budget, ram_safety, &mut need)?
+    else {
         return Ok(None);
     };
     let io = ShardIo::open(&placement.files)
@@ -178,9 +183,16 @@ mod tests {
         };
         // VRAM for the engine, the reserve and exactly one layer plus a half.
         let vram = 1000 + torsion_plan::DEFAULT_VRAM_RESERVE + layer + layer / 2;
-        let (p, plan) = plan_placement(&m, &|| hw(vram, 1 << 30), 32768, Some(10_000), &mut need)
-            .unwrap()
-            .expect("placement");
+        let (p, plan) = plan_placement(
+            &m,
+            &|| hw(vram, 1 << 30),
+            32768,
+            Some(10_000),
+            2_000_000_000,
+            &mut need,
+        )
+        .unwrap()
+        .expect("placement");
         assert_eq!(seen, Some((2, 8, 0)), "the engine is sized with no cache");
         assert_eq!(p.files, m.shards);
         assert_eq!((p.n_moe_layers, p.n_experts), (2, 8));
@@ -196,8 +208,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let m = moe(dir.path());
         let mut need = |_: &Placement| Ok(5_000_000_000u64);
-        let e = plan_placement(&m, &|| hw(1_000_000_000, 1 << 30), 32768, None, &mut need)
-            .expect_err("does not fit");
+        let e = plan_placement(
+            &m,
+            &|| hw(1_000_000_000, 1 << 30),
+            32768,
+            None,
+            2_000_000_000,
+            &mut need,
+        )
+        .expect_err("does not fit");
         let PlaceError::DoesNotFit(msg) = e else {
             panic!("{e:?}")
         };
@@ -218,9 +237,16 @@ mod tests {
         let m = GgufModel::open(&p).unwrap();
         let mut need = |_: &Placement| -> Result<u64, String> { panic!("not sized") };
         assert!(
-            plan_placement(&m, &|| hw(1 << 33, 1 << 33), 32768, None, &mut need)
-                .unwrap()
-                .is_none()
+            plan_placement(
+                &m,
+                &|| hw(1 << 33, 1 << 33),
+                32768,
+                None,
+                2_000_000_000,
+                &mut need
+            )
+            .unwrap()
+            .is_none()
         );
     }
 }

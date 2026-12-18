@@ -9,7 +9,7 @@ pub const ID: &str = "opencode";
 
 pub fn edits(scope: &Scope, model: &str, port: u16, ctx: u64) -> Vec<Edit> {
     let (conf, agents, instructions) = match scope {
-        Scope::User { home, config } => {
+        Scope::User { home, config, .. } => {
             let conf = config.join("opencode");
             let agents = conf.join("agents");
             // Without a global AGENTS.md, OpenCode reads ~/.claude/CLAUDE.md: never hide it.
@@ -172,6 +172,7 @@ mod tests {
         let scope = Scope::User {
             home: "/h".into(),
             config: "/x/cfg".into(),
+            claude: "/h/.claude".into(),
         };
         let e = edits(&scope, "m", 8090, 32768);
         let (j, f, b) = by_kind(&e);

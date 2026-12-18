@@ -206,7 +206,8 @@ workspace via `torsion-fetch`), concurrently with each other and with local gene
 - `max_tokens` → `max_new`, **clamped** to the context left after the prompt (Builder's call: Claude Code has no
   per-model output cap and sends its usual output budget to every model, so refusing prompt + `max_tokens` >
   `--ctx` as Chat Completions does would fail every coder request). The too-long error is returned only when the
-  prompt plus a 1,024-token output floor does not fit. Chat Completions keeps today's rule. `stop_sequences` → stop strings; `temperature`, `top_p`, `top_k`, `thinking`,
+  prompt plus a 1,024-token output floor does not fit, so `M` in its "N tokens > M maximum" is `--ctx` − 1024
+  (C2). Chat Completions keeps today's rule. `stop_sequences` → stop strings; `temperature`, `top_p`, `top_k`, `thinking`,
   `metadata`, `output_config`, `context_management` accepted and ignored (decoding is greedy, main §6.9).
 
 **internal → Anthropic Messages response**
@@ -312,8 +313,12 @@ features it cannot restore, connect (approved by the author, 2026-12-16):
   `connect.accept_feature_loss = true` in Torsion's config, so later connects only print the list.
 - `--yes` answers `y` for scripts; without a terminal and without `--yes`, connect stops with the list and says
   to rerun with `--yes`.
-- The list lives in one table in the connect code, with the Claude Code version each entry was checked against,
-  so it is updated in one place when Claude Code changes.
+- The list lives in one table in the connect code (`claude_code::LOST`), with the Claude Code version each entry
+  was checked against, so it is updated in one place when Claude Code changes. As shipped in C2:
+
+| Feature | What the user loses | Checked against |
+|---|---|---|
+| settings sync | your Claude Code settings do not sync to your other devices while connected | 2.1.350 |
 
 ## 6. Testing
 

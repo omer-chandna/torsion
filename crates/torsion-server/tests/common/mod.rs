@@ -186,6 +186,8 @@ pub async fn start(cfg: ServerConfig, hook: Option<Hook>) -> SocketAddr {
 
 pub struct Resp {
     pub status: u16,
+    /// The response's header lines, names lowercased, in order.
+    pub headers: Vec<(String, String)>,
     chunked: bool,
     len: usize,
     sock: OwnedReadHalf,
@@ -249,6 +251,21 @@ pub async fn request_with(
     send(addr, method, path, body.unwrap_or(""), &head).await
 }
 
+/// As [`request`], with these header lines added after `Host` and `Content-Type`, in order.
+pub async fn request_headers(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+) -> Resp {
+    let mut head = format!("Host: {addr}\r\nContent-Type: application/json\r\n");
+    for (n, v) in headers {
+        head.push_str(&format!("{n}: {v}\r\n"));
+    }
+    send(addr, method, path, body, &head).await
+}
+
 async fn send(addr: SocketAddr, method: &str, path: &str, body: &str, head: &str) -> Resp {
     let sock = TcpStream::connect(addr).await.unwrap();
     let req = format!(
@@ -279,7 +296,14 @@ async fn send(addr: SocketAddr, method: &str, path: &str, body: &str, head: &str
         assert!(n > 0, "connection closed before the response head");
         buf.extend_from_slice(&tmp[..n]);
     };
-    let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+    let raw = String::from_utf8_lossy(&buf[..end]).to_string();
+    let headers = raw
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .map(|(n, v)| (n.trim().to_lowercase(), v.trim().to_string()))
+        .collect();
+    let head = raw.to_lowercase();
     let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
     let len = head
         .lines()
@@ -289,6 +313,7 @@ async fn send(addr: SocketAddr, method: &str, path: &str, body: &str, head: &str
     buf.drain(..end + 4);
     Resp {
         status,
+        headers,
         chunked,
         len,
         sock,
@@ -337,6 +362,34 @@ impl Resp {
         Some(data.trim_end_matches('\n').to_string())
     }
 
+    /// The next SSE event as (event name, JSON data); `None` at the end of the body.
+    pub async fn next_sse(&mut self) -> Option<(String, Json)> {
+        let chunk = self.next_chunk().await?;
+        let text = String::from_utf8(chunk).unwrap();
+        let mut name = String::new();
+        let mut data = String::new();
+        for line in text.lines() {
+            if let Some(n) = line.strip_prefix("event: ") {
+                name = n.to_string();
+            } else if let Some(d) = line.strip_prefix("data: ") {
+                data.push_str(d);
+            }
+        }
+        Some((
+            name,
+            serde_json::from_str(&data).unwrap_or_else(|_| panic!("{text:?}")),
+        ))
+    }
+
+    /// Every SSE event as (name, data), up to the end of the body.
+    pub async fn sse(mut self) -> Vec<(String, Json)> {
+        let mut all = Vec::new();
+        while let Some(e) = self.next_sse().await {
+            all.push(e);
+        }
+        all
+    }
+
     /// Every SSE payload, up to the end of the body.
     pub async fn events(mut self) -> Vec<String> {
         let mut all = Vec::new();
@@ -344,6 +397,29 @@ impl Resp {
             all.push(e);
         }
         all
+    }
+
+    /// The first value of header `name` (lowercase).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// The whole body: chunked, or `Content-Length` bytes.
+    pub async fn body(mut self) -> Vec<u8> {
+        if self.chunked {
+            let mut all = Vec::new();
+            while let Some(c) = self.next_chunk().await {
+                all.extend_from_slice(&c);
+            }
+            return all;
+        }
+        while self.buf.len() < self.len {
+            assert!(self.fill().await, "body ended early");
+        }
+        self.buf[..self.len].to_vec()
     }
 
     pub async fn json(mut self) -> Json {

@@ -849,9 +849,14 @@ fn connect(e: &Env, home: &Path, args: &[&str]) -> assert_cmd::assert::Assert {
     e.cmd()
         .env("TORSION_AGENT_HOME", home)
         .env_remove("XDG_CONFIG_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
         .arg("connect")
         .args(args)
         .assert()
+}
+
+fn stderr(a: &assert_cmd::assert::Assert) -> String {
+    String::from_utf8_lossy(&a.get_output().stderr).into_owned()
 }
 
 fn stdout(a: &assert_cmd::assert::Assert) -> String {
@@ -1059,6 +1064,162 @@ fn connect_refuses_a_context_too_small_for_the_coder() {
         .failure()
         .stderr(predicate::str::contains("too small"));
     assert!(!home.join(".config").exists());
+}
+
+#[test]
+fn connect_claude_code_writes_three_files_and_undo_restores() {
+    let (e, home) = connect_env();
+    let a = connect(
+        &e,
+        &home,
+        &["claude-code", "--model", "qwen35-9b:q4_k_m", "--yes"],
+    )
+    .success();
+    let (out, err) = (stdout(&a), stderr(&a));
+    let claude = home.join(".claude");
+    for f in ["settings.json", "agents/torsion-coder.md", "CLAUDE.md"] {
+        assert!(claude.join(f).is_file(), "{f} missing");
+    }
+    assert_eq!(out.matches('✓').count(), 3, "{out}");
+    assert!(out.contains("torsion connect claude-code --undo"), "{out}");
+    assert!(out.contains("pass through to Anthropic unchanged"), "{out}");
+    assert!(err.contains("settings sync"), "{err}");
+    let settings: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(claude.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(
+        settings,
+        serde_json::json!({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8090",
+                                   "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "32768"}})
+    );
+    let agent = fs::read_to_string(claude.join("agents/torsion-coder.md")).unwrap();
+    assert!(agent.contains("\nmodel: \"qwen35-9b:q4_k_m\"\n"), "{agent}");
+    connect(&e, &home, &["claude-code", "--undo"]).success();
+    for f in ["settings.json", "agents/torsion-coder.md", "CLAUDE.md"] {
+        assert!(!claude.join(f).exists(), "{f} still there");
+    }
+}
+
+#[test]
+fn connect_claude_code_keeps_existing_settings() {
+    let (e, home) = connect_env();
+    let claude = home.join(".claude");
+    fs::create_dir_all(&claude).unwrap();
+    let mine = "{\n  \"env\": {\n    \"MY_VAR\": \"1\"\n  },\n  \"permissions\": {\"allow\": [\"Bash(ls:*)\"]},\n  \
+                \"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"echo hi\"}]}]}\n}\n";
+    fs::write(claude.join("settings.json"), mine).unwrap();
+    fs::write(claude.join("CLAUDE.md"), "# Mine\r\nBe brief.").unwrap();
+    connect(&e, &home, &["claude-code", "--model", "m", "--yes"]).success();
+    let during: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(claude.join("settings.json")).unwrap()).unwrap();
+    let before: serde_json::Value = serde_json::from_str(mine).unwrap();
+    assert_eq!(during["env"]["MY_VAR"], "1");
+    assert_eq!(during["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8090");
+    assert_eq!(during["permissions"], before["permissions"]);
+    assert_eq!(during["hooks"], before["hooks"]);
+    assert_eq!(during["env"].as_object().unwrap().len(), 3);
+    connect(&e, &home, &["claude-code", "--undo"]).success();
+    assert_eq!(
+        fs::read_to_string(claude.join("settings.json")).unwrap(),
+        mine
+    );
+    assert_eq!(
+        fs::read(claude.join("CLAUDE.md")).unwrap(),
+        b"# Mine\r\nBe brief."
+    );
+}
+
+#[test]
+fn connect_claude_code_refuses_a_foreign_base_url() {
+    let (e, home) = connect_env();
+    let claude = home.join(".claude");
+    fs::create_dir_all(&claude).unwrap();
+    let mine = r#"{"env": {"ANTHROPIC_BASE_URL": "https://llm.corp.example"}}"#;
+    fs::write(claude.join("settings.json"), mine).unwrap();
+    connect(&e, &home, &["claude-code", "--model", "m", "--yes"])
+        .failure()
+        .code(1)
+        .stderr(
+            predicate::str::contains("--force")
+                .and(predicate::str::contains("connect.anthropic_upstream"))
+                .and(predicate::str::contains("ANTHROPIC_BASE_URL")),
+        );
+    assert_eq!(
+        fs::read_to_string(claude.join("settings.json")).unwrap(),
+        mine
+    );
+    assert!(!claude.join("agents").exists());
+}
+
+#[test]
+fn connect_claude_code_without_a_terminal_needs_yes() {
+    let (e, home) = connect_env();
+    connect(&e, &home, &["claude-code", "--model", "m"])
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("settings sync").and(predicate::str::contains("--yes")));
+    assert!(!home.join(".claude").exists());
+}
+
+#[test]
+fn accept_feature_loss_skips_the_question() {
+    let (e, home) = connect_env();
+    e.cmd()
+        .args(["config", "set", "connect.accept_feature_loss", "true"])
+        .assert()
+        .success();
+    let a = connect(&e, &home, &["claude-code", "--model", "m"]).success();
+    let err = stderr(&a);
+    assert!(err.contains("settings sync"), "{err}");
+    assert!(!err.contains("Continue without them?"), "{err}");
+    assert!(home.join(".claude/settings.json").is_file());
+}
+
+#[test]
+fn connect_claude_code_follows_claude_config_dir() {
+    let (e, home) = connect_env();
+    let dir = e.empty_dir("claude cfg");
+    e.cmd()
+        .env("TORSION_AGENT_HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("CLAUDE_CONFIG_DIR", &dir)
+        .args(["connect", "claude-code", "--model", "m", "--yes"])
+        .assert()
+        .success();
+    assert!(dir.join("settings.json").is_file());
+    assert!(dir.join("agents/torsion-coder.md").is_file());
+    assert!(dir.join("CLAUDE.md").is_file());
+    assert!(!home.join(".claude").exists());
+}
+
+#[test]
+fn status_lists_both_agents() {
+    let (e, home) = connect_env();
+    let before = stdout(&connect(&e, &home, &["--status"]).success());
+    for agent in ["opencode", "claude-code"] {
+        let row = before
+            .lines()
+            .find(|l| l.starts_with(agent))
+            .unwrap_or_else(|| panic!("{before}"));
+        assert!(row.contains("not connected"), "{row}");
+    }
+    connect(
+        &e,
+        &home,
+        &["claude-code", "--model", "m", "--yes", "--port", "1"],
+    )
+    .success();
+    let after = stdout(&connect(&e, &home, &["--status"]).success());
+    let row = after
+        .lines()
+        .find(|l| l.starts_with("claude-code"))
+        .unwrap_or_else(|| panic!("{after}"));
+    assert!(row.contains("user") && row.contains(" m "), "{row}");
+    assert!(
+        after
+            .lines()
+            .any(|l| l.starts_with("opencode") && l.contains("not connected")),
+        "{after}"
+    );
 }
 
 #[test]

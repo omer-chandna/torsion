@@ -1,0 +1,45 @@
+{
+  "model": "toy-a",
+  "max_tokens": 32000,
+  "stream": false,
+  "system": [
+    {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude.", "cache_control": {"type": "ephemeral"}},
+    {"type": "text", "text": "Implement exactly the task given.", "cache_control": {"type": "ephemeral"}}
+  ],
+  "tools": [
+    {"name": "Read", "description": "Reads a file.", "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}}, "required": ["file_path"]}},
+    {"name": "Edit", "description": "Edits a file.", "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}, "old_string": {"type": "string"}, "new_string": {"type": "string"}}, "required": ["file_path", "old_string", "new_string"]}},
+    {"name": "Bash", "description": "Runs a command.", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}, "cache_control": {"type": "ephemeral"}},
+    {"name": "Grep", "description": "Searches files.", "input_schema": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}},
+    {"type": "web_search_20250305", "name": "web_search", "max_uses": 5}
+  ],
+  "messages": [
+    {"role": "user", "content": [{"type": "text", "text": "Add a test for parse_ctx.", "cache_control": {"type": "ephemeral"}}]},
+    {"role": "assistant", "content": [
+      {"type": "thinking", "thinking": "I should read the file first.", "signature": "c2ln"},
+      {"type": "text", "text": "Reading the file."},
+      {"type": "tool_use", "id": "toolu_01", "name": "Read", "input": {"file_path": "src/config.rs"}}
+    ]},
+    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01", "content": "pub fn parse_ctx(s: &str) {}"}]},
+    {"role": "assistant", "content": [
+      {"type": "redacted_thinking", "data": "eyJ4IjoxfQ=="},
+      {"type": "tool_use", "id": "toolu_02", "name": "Bash", "input": {"command": "cargo test"}}
+    ]},
+    {"role": "user", "content": [
+      {"type": "tool_result", "tool_use_id": "toolu_02", "content": [
+        {"type": "text", "text": "test result: ok"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+      ]}
+    ]},
+    {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_03", "name": "Bash", "input": {"command": "cargo clippy"}}]},
+    {"role": "user", "content": [
+      {"type": "tool_result", "tool_use_id": "toolu_03", "is_error": true, "content": "error: unused variable"},
+      {"type": "text", "text": "Keep going."}
+    ]}
+  ],
+  "thinking": {"type": "enabled", "budget_tokens": 4000},
+  "metadata": {"user_id": "u"},
+  "output_config": {"effort": "high"},
+  "context_management": {"edits": []},
+  "temperature": 1
+}

@@ -1,11 +1,13 @@
 //! `torsion connect`: wire a coding agent to `torsion serve`, and undo it.
 
+use crate::connect::claude_code::{self, Answer};
 use crate::connect::store::{ConnectError, Outcome, Store};
 use crate::connect::{self, Meta, Scope, opencode};
 use crate::model_source::CliModelSource;
 use crate::{commands, paths, table};
 use anyhow::{Result, anyhow, bail};
 use clap::{Parser, ValueEnum};
+use std::io::IsTerminal;
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -31,6 +33,9 @@ pub struct Args {
     /// Overwrite files and settings that torsion did not write.
     #[arg(long, conflicts_with_all = ["undo", "status"])]
     force: bool,
+    /// Accept the Claude Code features lost behind a gateway without asking.
+    #[arg(long, conflicts_with_all = ["undo", "status"])]
+    yes: bool,
     /// Put back what connect changed.
     #[arg(long, requires = "agent", conflicts_with = "status")]
     undo: bool,
@@ -42,21 +47,29 @@ pub struct Args {
 #[derive(Clone, Copy, ValueEnum)]
 enum Agent {
     Opencode,
+    ClaudeCode,
 }
 
 impl Agent {
-    const ALL: [Agent; 1] = [Agent::Opencode];
+    const ALL: [Agent; 2] = [Agent::Opencode, Agent::ClaudeCode];
 
     fn id(self) -> &'static str {
         match self {
             Agent::Opencode => opencode::ID,
+            Agent::ClaudeCode => claude_code::ID,
+        }
+    }
+
+    /// The smallest context the coder can work in: its fixed prefix (instructions and tools) is about 4K tokens
+    /// in OpenCode and 7K in Claude Code (spec §10), and it needs room left to read code and answer (Torsion
+    /// keeps 1024 tokens for the answer of a Messages request).
+    fn min_ctx(self) -> (u64, &'static str) {
+        match self {
+            Agent::Opencode => (8192, "4K"),
+            Agent::ClaudeCode => (16384, "7K"),
         }
     }
 }
-
-/// The smallest context `torsion connect` accepts: the coder's fixed prefix in OpenCode is about 4K tokens
-/// (spec §10), and it needs room left to read code and answer.
-const MIN_CODER_CTX: u64 = 8192;
 
 fn parse_ctx(s: &str) -> Result<u64, String> {
     crate::config::parse_ctx(s).map_err(|e| e.to_string())
@@ -82,7 +95,16 @@ fn scope(project: bool) -> Result<Scope> {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(".config"));
-        Scope::User { home, config }
+        // Claude Code reads its user config from $CLAUDE_CONFIG_DIR when it is set.
+        let claude = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".claude"));
+        Scope::User {
+            home,
+            config,
+            claude,
+        }
     })
 }
 
@@ -114,12 +136,14 @@ pub fn run(args: Args) -> Result<()> {
     let port = args.port.unwrap_or(cfg.serve_port());
     let ctx = args.ctx.unwrap_or(cfg.serve_ctx());
     let catalog = commands::load_catalog()?;
-    if ctx < MIN_CODER_CTX {
+    let (min_ctx, prefix) = agent.min_ctx();
+    if ctx < min_ctx {
         bail!(
             "a context of {ctx} tokens is too small for the coder: its instructions and tools alone take \
-             about 4K tokens; use at least {MIN_CODER_CTX}"
+             about {prefix} tokens; use at least {min_ctx}"
         );
     }
+    let accepted = cfg.connect.accept_feature_loss == Some(true);
     let source = CliModelSource::from_config(cfg, catalog);
     let runnable = source.list();
     if runnable.is_empty()
@@ -132,6 +156,10 @@ pub fn run(args: Args) -> Result<()> {
 
     let edits = match agent {
         Agent::Opencode => opencode::edits(&scope, &model, port, ctx),
+        Agent::ClaudeCode => {
+            accept_feature_loss(accepted, args.yes)?;
+            claude_code::edits(&scope, &model, port, ctx)
+        }
     };
     let meta = Meta {
         model,
@@ -150,8 +178,26 @@ pub fn run(args: Args) -> Result<()> {
             }
             let flag = if args.project { " --project" } else { "" };
             println!("undo: torsion connect {}{flag} --undo", agent.id());
+            if let Agent::ClaudeCode = agent {
+                println!(
+                    "Claude models pass through to Anthropic unchanged. Keep torsion serve running while you \
+                     use Claude Code."
+                );
+                if server_up(port) {
+                    println!("restart torsion serve so it starts forwarding");
+                }
+            }
         }
-        Err(e @ ConnectError::Conflict { .. }) => bail!("{e}; rerun with --force to overwrite"),
+        Err(e @ ConnectError::Conflict { .. }) => {
+            let gateway = match &e {
+                ConnectError::Conflict { detail, .. } if detail.contains("ANTHROPIC_BASE_URL") => {
+                    "\nto keep that gateway, set it as Torsion's upstream: torsion config set \
+                     connect.anthropic_upstream <url>"
+                }
+                _ => "",
+            };
+            bail!("{e}; rerun with --force to overwrite{gateway}")
+        }
         Err(e) => return Err(e.into()),
     }
     if !server_up(port) {
@@ -160,6 +206,31 @@ pub fn run(args: Args) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Tells the user which Claude Code features stop working behind a gateway, and goes on only if they accept:
+/// already (config), with `--yes`, or when asked at a terminal. An "always" answer is saved in the config.
+fn accept_feature_loss(accepted: bool, yes: bool) -> Result<()> {
+    let lost = claude_code::LOST;
+    let mut err = std::io::stderr();
+    if accepted || yes {
+        claude_code::print_lost(lost, &mut err)?;
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        claude_code::print_lost(lost, &mut err)?;
+        bail!("Claude Code loses the features above behind a gateway; rerun with --yes to accept");
+    }
+    match claude_code::ask(lost, &mut std::io::stdin().lock(), &mut err)? {
+        Answer::Yes => Ok(()),
+        Answer::Always => {
+            let mut cfg = commands::load_config_for_save()?;
+            cfg.connect.accept_feature_loss = Some(true);
+            cfg.save(&paths::config_path())?;
+            Ok(())
+        }
+        Answer::No => bail!("stopped; nothing was changed"),
+    }
 }
 
 fn choose_model(asked: Option<String>, runnable: &[String]) -> Result<String> {

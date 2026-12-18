@@ -4,7 +4,6 @@
 //! template and the prefix cache. Requests reach it through a queue and run one at a time. The
 //! thread waits on the queue with the idle timeout, so unloading can never overlap a request.
 
-use std::cell::Cell;
 use std::fmt;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -16,16 +15,13 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 use torsion_gguf::GgufFile;
 use torsion_runtime::{Finish, GenRequest, PrefixCache, RuntimeError, snap_points};
 use torsion_sys::engine::{Engine, EngineDesc, ModelInfo, NativeEngine, Status};
 use torsion_tokenizer::{ChatTemplate, Tokenizer};
 
-use crate::openai::{
-    ApiError, ChatRequest, Completion, chunk, new_id, now, tool_call_json, usage_chunk,
-};
+use crate::openai::{ApiError, ChatRequest, Completion, new_id, now};
 use crate::parse::{Delta, OutputParser, extract_tool_calls, split_cut_off_call};
 
 // --------------------------------------------------------------------------------- public types
@@ -44,6 +40,25 @@ pub trait ModelSource: Send + Sync {
     fn resolve(&self, name: &str) -> Result<ModelSpec, ServeError>;
     /// Names for `GET /v1/models`.
     fn list(&self) -> Vec<String>;
+    /// Whether a request for `name` is served here or forwarded to the upstream. Called for every
+    /// Messages request, off the engine thread: it must answer from what is already known and
+    /// never scan the disk. By default, `Local` iff [`list`](Self::list) has `name`.
+    fn route(&self, name: &str) -> Route {
+        if self.list().iter().any(|n| n == name) {
+            Route::Local
+        } else {
+            Route::Upstream
+        }
+    }
+}
+
+/// Where a Messages request goes (see [`ModelSource::route`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// A model this server runs.
+    Local,
+    /// Anyone else's: forwarded to the upstream, when forwarding is on.
+    Upstream,
 }
 
 /// KV cache precision (`--kv`).
@@ -76,6 +91,13 @@ pub struct ServerConfig {
     pub kv: KvMode,
     /// The engine is dropped after this long without a request.
     pub idle_unload: Duration,
+    /// A streaming Messages response sends a `ping` event when nothing else was sent for this long.
+    #[doc(hidden)]
+    pub ping_every: Duration,
+    /// Where Messages requests for models this server does not run, and paths it does not serve,
+    /// are forwarded unchanged: a base URL such as `https://api.anthropic.com`, with no trailing
+    /// slash. `None` turns forwarding off; so does a bind that is not a loopback address.
+    pub upstream: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -86,6 +108,8 @@ impl Default for ServerConfig {
             ctx: 32768,
             kv: KvMode::Fp16,
             idle_unload: Duration::from_secs(3600),
+            ping_every: Duration::from_secs(10),
+            upstream: None,
         }
     }
 }
@@ -177,14 +201,23 @@ pub type Hook = Arc<dyn Fn(Event<'_>) + Send + Sync>;
 
 // --------------------------------------------------------------------------------- queue
 
-/// What the engine thread sends back for a request.
+/// What the engine thread sends back for a request, in no wire format: each front door renders it.
 pub(crate) enum Msg {
-    /// A stream payload (an SSE `data:` line), or `[DONE]`.
-    Data(String),
-    /// The finished completion of a non-streaming request.
-    Final(Box<Completion>),
-    /// The request failed before anything was streamed.
+    /// Every check passed and generation is starting; a stream may begin.
+    Started {
+        id: String,
+        created: u64,
+        model: String,
+        prompt_tokens: usize,
+    },
+    /// Text as it is decoded (content and reasoning; either may be empty).
+    Delta(Delta),
+    /// The request finished: content, tool calls, finish reason and usage.
+    Done(Box<Completion>),
+    /// The request failed; before `Started` the HTTP side answers with the error's status.
     Fail(ApiError),
+    /// A `count_only` request: the rendered prompt's token count.
+    Count(usize),
 }
 
 pub(crate) struct Job {
@@ -256,15 +289,12 @@ struct Worker {
 /// Where a request's output goes.
 struct Out {
     tx: UnboundedSender<Msg>,
-    stream: bool,
-    /// The first stream chunk went out, so a failure is reported inside the stream.
-    started: Cell<bool>,
 }
 
 impl Out {
-    fn data(&self, s: String) {
+    fn send(&self, m: Msg) {
         // A closed receiver means the client left; the generation notices through `gone`.
-        let _ = self.tx.send(Msg::Data(s));
+        let _ = self.tx.send(m);
     }
 
     fn gone(&self) -> bool {
@@ -272,12 +302,7 @@ impl Out {
     }
 
     fn fail(&self, e: ApiError) {
-        if self.stream && self.started.get() {
-            self.data(e.body().to_string());
-            self.data("[DONE]".into());
-        } else {
-            let _ = self.tx.send(Msg::Fail(e));
-        }
+        self.send(Msg::Fail(e));
     }
 }
 
@@ -311,11 +336,7 @@ impl Worker {
     }
 
     fn handle(&mut self, job: Job) {
-        let out = Out {
-            stream: job.req.stream.unwrap_or(false),
-            tx: job.tx,
-            started: Cell::new(false),
-        };
+        let out = Out { tx: job.tx };
         if out.gone() {
             return;
         }
@@ -396,11 +417,26 @@ impl Worker {
             .map_err(|e| ApiError::invalid(format!("cannot render the conversation: {e}")))?;
         let ids = t.tok.encode(&text);
         let prompt = ids.len();
-        let max_new = match req.max_new() {
+        if req.count_only {
+            out.send(Msg::Count(prompt));
+            return Ok(());
+        }
+        let room = ctx.saturating_sub(prompt);
+        let mut max_new = match req.max_new() {
             Some(0) => return Err(ApiError::invalid("max_tokens must be at least 1")),
             Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
-            None => ctx.saturating_sub(prompt),
+            None => room,
         };
+        if let Some(floor) = req.output_floor {
+            // The wording Claude Code recognizes, so it compacts the conversation (spec §10 d).
+            if prompt.saturating_add(floor) > ctx {
+                return Err(ApiError::context_length(format!(
+                    "prompt is too long: {prompt} tokens > {} maximum",
+                    ctx.saturating_sub(floor)
+                )));
+            }
+            max_new = max_new.min(room);
+        }
         if prompt.saturating_add(max_new) > ctx || max_new == 0 {
             return Err(ApiError::context_length(format!(
                 "this request needs {prompt} prompt tokens plus {max_new} completion tokens, but the \
@@ -425,34 +461,28 @@ impl Worker {
             Some(im) => snap_points(&ids, im, &t.user, &t.tool_user),
             None => Vec::new(),
         };
-        if out.stream {
-            out.data(chunk(
-                &id,
-                created,
-                &model,
-                json!({"role": "assistant", "content": ""}),
-                None,
-            ));
-            out.started.set(true);
-        }
+        out.send(Msg::Started {
+            id: id.clone(),
+            created,
+            model: model.clone(),
+            prompt_tokens: prompt,
+        });
 
         let send_delta = |d: &Delta| {
-            if !out.stream || (d.content.is_empty() && d.reasoning.is_empty()) {
+            if d.content.is_empty() && d.reasoning.is_empty() {
                 return;
             }
-            let mut delta = serde_json::Map::new();
-            if !d.reasoning.is_empty() {
-                delta.insert("reasoning_content".into(), json!(d.reasoning));
-            }
-            if !d.content.is_empty() {
-                delta.insert("content".into(), json!(d.content));
-            }
-            out.data(chunk(&id, created, &model, Value::Object(delta), None));
+            out.send(Msg::Delta(Delta {
+                content: d.content.clone(),
+                reasoning: d.reasoning.clone(),
+                tool_text: String::new(),
+            }));
         };
 
         let mut detok = t.tok.detokenizer();
         let mut total = 0;
         let mut stopped = false;
+        let mut stop_sequence: Option<String> = None;
         let mut on_tokens = |toks: &[i32]| -> ControlFlow<()> {
             total += toks.len();
             let text = detok.feed(toks);
@@ -461,9 +491,10 @@ impl Worker {
                 if !stops.is_empty() && !parser.in_tools {
                     let hit = stops
                         .iter()
-                        .filter_map(|s| parser.content.find(s.as_str()))
-                        .min();
-                    if let Some(hit) = hit {
+                        .filter_map(|s| parser.content.find(s.as_str()).map(|at| (at, s)))
+                        .min_by_key(|(at, _)| *at);
+                    if let Some((hit, which)) = hit {
+                        stop_sequence = Some(which.clone());
                         let cut = parser.content.len() - hit;
                         d.content.truncate(d.content.len().saturating_sub(cut));
                         parser.content.truncate(hit);
@@ -564,26 +595,9 @@ impl Worker {
             prompt_tokens: prompt,
             completion_tokens: gen_out.out.tokens.len(),
             cached_tokens: gen_out.cached_tokens,
+            stop_sequence,
         };
-        if out.stream {
-            for (i, c) in done.tool_calls.iter().enumerate() {
-                let delta = json!({"tool_calls": [tool_call_json(c, Some(i))]});
-                out.data(chunk(&done.id, created, &done.model, delta, None));
-            }
-            out.data(chunk(
-                &done.id,
-                created,
-                &done.model,
-                json!({}),
-                Some(finish),
-            ));
-            if req.stream_options.as_ref().is_some_and(|o| o.include_usage) {
-                out.data(usage_chunk(&done));
-            }
-            out.data("[DONE]".into());
-        } else {
-            let _ = out.tx.send(Msg::Final(Box::new(done)));
-        }
+        out.send(Msg::Done(Box::new(done)));
         Ok(())
     }
 }

@@ -1,6 +1,6 @@
 # Prompt reading: closing the gap to llama.cpp (qwen35)
 
-Status: proposed, 2026-12-16. Parent spec: `docs/specs/2026-12-12-torsion-design.md`.
+Status: implemented, 2026-12-16. Outcome (`docs/perf/2026-12-16-prompt-reading.md`): prompt-speed geomean 0.920x llama.cpp (target 1.0 not met; was 0.806x); restored TTFT with 1/7/70 tokens left 29.7/31.2/56.8 ms (targets 21.3/24.2/61.6; only 70 met). Parent spec: `docs/specs/2026-12-12-torsion-design.md`.
 
 ## Why
 

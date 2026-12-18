@@ -187,6 +187,90 @@ static std::vector<float> make_acts(int n_cols, int K, std::mt19937& rng) {
     return x;
 }
 
+// The fast-math division (div.approx.ftz.f32) that llama.cpp's quantize_q8_1 compiles to, pinned: (amax, x) pairs
+// where it and IEEE division give different q, with both q values. Found by a scratch search over near-tie inputs on
+// an RTX 4060 (sm_89); on random activations the two divisions disagree in about 4e-7 of values, too rarely for the
+// other checks to notice a quantizer that divided exactly.
+struct DivCase {
+    float amax, x;
+    int q_approx, q_ieee;
+};
+static const DivCase kDivCases[] = {
+    {0x1.f11afcp-20f, -0x1.77c3c4p-26f, -1, -2},  {0x1.1a72p-17f, -0x1.99364ap-21f, -12, -11},
+    {0x1.65ef5ap+7f, 0x1.3ba8cp+2f, 3, 4},        {0x1.bae2f6p-14f, 0x1.d6c8fp-15f, 68, 67},
+    {0x1.039c74p+14f, 0x1.36b738p+10f, 9, 10},    {0x1.f9338ep-16f, 0x1.a7a734p-16f, 106, 107},
+    {0x1.ab6868p+9f, 0x1.b5810ap+7f, 33, 32},     {0x1.1e01fp-7f, -0x1.24c37cp-9f, -33, -32},
+    {0x1.d2aa6p-10f, -0x1.9f38dap-11f, -56, -57}, {0x1.64c922p-14f, -0x1.4749a2p-14f, -116, -117},
+    {0x1.df151cp-4f, 0x1.8851cap-8f, 6, 7},       {0x1.f453aep-11f, 0x1.99b76ap-15f, 7, 6},
+    {0x1.f29042p+16f, 0x1.61500ep+14f, 22, 23},   {0x1.8a25d6p-19f, 0x1.a6145ap-23f, 8, 9},
+    {0x1.aec104p+0f, -0x1.a49422p-3f, -16, -15},  {0x1.909c5cp-1f, 0x1.2a179ep-1f, 95, 94},
+};
+
+// The same quantizer with IEEE division, to prove the cases discriminate.
+static __global__ void k_quant_ieee(const float* x, int8_t* xq, float* xd, int K) {
+    const int lane = threadIdx.x & 31;
+    const int base = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 32;
+    if (base >= K) return;
+    const float v = x[base + lane];
+    float amax = akd::qg_warp_max(fabsf(v));
+    if (amax < 1.17549435e-38f) amax = 0.f;
+    const float d = __fdiv_rn(amax, 127.f);
+    xq[base + lane] = static_cast<int8_t>(amax == 0.f ? 0 : static_cast<int>(roundf(__fdiv_rn(v, d))));
+    if (lane == 0) xd[base >> 5] = __half2float(__float2half_rn(d));
+}
+
+// One block per case: amax in lane 0, x in lane 1, zeros elsewhere; then a block of subnormal values, which runs the
+// amax flush (q = 0, d = 0; the division's own ftz would give the same, so this pins the result, not the branch).
+// The GPU quantizer and the CPU model must give q_approx, and IEEE division must give q_ieee there.
+static void check_quant_division(const std::vector<float>& rcp) {
+    const int nc = static_cast<int>(sizeof(kDivCases) / sizeof(kDivCases[0]));
+    const int n = 32 * (nc + 1);
+    std::vector<float> x(n, 0.f);
+    for (int i = 0; i < nc; ++i) {
+        x[32 * i] = kDivCases[i].amax;
+        x[32 * i + 1] = kDivCases[i].x;
+    }
+    for (int i = 0; i < 32; ++i) x[32 * nc + i] = (i & 1 ? -1.f : 1.f) * std::ldexp(static_cast<float>(i + 1), -140);
+    std::vector<int8_t> cq(n), want_q(n, 0);
+    std::vector<float> cd(n / 32);
+    akd::ref::quantize_q8_1_ll(x.data(), cq.data(), cd.data(), n, rcp.data());
+    for (int i = 0; i < nc; ++i) {
+        want_q[32 * i] = 127;
+        want_q[32 * i + 1] = static_cast<int8_t>(kDivCases[i].q_approx);
+    }
+    float* dx = to_dev(x);
+    int8_t* dq = nullptr;
+    float* dd = nullptr;
+    CK(cudaMalloc(&dq, n));
+    CK(cudaMalloc(&dd, n / 32 * 4));
+    akd::quantize_q8_1_ll_grid<<<(n / 32 + 3) / 4, 128>>>(dx, dq, dd, n);
+    CK(cudaGetLastError());
+    const std::vector<int8_t> gq = to_host(dq, n);
+    const std::vector<float> gd = to_host(dd, n / 32);
+    expect_bits("q8_1 division cases: gpu xq vs frozen", gq.data(), want_q.data(), n);
+    expect_bits("q8_1 division cases: cpu xq vs frozen", cq.data(), want_q.data(), n);
+    expect_bits("q8_1 division cases: gpu xd vs cpu", gd.data(), cd.data(), n / 32);
+    const float zero = 0.f;
+    expect_bits("q8_1 subnormal block: gpu xd is 0", &gd[nc], &zero, 1);
+
+    k_quant_ieee<<<(n / 32 + 3) / 4, 128>>>(dx, dq, dd, n);
+    CK(cudaGetLastError());
+    const std::vector<int8_t> iq = to_host(dq, n);
+    long same = 0;
+    for (int i = 0; i < nc; ++i) {
+        if (iq[32 * i + 1] != kDivCases[i].q_ieee || iq[32 * i + 1] == gq[32 * i + 1]) {
+            std::printf("  division case %d: ieee q %d, want %d (approx %d)\n", i, iq[32 * i + 1], kDivCases[i].q_ieee,
+                        gq[32 * i + 1]);
+            ++same;
+        }
+    }
+    std::printf("%-44s %6d cases, %ld not discriminating\n", "q8_1 division cases: ieee differs", nc, same);
+    g_bad += same;
+    CK(cudaFree(dx));
+    CK(cudaFree(dq));
+    CK(cudaFree(dd));
+}
+
 static void check_quant(const std::vector<float>& rcp, std::mt19937& rng) {
     const int n_cols = 5, K = 4096;
     const std::vector<float> x = make_acts(n_cols, K, rng);
@@ -420,6 +504,7 @@ int main(int argc, char** argv) {
     const std::vector<float> rcp = to_host(dr, 1u << 23);
     CK(cudaFree(dr));
     check_quant(rcp, rng);
+    check_quant_division(rcp);
 
     // 37 rows: a partial row pair and a partial 128-thread block. K: one block row tail (Q8_0 2080 = 65 blocks),
     // two super-blocks (the expert down projections, K = 512), and an odd super-block count (2304).

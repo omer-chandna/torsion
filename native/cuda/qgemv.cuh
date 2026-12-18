@@ -761,8 +761,9 @@ __host__ __device__ constexpr int qgemv_ll_rows_per_warp(int code) { return code
 // llama.cpp-exact q8_1 activations (quantize_q8_1_ll_*). Column c reads xq + c * K, xd + c * (K / 32) and writes
 // y[c * ystride + row]. Layout of qgemv_dp4a_rows_mc: Q8_0 32 lanes per row, a lane taking blocks lane / 4 + 8 i;
 // the rest 16 lanes per row, 8 per super-block, a lane taking super-blocks sub / 8 + 2 i; each lane accumulates its
-// calls in order, then an xor-shuffle sum over the row's lanes. Rows start 16-byte aligned (GGUF tensors are
-// 32-aligned; every block size here but Q8_0's 34 and Q6_K's 210 keeps rows aligned, and those two use 16-bit loads).
+// calls in order, then an xor-shuffle sum over the row's lanes. Alignment the loads need: Q4_K and Q5_K rows 16 bytes
+// (their row sizes are multiples of 16, so a 32-aligned GGUF tensor keeps every row aligned), IQ4_XS rows 8 bytes (a
+// row of an odd number of 136-byte blocks is only 8-aligned), Q8_0 and Q6_K 2 bytes (16-bit loads).
 template <int code, int NC>
 __device__ __forceinline__ void qgemv_ll_rows_mc(const uint8_t* W, const int8_t* xq, const float* xd, float* y,
                                                  int ystride, int rows, int K, int nc) {

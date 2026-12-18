@@ -84,7 +84,7 @@ pub fn run(args: Args) -> Result<()> {
         .iter()
         .map(|t| {
             let text = template
-                .render(&t.messages, None)
+                .render(&t.messages, None, &serde_json::json!({}))
                 .with_context(|| format!("rendering task `{}`", t.name))?;
             Ok(tok.encode(&text))
         })

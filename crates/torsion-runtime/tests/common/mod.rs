@@ -37,7 +37,10 @@ impl ModelText {
 
     /// The prompt ids of a chat, as a server renders and encodes them.
     pub fn render(&self, messages: &[Value], tools: Option<&[Value]>) -> Vec<i32> {
-        let text = self.template.render(messages, tools).expect("render");
+        let text = self
+            .template
+            .render(messages, tools, &serde_json::json!({}))
+            .expect("render");
         self.tok.encode(&text)
     }
 

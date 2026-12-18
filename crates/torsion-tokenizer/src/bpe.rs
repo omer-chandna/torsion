@@ -101,7 +101,7 @@ impl std::fmt::Debug for Tokenizer {
 impl Tokenizer {
     /// Build a tokenizer from `tokenizer.ggml.{tokens,token_type,merges,pre,eos_token_id}`.
     ///
-    /// Only the `qwen2` and `qwen35` pre-tokenizers exist; a missing type means `qwen2`, as in
+    /// Only the `qwen2`, `qwen35` and `qwen4` pre-tokenizers exist; a missing type means `qwen2`, as in
     /// the Python source.
     pub fn from_gguf(file: &GgufFile) -> Result<Self, TokenizerError> {
         if let Some(m) = file.get("tokenizer.ggml.model") {

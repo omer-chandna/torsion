@@ -94,7 +94,7 @@ fn render_has_tools_and_calls() {
     let f = fixture();
     let (sys, msgs) = conversation();
     let all: Vec<Value> = sys.into_iter().chain(msgs.into_iter().take(3)).collect();
-    let text = f.template.render(&all, Some(&tools())).unwrap();
+    let text = f.template.render(&all, Some(&tools()), &json!({})).unwrap();
     assert!(text.starts_with("<|im_start|>system\n# Tools"), "{text}");
     assert!(text.contains(r#""name": "read""#));
     assert!(text.contains("Working directory: C:/proj"));
@@ -124,7 +124,9 @@ fn chat_prompts_match_reference_ids() {
             .iter()
             .find(|t| t["name"] == *name)
             .unwrap_or_else(|| panic!("no reference for {name}"));
-        let got = f.tok.encode(&f.template.render(messages, None).unwrap());
+        let got = f
+            .tok
+            .encode(&f.template.render(messages, None, &json!({})).unwrap());
         assert_eq!(got, ids(&want["prompt_ids"]), "prompt ids of {name}");
     }
 }
@@ -156,7 +158,7 @@ fn rendered_chats_match_python() {
         let tools = case["tools"].as_array();
         let text = f
             .template
-            .render(messages, tools.map(Vec::as_slice))
+            .render(messages, tools.map(Vec::as_slice), &json!({}))
             .unwrap();
         assert_eq!(
             text,
@@ -219,7 +221,7 @@ fn tokenizer_matches_llama_cpp() {
     let f = fixture();
     let (sys, msgs) = conversation();
     let all: Vec<Value> = sys.into_iter().chain(msgs).collect();
-    let mut text = f.template.render(&all, Some(&tools())).unwrap();
+    let mut text = f.template.render(&all, Some(&tools()), &json!({})).unwrap();
     text += "naïve café 日本語 😀 x²  \r\n\t end";
     // Plenty of real code and prose, as the Python test does with serve.py.
     for src in [

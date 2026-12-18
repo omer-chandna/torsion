@@ -408,6 +408,7 @@ fn render_uses_python_json_formatting_and_string_conversion() {
                     {"id":"1","type":"function","function":{"name":"f","arguments":"{\"flag\": true, \"n\": 3, \"s\": \"x\", \"none\": null}"}}]}),
             ],
             Some(&tools),
+            &json!({}),
         )
         .unwrap();
     // Keys keep their order (z before a), separators are ", " and ": ", no HTML escaping.
@@ -438,6 +439,7 @@ fn render_normalizes_messages_like_serve_py() {
                 json!({"role":"system","content":"late"}),
             ],
             None,
+            &json!({}),
         )
         .unwrap();
     assert!(
@@ -446,7 +448,11 @@ fn render_normalizes_messages_like_serve_py() {
     );
     // No user message gets a "Continue." one.
     let out = t
-        .render(&[json!({"role":"assistant","content":"a"})], Some(&[]))
+        .render(
+            &[json!({"role":"assistant","content":"a"})],
+            Some(&[]),
+            &json!({}),
+        )
         .unwrap();
     assert!(out.starts_with("[assistant|a][user|Continue.]"), "{out}");
     // Unparseable arguments become {"input": ...}; non-object JSON too.
@@ -460,6 +466,7 @@ fn render_normalizes_messages_like_serve_py() {
                     {"function":{"name":"h","arguments":"[1]"}}]}),
             ],
             None,
+            &json!({}),
         )
         .unwrap();
     assert!(
@@ -472,7 +479,7 @@ fn render_normalizes_messages_like_serve_py() {
 fn render_surfaces_template_errors() {
     let t = template();
     let err = t
-        .render(&[json!({"role":"bogus","content":"x"})], None)
+        .render(&[json!({"role":"bogus","content":"x"})], None, &json!({}))
         .unwrap_err();
     assert!(
         matches!(&err, TokenizerError::Template(m) if m.contains("bogus role")),
@@ -501,4 +508,67 @@ fn a_megabyte_of_spaces_is_not_truncated() {
     let ids = t.encode(&s);
     eprintln!("{} ids in {:?}", ids.len(), start.elapsed());
     assert_eq!(t.decode(&ids), s);
+}
+
+// ----------------------------------------------------------------------------- qwen4
+
+/// With `ignore_merges` a pre-tokenized word that is itself a vocabulary token is that token, even
+/// when the merge ranks would split it differently. Here `b c` outranks `a b`, so merging "abc"
+/// gives a + bc; the vocabulary also holds "abc", which wins.
+#[test]
+fn ignore_merges_maps_whole_vocab_words() {
+    let spec = Spec {
+        merges: vec!["b c", "a b"],
+        extra_tokens: vec!["bc", "ab", "abc"],
+        pre: Some("qwen4"),
+        ..Spec::default()
+    };
+    let t = tok(&spec);
+    assert_eq!(t.encode("abc"), vec![t.id("abc").unwrap()]);
+    // A word that is not a token still merges: "abcd" has no token, so a + bc + d.
+    assert_eq!(
+        t.encode("abcd"),
+        vec![t.id("a").unwrap(), t.id("bc").unwrap(), t.id("d").unwrap()]
+    );
+}
+
+/// `qwen4` splits text like `qwen35`.
+#[test]
+fn qwen4_pre_tokenizer_splits_like_qwen35() {
+    let text = "Hello, world! x\u{301}y 12345 it's\n\n  done\u{1c}ok";
+    let a = tok(&Spec::default()).encode(text);
+    let b = tok(&Spec {
+        pre: Some("qwen4"),
+        ..Spec::default()
+    })
+    .encode(text);
+    assert_eq!(a, b);
+}
+
+#[test]
+fn template_generation_blocks_dict_get_and_kwargs() {
+    let t = ChatTemplate::from_gguf(&gguf(&Spec {
+        template: Some(
+            "{%- generation -%}G{{ messages[0].get('content') }}{%- endgeneration -%}\
+             {{ messages[0].get('nope', 'dflt') }}{{ messages[0].get('nope') is none }}\
+             {%- if enable_thinking is defined and not enable_thinking %}OFF{% endif %}\
+             {{ reasoning_effort | default('high') }}",
+        ),
+        ..Spec::default()
+    }))
+    .unwrap();
+    let msgs = [json!({"role":"user","content":"hi"})];
+    assert_eq!(
+        t.render(&msgs, None, &json!({})).unwrap(),
+        "GhidfltTruehigh"
+    );
+    assert_eq!(
+        t.render(
+            &msgs,
+            None,
+            &json!({"enable_thinking": false, "reasoning_effort": "low"})
+        )
+        .unwrap(),
+        "GhidfltTrueOFFlow"
+    );
 }

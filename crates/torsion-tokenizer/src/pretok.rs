@@ -19,6 +19,8 @@ const WS: &str = r"\s\x1c-\x1f";
 pub(crate) enum PreKind {
     Qwen2,
     Qwen35,
+    /// `qwen35`'s regex; llama.cpp also sets `ignore_merges` for it, which the BPE here always does.
+    Qwen4,
 }
 
 impl PreKind {
@@ -26,8 +28,9 @@ impl PreKind {
         match name {
             "qwen2" => Ok(PreKind::Qwen2),
             "qwen35" => Ok(PreKind::Qwen35),
+            "qwen4" => Ok(PreKind::Qwen4),
             other => Err(TokenizerError::Unsupported(format!(
-                "pre-tokenizer type `{other}` (only qwen2 and qwen35 are supported)"
+                "pre-tokenizer type `{other}` (only qwen2, qwen35 and qwen4 are supported)"
             ))),
         }
     }
@@ -44,13 +47,13 @@ impl PreTokenizer {
 
     pub(crate) fn with_backtrack_limit(kind: PreKind, limit: usize) -> Self {
         let contractions = r"'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD]";
-        // qwen35 lets combining marks continue a word; qwen2 does not.
+        // qwen35 and qwen4 let combining marks continue a word; qwen2 does not.
         let (word_lead, word) = match kind {
-            PreKind::Qwen35 => (r"[^\r\n\p{L}\p{N}]?", r"[\p{L}\p{M}]+"),
+            PreKind::Qwen35 | PreKind::Qwen4 => (r"[^\r\n\p{L}\p{N}]?", r"[\p{L}\p{M}]+"),
             PreKind::Qwen2 => (r"[^\r\n\p{L}\p{N}]?", r"[\p{L}]+"),
         };
         let other = match kind {
-            PreKind::Qwen35 => format!(r" ?[^{WS}\p{{L}}\p{{M}}\p{{N}}]+[\r\n]*"),
+            PreKind::Qwen35 | PreKind::Qwen4 => format!(r" ?[^{WS}\p{{L}}\p{{M}}\p{{N}}]+[\r\n]*"),
             PreKind::Qwen2 => format!(r" ?[^{WS}\p{{L}}\p{{N}}]+[\r\n]*"),
         };
         let pattern = format!(

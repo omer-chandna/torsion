@@ -38,6 +38,9 @@ use crate::{GenOutput, GenRequest, Reuse, RuntimeError, generate};
 /// encoding those strings with the model's tokenizer; they must tokenize the same way inside a
 /// rendered prompt (the pre-tokenizer splits at `user` and at the newline, so they do).
 ///
+/// Qwen4 renders a tool result as its own `<|im_start|>tool` message. It does not start with `user`,
+/// so it is never a real user message and needs no `tool_user` entry (pass any sequence).
+///
 /// The positions are sorted and distinct, and each is the index of an `<|im_start|>`.
 pub fn snap_points(ids: &[i32], im_start: i32, user: &[i32], tool_user: &[i32]) -> Vec<usize> {
     let starts: Vec<usize> = ids

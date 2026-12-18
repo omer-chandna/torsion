@@ -392,7 +392,7 @@ impl Worker {
         let tools = req.active_tools();
         let text = t
             .template
-            .render(&req.messages, Some(&tools))
+            .render(&req.messages, Some(&tools), &serde_json::json!({}))
             .map_err(|e| ApiError::invalid(format!("cannot render the conversation: {e}")))?;
         let ids = t.tok.encode(&text);
         let prompt = ids.len();

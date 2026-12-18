@@ -2,7 +2,7 @@
 //! normalization of `serve.py`.
 
 use minijinja::value::Kwargs;
-use minijinja::{Environment, Error, ErrorKind, State, Value as JValue, context};
+use minijinja::{Environment, Error, ErrorKind, State, Value as JValue};
 use serde_json::{Map, Value, json};
 use torsion_gguf::GgufFile;
 
@@ -150,8 +150,11 @@ fn py_string(v: JValue) -> String {
     }
 }
 
-/// The Python string methods the Qwen template calls.
+/// The Python methods the Qwen templates call on strings and dicts.
 fn string_method(_: &State, value: &JValue, name: &str, args: &[JValue]) -> Result<JValue, Error> {
+    if value.kind() == minijinja::value::ValueKind::Map {
+        return map_method(value, name, args);
+    }
     let Some(s) = value.as_str() else {
         return Err(Error::from(ErrorKind::UnknownMethod));
     };
@@ -181,6 +184,37 @@ fn string_method(_: &State, value: &JValue, name: &str, args: &[JValue]) -> Resu
         },
         _ => return Err(Error::from(ErrorKind::UnknownMethod)),
     })
+}
+
+/// `dict.get(key[, default])`: the entry, else the default, else `None`.
+fn map_method(map: &JValue, name: &str, args: &[JValue]) -> Result<JValue, Error> {
+    if name != "get" {
+        return Err(Error::from(ErrorKind::UnknownMethod));
+    }
+    let Some(key) = args.first() else {
+        return Err(Error::new(ErrorKind::MissingArgument, "get() needs a key"));
+    };
+    Ok(match map.get_item(key) {
+        Ok(v) if !v.is_undefined() => v,
+        _ => args.get(1).cloned().unwrap_or(JValue::from(())),
+    })
+}
+
+/// minijinja has no `{% generation %}` tag (a Hugging Face extension that marks the assistant
+/// tokens for training masks). It renders as its body, so the tags become `{% if true %}` and
+/// `{% endif %}` with their whitespace control (`-`, `+`) kept.
+fn lower_generation_tags(source: &str) -> String {
+    let re = fancy_regex::Regex::new(r"\{%([-+]?)\s*(end)?generation\s*([-+]?)%\}")
+        .expect("the tag pattern is a constant");
+    re.replace_all(source, |c: &fancy_regex::Captures| {
+        let tag = if c.get(2).is_some() {
+            "endif"
+        } else {
+            "if true"
+        };
+        format!("{{%{} {tag} {}%}}", &c[1], &c[3])
+    })
+    .into_owned()
 }
 
 /// The chat template of a GGUF, with the globals and filters `ChatFormat` gives it.
@@ -216,17 +250,22 @@ impl ChatTemplate {
             Err(Error::new(ErrorKind::InvalidOperation, msg))
         });
         env.set_unknown_method_callback(string_method);
-        env.add_template_owned("chat_template", source.to_owned())
+        env.add_template_owned("chat_template", lower_generation_tags(source))
             .map_err(|e| TokenizerError::Template(format!("{e:#}")))?;
         Ok(ChatTemplate { env })
     }
 
     /// Render the prompt for `messages` (OpenAI chat format) and `tools`, ending with the
     /// generation prompt. The messages are normalized first (see [`normalize_messages`]).
+    ///
+    /// `kwargs` are template variables such as `enable_thinking` or `reasoning_effort`: a JSON
+    /// object, empty for the template's defaults. They cannot replace `messages`, `tools` or
+    /// `add_generation_prompt`.
     pub fn render(
         &self,
         messages: &[Value],
         tools: Option<&[Value]>,
+        kwargs: &Value,
     ) -> Result<String, TokenizerError> {
         let messages = normalize_messages(messages);
         let tools = tools.filter(|t| !t.is_empty());
@@ -234,11 +273,22 @@ impl ChatTemplate {
             .env
             .get_template("chat_template")
             .map_err(|e| TokenizerError::Template(format!("{e:#}")))?;
-        tmpl.render(context! {
-            messages => JValue::from_serialize(&messages),
-            tools => tools.map(JValue::from_serialize),
-            add_generation_prompt => true,
-        })
-        .map_err(|e| TokenizerError::Template(format!("{e:#}")))
+        let mut vars = match kwargs {
+            Value::Object(o) => o.clone(),
+            Value::Null => Map::new(),
+            _ => {
+                return Err(TokenizerError::Template(
+                    "template kwargs must be an object".into(),
+                ));
+            }
+        };
+        vars.insert("messages".into(), Value::Array(messages));
+        vars.insert(
+            "tools".into(),
+            tools.map_or(Value::Null, |t| t.to_vec().into()),
+        );
+        vars.insert("add_generation_prompt".into(), Value::Bool(true));
+        tmpl.render(JValue::from_serialize(&vars))
+            .map_err(|e| TokenizerError::Template(format!("{e:#}")))
     }
 }

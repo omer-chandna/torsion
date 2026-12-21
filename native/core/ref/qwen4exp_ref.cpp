@@ -343,4 +343,107 @@ void ple_conv_add(const float* nv, const float* gv, float* state, const float* w
     }
 }
 
+static void rope_head_128(float* x, int pos, float theta_scale, const Math& m) {
+    const float lt = m(Fn::Log2, theta_scale);
+    for (int i = 0; i < kNRot / 2; ++i) {
+        const float theta = static_cast<float>(pos) * m(Fn::Exp2, static_cast<float>(i) * lt);
+        const float cs = m(Fn::Cos, theta), sn = m(Fn::Sin, theta);
+        const float x0 = x[i], x1 = x[i + kNRot / 2];
+        x[i] = x0 * cs - x1 * sn;
+        x[i + kNRot / 2] = std::fma(x0, sn, cs * x1);
+    }
+}
+
+void idx_pool(const float* raw4, const float* k_norm, int block_b, float eps, float theta_scale, float* out,
+              const Math& m) {
+    float pk[kIdxHd];
+    for (int d = 0; d < kIdxHd; ++d) {
+        const float k0 = raw4[0 * kIdxHd + d];
+        const float k1 = raw4[1 * kIdxHd + d];
+        const float k2 = raw4[2 * kIdxHd + d];
+        const float k3 = raw4[3 * kIdxHd + d];
+        pk[d] = (((k0 + k1) + k2) + k3) * 0.25f;
+    }
+    const float inv = rms_inv(pk, kIdxHd, eps);
+    for (int d = 0; d < kIdxHd; ++d) out[d] = (inv * pk[d]) * k_norm[d];
+    rope_head_128(out, block_b * kIdxPool, theta_scale, m);
+}
+
+void idx_q_prep(const float* qin, const float* q_norm, int pos, float eps, float theta_scale, float* qout,
+                const Math& m) {
+    for (int h = 0; h < kIdxHq; ++h) {
+        const float* s = qin + h * kIdxHd;
+        float* o = qout + h * kIdxHd;
+        const float inv = rms_inv(s, kIdxHd, eps);
+        for (int d = 0; d < kIdxHd; ++d) o[d] = (inv * s[d]) * q_norm[d];
+        rope_head_128(o, pos, theta_scale, m);
+    }
+}
+
+void idx_score(const float* iq, const float* pk, int n_vis, float* scores) {
+    const float scale = 1.0f / std::sqrt(static_cast<float>(kIdxHd));
+    for (int b = 0; b < n_vis; ++b) {
+        const float* kb = pk + static_cast<size_t>(b) * kIdxHd;
+        float sc = 0.f;
+        for (int h = 0; h < kIdxHq; ++h) {
+            const float* qh = iq + h * kIdxHd;
+            double dot = 0.0;
+            for (int d = 0; d < kIdxHd; ++d) dot += static_cast<double>(qh[d]) * kb[d];
+            sc += std::fmax(static_cast<float>(dot), 0.0f) * scale;
+        }
+        scores[b] = sc;
+    }
+}
+
+void idx_topk(const float* scores, int n_vis, int* sel) {
+    std::vector<int> ord(static_cast<size_t>(n_vis));
+    for (int b = 0; b < n_vis; ++b) ord[b] = b;
+    auto better = [&](int a, int b) {
+        return scores[a] > scores[b] || (scores[a] == scores[b] && a < b);
+    };
+    std::partial_sort(ord.begin(), ord.begin() + kIdxTopBlocks, ord.end(), better);
+    ord.resize(kIdxTopBlocks);
+    std::sort(ord.begin(), ord.end());
+    for (int i = 0; i < kIdxTopBlocks; ++i) sel[i] = ord[i];
+}
+
+void attn_sparse(const float* q, const float* kc, const float* vc, const float* qg, const int* sel, int rank, float* y,
+                 const Math& m) {
+    const int tail = (rank + 1) % kIdxPool;
+    const int tail_base = (rank + 1) - tail;
+    const int n_cells = kIdxTopK + tail;
+    std::vector<int> cells(static_cast<size_t>(n_cells));
+    for (int i = 0; i < kIdxTopBlocks; ++i) {
+        for (int j = 0; j < kIdxPool; ++j) cells[i * kIdxPool + j] = sel[i] * kIdxPool + j;
+    }
+    for (int j = 0; j < tail; ++j) cells[kIdxTopK + j] = tail_base + j;
+
+    std::vector<float> scores(static_cast<size_t>(n_cells));
+    for (int h = 0; h < kHq; ++h) {
+        const int g = h / (kHq / kHkv);
+        const float* qh = q + h * kHd;
+        float mx = -std::numeric_limits<float>::infinity();
+        for (int u = 0; u < n_cells; ++u) {
+            const float* kt = kc + (static_cast<size_t>(cells[u]) * kHkv + g) * kHd;
+            double dot = 0.0;
+            for (int i = 0; i < kHd; ++i) dot += static_cast<double>(qh[i]) * kt[i];
+            scores[u] = static_cast<float>(dot * 0.0625);
+            if (scores[u] > mx) mx = scores[u];
+        }
+        double sum = 0.0;
+        for (int u = 0; u < n_cells; ++u) {
+            scores[u] = m(Fn::Exp, scores[u] - mx);
+            sum += scores[u];
+        }
+        const float* gate = qg + h * 2 * kHd + kHd;
+        for (int i = 0; i < kHd; ++i) {
+            double o = 0.0;
+            for (int u = 0; u < n_cells; ++u) {
+                o += static_cast<double>(scores[u]) * vc[(static_cast<size_t>(cells[u]) * kHkv + g) * kHd + i];
+            }
+            y[h * kHd + i] = m(Fn::Sigmoid, gate[i]) * static_cast<float>(o / sum);
+        }
+    }
+}
+
 }  // namespace akd::ref::q4x

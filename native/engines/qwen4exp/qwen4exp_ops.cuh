@@ -55,6 +55,12 @@ constexpr int kPleDim = kPleHeads * kPleHeadDim;  // 2048
 constexpr int kPleNgram = 3;        // dilation
 constexpr int kPleConvK = 4;        // taps
 constexpr int kPleHist = (kPleConvK - 1) * kPleNgram;  // 9 tokens of history
+constexpr int kIdxHq = 4;           // attention.indexer.head_count
+constexpr int kIdxHd = 128;         // attention.indexer.key_length
+constexpr int kIdxPool = 4;         // attention.compress_ratios on attention layers
+constexpr int kIdxTopK = 2048;      // attention.indexer.top_k
+constexpr int kIdxTopBlocks = kIdxTopK / kIdxPool;  // 512 selected blocks
+constexpr int kIdxBatch = 64;       // sparse columns scored per scratch slice
 
 // ---- ggml-cuda's elementwise forms (unary.cu:48-94, unary.cuh:98). Under -use_fast_math: sigmoid is
 // rcp.approx(1 + ex2.approx(-x log2 e)), silu div.approx(x, 1 + ex2.approx(...)).
@@ -488,6 +494,318 @@ __global__ void __launch_bounds__(256) k_attn(const float* q, const __half* kc, 
             o += sm_o[w][r][dd] * e;
         }
         const int h = h0 + r;
+        const float val = o / L;
+        const float gate = qg[static_cast<size_t>(c) * kHq * 2 * kHd + h * 2 * kHd + kHd + dd];
+        y[static_cast<size_t>(c) * kHq * kHd + h * kHd + dd] = __fmul_rn(g_sigmoid(gate), val);
+    }
+}
+
+// ---- QSA sparse attention indexer (facts §3.8, qwen4exp.cpp:899-1136).
+// Stores raw indexer keys [T][128] rounded to fp16 into cache_raw at [pos0..pos0+T).
+// grid ceil(T * 128 / 256), 256 threads.
+__global__ void __launch_bounds__(256) k_idx_store_raw(const float* kraw, __half* cache_raw, int pos0, int T) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t n = static_cast<size_t>(T) * kIdxHd;
+    if (i >= n) return;
+    cache_raw[static_cast<size_t>(pos0) * kIdxHd + i] = __float2half(kraw[i]);
+}
+
+// Pools completed 4-token blocks [b_start, b_start + n_blocks): mean of the 4 fp16 raw keys
+// ((((k0 + k1) + k2) + k3) * 0.25), RMSNorm * k_norm, NeoX RoPE on dims 0..63 at block's first position 4*b,
+// stored as fp16 in cache_pool[b]. 1 warp per block (4 blocks per CTA). grid ceil(n_blocks / 4), 128 threads.
+__global__ void __launch_bounds__(128) k_idx_pool(const __half* cache_raw, const float* k_norm, __half* cache_pool,
+                                                  int b_start, int n_blocks, float eps, float theta_scale) {
+    const int lane = threadIdx.x & 31;
+    const int bi = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (bi >= n_blocks) return;
+    const int b = b_start + bi;
+    float vals[4];
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int d = lane + 32 * j;
+        const float k0 = __half2float(cache_raw[(static_cast<size_t>(b) * kIdxPool + 0) * kIdxHd + d]);
+        const float k1 = __half2float(cache_raw[(static_cast<size_t>(b) * kIdxPool + 1) * kIdxHd + d]);
+        const float k2 = __half2float(cache_raw[(static_cast<size_t>(b) * kIdxPool + 2) * kIdxHd + d]);
+        const float k3 = __half2float(cache_raw[(static_cast<size_t>(b) * kIdxPool + 3) * kIdxHd + d]);
+        const float pk = __fmul_rn(__fadd_rn(__fadd_rn(__fadd_rn(k0, k1), k2), k3), 0.25f);
+        vals[j] = pk;
+        ss = __fmaf_rn(pk, pk, ss);
+    }
+    ss = akd::qg_warp_sum(ss);
+    const float inv = rsqrtf(ss / static_cast<float>(kIdxHd) + eps);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) vals[j] = __fmul_rn(__fmul_rn(inv, vals[j]), k_norm[lane + 32 * j]);
+    const float theta = __fmul_rn(static_cast<float>(b * kIdxPool), powf(theta_scale, static_cast<float>(lane)));
+    const float cs = cosf(theta), sn = sinf(theta);
+    const float x0 = vals[0], x1 = vals[1];
+    vals[0] = __fsub_rn(__fmul_rn(x0, cs), __fmul_rn(x1, sn));
+    vals[1] = __fmaf_rn(x0, sn, __fmul_rn(cs, x1));
+    __half* dst = cache_pool + static_cast<size_t>(b) * kIdxHd;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) dst[lane + 32 * j] = __float2half(vals[j]);
+}
+
+// Indexer query prep in-place on iq [n_cols][4][128]: RMSNorm * q_norm, NeoX RoPE on dims 0..63 at pos0 + c.
+// 1 warp per head. grid (kIdxHq, n_cols), 32 threads.
+__global__ void __launch_bounds__(32) k_idx_q_prep(float* iq, const float* q_norm, int pos0, float eps,
+                                                   float theta_scale) {
+    const int lane = threadIdx.x;
+    const int h = blockIdx.x;
+    const int c = blockIdx.y;
+    float* qh = iq + (static_cast<size_t>(c) * kIdxHq + h) * kIdxHd;
+    float vals[4];
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        vals[j] = qh[lane + 32 * j];
+        ss = __fmaf_rn(vals[j], vals[j], ss);
+    }
+    ss = akd::qg_warp_sum(ss);
+    const float inv = rsqrtf(ss / static_cast<float>(kIdxHd) + eps);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) vals[j] = __fmul_rn(__fmul_rn(inv, vals[j]), q_norm[lane + 32 * j]);
+    const float theta = __fmul_rn(static_cast<float>(pos0 + c), powf(theta_scale, static_cast<float>(lane)));
+    const float cs = cosf(theta), sn = sinf(theta);
+    const float x0 = vals[0], x1 = vals[1];
+    vals[0] = __fsub_rn(__fmul_rn(x0, cs), __fmul_rn(x1, sn));
+    vals[1] = __fmaf_rn(x0, sn, __fmul_rn(cs, x1));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) qh[lane + 32 * j] = vals[j];
+}
+
+// Indexer scoring: score[c, b] = sum_{h=0..3} max(iq[c, h] . pk[b], 0) * (1/sqrt(128)) for b < (pos0 + c + 1) / 4.
+// 8 warps per CTA (1 warp per pooled block), query staged in shared memory. grid (ceil(max_vis / 8), n_cols), 256.
+__global__ void __launch_bounds__(256) k_idx_score(const float* iq, const __half* cache_pool, float* scores,
+                                                   int score_stride, int pos0, float inv_sqrt_hd) {
+    __shared__ float sq[kIdxHq][kIdxHd];
+    const int c = blockIdx.y;
+    const float* qc = iq + static_cast<size_t>(c) * kIdxHq * kIdxHd;
+    for (int i = threadIdx.x; i < kIdxHq * kIdxHd; i += blockDim.x) {
+        sq[i / kIdxHd][i % kIdxHd] = qc[i];
+    }
+    __syncthreads();
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int b = blockIdx.x * 8 + warp;
+    const int n_vis = (pos0 + c + 1) / kIdxPool;
+    if (b >= n_vis) return;
+    const uint2 raw = *reinterpret_cast<const uint2*>(cache_pool + static_cast<size_t>(b) * kIdxHd + lane * 4);
+    const __half2* k2 = reinterpret_cast<const __half2*>(&raw);
+    const float2 a0 = __half22float2(k2[0]);
+    const float2 a1 = __half22float2(k2[1]);
+    float sc = 0.f;
+#pragma unroll
+    for (int h = 0; h < kIdxHq; ++h) {
+        const float* qh = sq[h] + lane * 4;
+        float dot = qh[0] * a0.x + qh[1] * a0.y + qh[2] * a1.x + qh[3] * a1.y;
+        dot = akd::qg_warp_sum(dot);
+        if (lane == 0) sc += fmaxf(dot, 0.0f) * inv_sqrt_hd;
+    }
+    if (lane == 0) scores[static_cast<size_t>(c) * score_stride + b] = sc;
+}
+
+__device__ __forceinline__ bool idx_better(float v1, int i1, float v2, int i2) {
+    return v1 > v2 || (v1 == v2 && i1 < i2);
+}
+
+// Top-512 block selection per sparse column (n_vis > 512), ties to the lower block index, output sorted ascending
+// by block index for canonical sparse attention order. grid n_cols, 512 threads.
+__global__ void __launch_bounds__(512) k_idx_topk(const float* scores, int score_stride, int* sel, int pos0) {
+    __shared__ float sv[kIdxTopBlocks];
+    __shared__ int si[kIdxTopBlocks];
+    __shared__ float cv[kIdxTopBlocks];
+    __shared__ int ci[kIdxTopBlocks];
+    const int c = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int n_vis = (pos0 + c + 1) / kIdxPool;
+    const float* sc = scores + static_cast<size_t>(c) * score_stride;
+
+    sv[tid] = sc[tid];
+    si[tid] = tid;
+    __syncthreads();
+    // Bitonic sort (sv, si) descending by idx_better (sv[0] best, sv[511] 512th best).
+    for (int k = 2; k <= kIdxTopBlocks; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int ixj = tid ^ j;
+            if (ixj > tid) {
+                const bool asc = (tid & k) != 0;
+                const bool do_swap =
+                    asc ? idx_better(sv[tid], si[tid], sv[ixj], si[ixj]) : idx_better(sv[ixj], si[ixj], sv[tid], si[tid]);
+                if (do_swap) {
+                    const float tv = sv[tid];
+                    sv[tid] = sv[ixj];
+                    sv[ixj] = tv;
+                    const int ti = si[tid];
+                    si[tid] = si[ixj];
+                    si[ixj] = ti;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    for (int b0 = kIdxTopBlocks; b0 < n_vis; b0 += kIdxTopBlocks) {
+        const int b = b0 + tid;
+        if (b < n_vis) {
+            cv[tid] = sc[b];
+            ci[tid] = b;
+        } else {
+            cv[tid] = -INFINITY;
+            ci[tid] = 0x7fffffff;
+        }
+        __syncthreads();
+        // Bitonic sort (cv, ci) ascending by idx_better (cv[511] best, cv[0] worst).
+        for (int k = 2; k <= kIdxTopBlocks; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                const int ixj = tid ^ j;
+                if (ixj > tid) {
+                    const bool asc = (tid & k) == 0;
+                    const bool do_swap = asc ? idx_better(cv[tid], ci[tid], cv[ixj], ci[ixj])
+                                             : idx_better(cv[ixj], ci[ixj], cv[tid], ci[tid]);
+                    if (do_swap) {
+                        const float tv = cv[tid];
+                        cv[tid] = cv[ixj];
+                        cv[ixj] = tv;
+                        const int ti = ci[tid];
+                        ci[tid] = ci[ixj];
+                        ci[ixj] = ti;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        // Pairwise max keeps the exact top-512 as a bitonic sequence; one merge pass restores descending order.
+        if (idx_better(cv[tid], ci[tid], sv[tid], si[tid])) {
+            sv[tid] = cv[tid];
+            si[tid] = ci[tid];
+        }
+        __syncthreads();
+        for (int j = kIdxTopBlocks >> 1; j > 0; j >>= 1) {
+            const int ixj = tid ^ j;
+            if (ixj > tid && idx_better(sv[ixj], si[ixj], sv[tid], si[tid])) {
+                const float tv = sv[tid];
+                sv[tid] = sv[ixj];
+                sv[ixj] = tv;
+                const int ti = si[tid];
+                si[tid] = si[ixj];
+                si[ixj] = ti;
+            }
+            __syncthreads();
+        }
+    }
+
+    // Canonical ascending block-index order for sparse attention.
+    for (int k = 2; k <= kIdxTopBlocks; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int ixj = tid ^ j;
+            if (ixj > tid) {
+                const bool asc = (tid & k) == 0;
+                const bool do_swap = asc ? (si[tid] > si[ixj]) : (si[tid] < si[ixj]);
+                if (do_swap) {
+                    const int ti = si[tid];
+                    si[tid] = si[ixj];
+                    si[ixj] = ti;
+                }
+            }
+            __syncthreads();
+        }
+    }
+    sel[static_cast<size_t>(c) * kIdxTopBlocks + tid] = si[tid];
+}
+
+// Sparse causal attention over the 512 selected blocks (2048 cells) + open-block tail ((pos0 + c + 1) % 4 cells).
+// Same arithmetic and layout as k_attn. grid (Hq / kAttnNr, n_cols), 256 threads.
+__global__ void __launch_bounds__(256) k_attn_sparse(const float* q, const __half* kc, const __half* vc,
+                                                     const float* qg, const int* sel, float* y, int pos0) {
+    __shared__ float sm_m[8][kAttnNr];
+    __shared__ float sm_l[8][kAttnNr];
+    __shared__ float sm_o[8][kAttnNr][kHd];
+    const int h0 = blockIdx.x * kAttnNr;
+    const int g = h0 / (kHq / kHkv);
+    const int c = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int r = pos0 + c;
+    const int tail = (r + 1) & (kIdxPool - 1);
+    const int tail_base = (r + 1) - tail;
+    const int n_cells = kIdxTopK + tail;
+    const int* sel_c = sel + static_cast<size_t>(c) * kIdxTopBlocks;
+    float qr[kAttnNr][8], acc[kAttnNr][8], m[kAttnNr], l[kAttnNr];
+#pragma unroll
+    for (int ri = 0; ri < kAttnNr; ++ri) {
+        m[ri] = -1.0e30f;
+        l[ri] = 0.f;
+        const float* qh = q + (static_cast<size_t>(c) * kHq + h0 + ri) * kHd + lane * 8;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            qr[ri][j] = qh[j] * 0.0625f;
+            acc[ri][j] = 0.f;
+        }
+    }
+    for (int u = warp; u < n_cells; u += 8) {
+        const int t = (u < kIdxTopK) ? (sel_c[u >> 2] * kIdxPool + (u & 3)) : (tail_base + (u - kIdxTopK));
+        const size_t off = (static_cast<size_t>(t) * kHkv + g) * kHd + lane * 8;
+        const uint4 kraw = *reinterpret_cast<const uint4*>(kc + off);
+        const uint4 vraw = *reinterpret_cast<const uint4*>(vc + off);
+        const __half2* k2 = reinterpret_cast<const __half2*>(&kraw);
+        const __half2* v2 = reinterpret_cast<const __half2*>(&vraw);
+        float kf[8], vf[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 a = __half22float2(k2[j]);
+            const float2 b = __half22float2(v2[j]);
+            kf[2 * j] = a.x;
+            kf[2 * j + 1] = a.y;
+            vf[2 * j] = b.x;
+            vf[2 * j + 1] = b.y;
+        }
+        float dots[kAttnNr];
+#pragma unroll
+        for (int ri = 0; ri < kAttnNr; ++ri) {
+            float dot = 0.f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) dot += qr[ri][j] * kf[j];
+            dots[ri] = dot;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+            for (int ri = 0; ri < kAttnNr; ++ri) dots[ri] += __shfl_xor_sync(0xffffffff, dots[ri], o);
+        }
+#pragma unroll
+        for (int ri = 0; ri < kAttnNr; ++ri) {
+            const float mn = fmaxf(m[ri], dots[ri]);
+            const float corr = g_exp(m[ri] - mn);
+            const float p = g_exp(dots[ri] - mn);
+            l[ri] = l[ri] * corr + p;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[ri][j] = acc[ri][j] * corr + p * vf[j];
+            m[ri] = mn;
+        }
+    }
+#pragma unroll
+    for (int ri = 0; ri < kAttnNr; ++ri) {
+        if (lane == 0) {
+            sm_m[warp][ri] = m[ri];
+            sm_l[warp][ri] = l[ri];
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sm_o[warp][ri][lane * 8 + j] = acc[ri][j];
+    }
+    __syncthreads();
+    for (int idx = threadIdx.x; idx < kAttnNr * kHd; idx += blockDim.x) {
+        const int ri = idx / kHd;
+        const int dd = idx - ri * kHd;
+        float M = -1.0e30f;
+        for (int w = 0; w < 8; ++w) M = fmaxf(M, sm_m[w][ri]);
+        float L = 0.f, o = 0.f;
+        for (int w = 0; w < 8; ++w) {
+            const float e = sm_l[w][ri] > 0.f ? g_exp(sm_m[w][ri] - M) : 0.f;
+            L += sm_l[w][ri] * e;
+            o += sm_o[w][ri][dd] * e;
+        }
+        const int h = h0 + ri;
         const float val = o / L;
         const float gate = qg[static_cast<size_t>(c) * kHq * 2 * kHd + h * 2 * kHd + kHd + dd];
         y[static_cast<size_t>(c) * kHq * kHd + h * kHd + dd] = __fmul_rn(g_sigmoid(gate), val);

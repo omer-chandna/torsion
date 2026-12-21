@@ -544,3 +544,36 @@ fn qwen4exp_short_prompt_matches_llama() {
         &task.greedy_tokens[..matched + 1],
     );
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_long_prefill_is_chunk_independent() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tasks = load_reference();
+    let task = tasks
+        .iter()
+        .find(|t| t.name == "write tests")
+        .expect("write tests task in reference");
+    assert!(
+        task.prompt_tokens.len() > 2051,
+        "write tests prompt ({}) must cross QSA sparse rank 2051",
+        task.prompt_tokens.len()
+    );
+
+    let mut shas = Vec::new();
+    for pf_cols in [2048, 1000, 130] {
+        let pl = planned_placement(&desc, MAX_SEQ, &[("pf_cols", pf_cols)], Some(4 << 30));
+        let mut eng = create_with_placement(&desc, MAX_SEQ, &[("pf_cols", pf_cols)], &pl);
+        let sha = prefill_sha(&mut eng, &task.prompt_tokens);
+        shas.push((pf_cols, sha));
+    }
+    for (pf_cols, sha) in &shas[1..] {
+        assert_eq!(
+            sha, &shas[0].1,
+            "write tests prefill logits at pf_cols={pf_cols} differ from pf_cols={}",
+            shas[0].0
+        );
+    }
+}

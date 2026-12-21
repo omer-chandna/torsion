@@ -919,6 +919,175 @@ static void check_ple(std::mt19937& rng) {
     }
 }
 
+// ---- 8. QSA sparse attention indexer (§3.8): raw store, pooling, q prep, scoring, top-512 with forced ties,
+//         and sparse attention at sequence lengths 2050, 2051, 2052, 2053, 2054 and 3000.
+
+static void check_qsa(std::mt19937& rng) {
+    const float eps = 1e-6f;
+    const float theta_scale = std::pow(1e7f, -2.0f / static_cast<float>(R::kNRot));
+    const float inv_sqrt_hd = 1.0f / std::sqrt(static_cast<float>(R::kIdxHd));
+    const int max_len = 3000;
+    const int max_blocks = max_len / R::kIdxPool;  // 750
+
+    // 1. Raw store + pooling (single-shot vs chunked with boundaries inside blocks) + vs CPU ref.
+    const std::vector<float> kraw = randn(static_cast<size_t>(max_len) * R::kIdxHd, rng, 1.f);
+    const std::vector<float> k_norm = randn(R::kIdxHd, rng, 0.3f, 1.f);
+    const std::vector<float> q_norm = randn(R::kIdxHd, rng, 0.3f, 1.f);
+    float *dkraw = to_dev(kraw), *dkn = to_dev(k_norm), *dqn = to_dev(q_norm);
+    __half* draw1 = dev_n<__half>(static_cast<size_t>(max_len) * R::kIdxHd);
+    __half* dpool1 = dev_n<__half>(static_cast<size_t>(max_blocks) * R::kIdxHd);
+    __half* draw2 = dev_n<__half>(static_cast<size_t>(max_len) * R::kIdxHd);
+    __half* dpool2 = dev_n<__half>(static_cast<size_t>(max_blocks) * R::kIdxHd);
+
+    q4x::k_idx_store_raw<<<static_cast<unsigned>((kraw.size() + 255) / 256), 256>>>(dkraw, draw1, 0, max_len);
+    q4x::k_idx_pool<<<(max_blocks + 3) / 4, 128>>>(draw1, dkn, dpool1, 0, max_blocks, eps, theta_scale);
+    // Chunked with size 130 (not a multiple of 4: splits inside blocks!).
+    for (int p = 0; p < max_len; p += 130) {
+        const int n = std::min(130, max_len - p);
+        q4x::k_idx_store_raw<<<static_cast<unsigned>((static_cast<size_t>(n) * R::kIdxHd + 255) / 256), 256>>>(
+            dkraw + static_cast<size_t>(p) * R::kIdxHd, draw2, p, n);
+        const int b0 = p / R::kIdxPool, b1 = (p + n) / R::kIdxPool;
+        if (b1 > b0) {
+            q4x::k_idx_pool<<<(b1 - b0 + 3) / 4, 128>>>(draw2, dkn, dpool2, b0, b1 - b0, eps, theta_scale);
+        }
+    }
+    CK(cudaGetLastError());
+    const std::vector<__half> pool1_h = to_host(dpool1, static_cast<size_t>(max_blocks) * R::kIdxHd);
+    const std::vector<__half> pool2_h = to_host(dpool2, static_cast<size_t>(max_blocks) * R::kIdxHd);
+    expect_bits("qsa pool chunked (130) vs single-shot", reinterpret_cast<const uint16_t*>(pool2_h.data()),
+                reinterpret_cast<const uint16_t*>(pool1_h.data()), pool1_h.size());
+
+    // Compare pooled keys against CPU ref (first 16 blocks + last 4 blocks).
+    const std::vector<__half> raw1_h = to_host(draw1, static_cast<size_t>(max_len) * R::kIdxHd);
+    std::vector<float> pool1_f(pool1_h.size());
+    for (size_t i = 0; i < pool1_h.size(); ++i) pool1_f[i] = __half2float(pool1_h[i]);
+    double worst_pool = 0.0;
+    for (int b : {0, 1, 2, 3, 17, 511, 512, 749}) {
+        float raw4[4 * R::kIdxHd];
+        for (int i = 0; i < 4 * R::kIdxHd; ++i) {
+            raw4[i] = __half2float(raw1_h[static_cast<size_t>(b) * 4 * R::kIdxHd + i]);
+        }
+        float want_p[R::kIdxHd];
+        with_oracle("qsa_pool", [&](const R::Math& m) { R::idx_pool(raw4, k_norm.data(), b, eps, theta_scale, want_p, m); });
+        for (int d = 0; d < R::kIdxHd; ++d) {
+            const double got = pool1_f[static_cast<size_t>(b) * R::kIdxHd + d];
+            const double err = std::fabs(got - want_p[d]) / std::max<double>(1.0, std::fabs(want_p[d]));
+            if (err > worst_pool) worst_pool = err;
+        }
+    }
+    const bool ok_pool = worst_pool <= 1e-3;
+    std::printf("%-52s max rel err %.3g (tol 1e-3, fp16): %s\n", "qsa pool keys (mean -> norm -> RoPE @ 4b)",
+                worst_pool, ok_pool ? "ok" : "FAIL");
+    g_bad += !ok_pool;
+
+    // 2. Top-k with forced ties (including ties at 0 and ties straddling the 512th slot) at n_vis = 513, 514, 750.
+    {
+        const int test_vis[] = {513, 514, 750};
+        for (int n_vis : test_vis) {
+            std::vector<float> sc(static_cast<size_t>(n_vis), 0.0f);
+            for (int b = 0; b < n_vis; ++b) {
+                if (b % 5 == 0) sc[b] = 1.5f;         // high tie group
+                else if (b % 3 == 0) sc[b] = 0.25f;   // mid tie group straddling rank 512
+                else sc[b] = 0.0f;                    // zero tie group (from ReLU)
+            }
+            const int rank = n_vis * R::kIdxPool - 1;
+            float* dsc = to_dev(sc);
+            int* dsel = dev_n<int>(R::kIdxTopBlocks);
+            q4x::k_idx_topk<<<1, q4x::kIdxTopBlocks>>>(dsc, n_vis, dsel, rank);
+            CK(cudaGetLastError());
+            const std::vector<int> got_sel = to_host(dsel, R::kIdxTopBlocks);
+            std::vector<int> want_sel(R::kIdxTopBlocks);
+            R::idx_topk(sc.data(), n_vis, want_sel.data());
+            char label[64];
+            std::snprintf(label, sizeof(label), "qsa top-512 forced ties (n_vis=%d)", n_vis);
+            expect_bits(label, got_sel.data(), want_sel.data(), R::kIdxTopBlocks);
+            CK(cudaFree(dsc));
+            CK(cudaFree(dsel));
+        }
+    }
+
+    // 3. Full QSA scoring + top-k + sparse attention at sequence lengths 2050, 2051, 2052, 2053, 2054, 3000.
+    //    (ranks 2049 [dense], 2050 [dense], 2051 [513 blocks, tail 0], 2052 [tail 1], 2053 [tail 2], 2999 [750 blocks, tail 0]).
+    {
+        const std::vector<float> kf_src = randn(static_cast<size_t>(max_len) * R::kHkv * R::kHd, rng, 0.5f);
+        const std::vector<float> vf_src = randn(static_cast<size_t>(max_len) * R::kHkv * R::kHd, rng, 0.5f);
+        std::vector<__half> kh(kf_src.size()), vh(vf_src.size());
+        std::vector<float> kf(kf_src.size()), vf(vf_src.size());
+        for (size_t i = 0; i < kf_src.size(); ++i) {
+            kh[i] = __float2half(kf_src[i]);
+            vh[i] = __float2half(vf_src[i]);
+            kf[i] = __half2float(kh[i]);
+            vf[i] = __half2float(vh[i]);
+        }
+        __half *dkc = to_dev(kh), *dvc = to_dev(vh);
+        const int test_lens[] = {2050, 2051, 2052, 2053, 2054, 3000};
+        for (int seq_len : test_lens) {
+            const int rank = seq_len - 1;
+            const int n_vis = seq_len / R::kIdxPool;
+            const std::vector<float> q = randn(R::kHq * R::kHd, rng, 0.5f);
+            const std::vector<float> qg = randn(R::kHq * 2 * R::kHd, rng, 1.f);
+            float *dq = to_dev(q), *dqg = to_dev(qg), *dy = dev_n<float>(R::kHq * R::kHd);
+            std::vector<float> want(R::kHq * R::kHd);
+            if (n_vis <= R::kIdxTopBlocks) {
+                // Dense boundary (seq_len 2050 -> rank 2049, 512 blocks + tail 2; seq_len 2051 -> rank 2050, 512 blocks + tail 3).
+                q4x::k_attn<<<dim3(R::kHq / q4x::kAttnNr, 1), 256>>>(dq, dkc, dvc, dqg, dy, rank);
+                CK(cudaGetLastError());
+                R::attn(q.data(), kf.data(), vf.data(), qg.data(), seq_len, want.data(), R::libm());
+            } else {
+                const std::vector<float> iq_in = randn(R::kIdxHq * R::kIdxHd, rng, 1.f);
+                float* diq = to_dev(iq_in);
+                q4x::k_idx_q_prep<<<dim3(R::kIdxHq, 1), 32>>>(diq, dqn, rank, eps, theta_scale);
+                float* dsc = dev_n<float>(n_vis);
+                int* dsel = dev_n<int>(R::kIdxTopBlocks);
+                q4x::k_idx_score<<<dim3((n_vis + 7) / 8, 1), 256>>>(diq, dpool1, dsc, n_vis, rank, inv_sqrt_hd);
+                q4x::k_idx_topk<<<1, q4x::kIdxTopBlocks>>>(dsc, n_vis, dsel, rank);
+                q4x::k_attn_sparse<<<dim3(R::kHq / q4x::kAttnNr, 1), 256>>>(dq, dkc, dvc, dqg, dsel, dy, rank);
+                CK(cudaGetLastError());
+
+                // Check scoring & top-k against CPU ref.
+                const std::vector<float> got_iq = to_host(diq, R::kIdxHq * R::kIdxHd);
+                const std::vector<float> got_sc = to_host(dsc, n_vis);
+                const std::vector<int> got_sel = to_host(dsel, R::kIdxTopBlocks);
+                std::vector<float> ref_iq(R::kIdxHq * R::kIdxHd);
+                with_oracle("qsa_q_prep", [&](const R::Math& m) {
+                    R::idx_q_prep(iq_in.data(), q_norm.data(), rank, eps, theta_scale, ref_iq.data(), m);
+                });
+                char lq[64], ls[64], lt[64];
+                std::snprintf(lq, sizeof(lq), "qsa q_prep (len=%d)", seq_len);
+                expect_close(lq, got_iq.data(), ref_iq.data(), ref_iq.size(), 1e-5, 1.0);
+                std::vector<float> ref_sc(n_vis);
+                R::idx_score(got_iq.data(), pool1_f.data(), n_vis, ref_sc.data());
+                std::snprintf(ls, sizeof(ls), "qsa score (len=%d, n_vis=%d)", seq_len, n_vis);
+                expect_close(ls, got_sc.data(), ref_sc.data(), n_vis, 1e-5, 1e-2);
+                std::vector<int> ref_sel(R::kIdxTopBlocks);
+                R::idx_topk(got_sc.data(), n_vis, ref_sel.data());
+                std::snprintf(lt, sizeof(lt), "qsa top-512 (len=%d, n_vis=%d)", seq_len, n_vis);
+                expect_bits(lt, got_sel.data(), ref_sel.data(), R::kIdxTopBlocks);
+
+                R::attn_sparse(q.data(), kf.data(), vf.data(), qg.data(), got_sel.data(), rank, want.data(), R::libm());
+                CK(cudaFree(diq));
+                CK(cudaFree(dsc));
+                CK(cudaFree(dsel));
+            }
+            const std::vector<float> got_y = to_host(dy, R::kHq * R::kHd);
+            char la[64];
+            std::snprintf(la, sizeof(la), "qsa attn (len=%d, tail=%d)", seq_len, seq_len % R::kIdxPool);
+            expect_close(la, got_y.data(), want.data(), want.size(), 1e-5, 1e-2);
+            CK(cudaFree(dq));
+            CK(cudaFree(dqg));
+            CK(cudaFree(dy));
+        }
+        CK(cudaFree(dkc));
+        CK(cudaFree(dvc));
+    }
+
+    for (void* p : {static_cast<void*>(dkraw), static_cast<void*>(dkn), static_cast<void*>(dqn),
+                    static_cast<void*>(draw1), static_cast<void*>(dpool1), static_cast<void*>(draw2),
+                    static_cast<void*>(dpool2)}) {
+        CK(cudaFree(p));
+    }
+}
+
 int main() {
     std::mt19937 rng(4321);
     {
@@ -936,6 +1105,7 @@ int main() {
     check_attn(rng);
     check_moe(rng);
     check_ple(rng);
+    check_qsa(rng);
     if (g_bad == 0) {
         std::printf("OK: 0 failures\n");
         return 0;

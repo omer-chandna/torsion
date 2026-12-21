@@ -42,6 +42,11 @@ constexpr int kPleDim = kPleHeads * kPleHeadDim;  // 2048
 constexpr int kPleNgram = 3;        // dilation
 constexpr int kPleConvK = 4;        // taps
 constexpr int kPleHist = (kPleConvK - 1) * kPleNgram;  // 9 tokens of history
+constexpr int kIdxHq = 4;           // QSA indexer heads
+constexpr int kIdxHd = 128;         // QSA indexer head dim
+constexpr int kIdxPool = 4;         // QSA compression ratio
+constexpr int kIdxTopK = 2048;      // QSA token budget
+constexpr int kIdxTopBlocks = kIdxTopK / kIdxPool;  // 512 blocks
 
 enum class Fn { Exp, Sigmoid, Silu, Recip, Softplus, Exp2, Log2, Cos, Sin };
 
@@ -110,5 +115,23 @@ void ple_gate_norm(const float* key, const float* value, const float* R, const f
 // §3.6 PLE dilated depthwise conv (K = 4, dilation = 3, history = 9) + silu + residual update over T columns:
 // state [kPleHist][kDH] oldest first (advanced), w [kDH][4] (widened F16), R [T][kDH] += gv + silu(conv(nv)).
 void ple_conv_add(const float* nv, const float* gv, float* state, const float* w, float* R, int T, const Math& m);
+
+// §3.8 QSA indexer: pool 4 fp16 raw keys of block b (mean -> RMSNorm * k_norm -> RoPE at 4*b).
+void idx_pool(const float* raw4, const float* k_norm, int block_b, float eps, float theta_scale, float* out,
+              const Math& m);
+
+// §3.8 QSA indexer query prep: 4 heads of 128, RMSNorm * q_norm -> RoPE at pos.
+void idx_q_prep(const float* qin, const float* q_norm, int pos, float eps, float theta_scale, float* qout,
+                const Math& m);
+
+// §3.8 QSA indexer scoring: score[b] = sum_{h=0..3} max(iq_h . pk_b, 0) / sqrt(128) over b in [0, n_vis).
+void idx_score(const float* iq, const float* pk, int n_vis, float* scores);
+
+// §3.8 QSA top-512 selection (n_vis >= 512, ties to lower block index), returned sorted ascending by block index.
+void idx_topk(const float* scores, int n_vis, int* sel);
+
+// §3.8 QSA sparse attention at rank r over 512 selected blocks (2048 cells) + open-block tail ((r + 1) % 4 cells).
+void attn_sparse(const float* q, const float* kc, const float* vc, const float* qg, const int* sel, int rank, float* y,
+                 const Math& m);
 
 }  // namespace akd::ref::q4x

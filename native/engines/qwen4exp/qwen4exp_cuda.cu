@@ -1,10 +1,11 @@
 // Qwen4 35B-A3B ("qwen4exp" GGUF architecture) on CUDA: the dense trunk with hyper-connections, Gated DeltaNet,
-// gated attention, PLE n-gram injection at layer 1, MoE with VRAM slot cache / pinned RAM tier / file-tier reads,
-// and the output head. Facts: docs/specs/2026-12-18-qwen4exp-facts.md (section numbers below are its own).
+// gated attention with the QSA sparse attention indexer, PLE n-gram injection at layer 1, MoE with VRAM slot cache /
+// pinned RAM tier / file-tier reads, and the output head. Facts: docs/specs/2026-12-18-qwen4exp-facts.md (section
+// numbers below are its own).
 //
 // Per token column (facts §3.4): R = [x0, x0, x0, x0] (four residual streams, §3.1); at layer 1, PLE n-gram
 // embedding injection (§3.6); per trunk layer
-//   (a, inj) = hc_mix(R) (§3.2) -> GDN (§3.7) or attention (§3.8) -> R = combine(R, o, inj) (§3.3)
+//   (a, inj) = hc_mix(R) (§3.2) -> GDN (§3.7) or QSA gated attention (§3.8) -> R = combine(R, o, inj) (§3.3)
 //   (f, inj) = hc_mix(R) -> MoE + shared expert (§3.9) -> R = combine(R, o, inj)
 // and logits = output . hc_mix(R) with the output head's mixer (§3.5).
 //
@@ -14,13 +15,13 @@
 // (pf_cols), or on which tier an expert starts in. The ops between the products are qwen4exp_ops.cuh, compiled with
 // --use_fast_math to reproduce llama.cpp's arithmetic (rulings PF4 / PF5; CMake sets the flag on this file only).
 //
-// Not yet here: the QSA sparse attention indexer (Task 9; attention is dense) and the MTP layer (layer 40 is not
-// loaded; the engine is greedy-only, ruling M3-R4).
+// Not yet here: the MTP layer (layer 40 is not loaded; the engine is greedy-only, ruling M3-R4).
 //
 // Memory: dense trunk weights in VRAM (one allocation), expert VRAM slot cache (LFU with aging, or full preload),
 // chunked pinned RAM expert tier, token_embd (Q5_K, 1408 B per row) in pinned host memory with one row copied per
-// token, an fp16 KV cache for the ten attention layers, f32 GDN states, and a 9-token PLE conv history. Everything
-// is read through torsion_host_io::read_at from the shards placement->files names; the model is never mapped.
+// token, an fp16 KV cache and fp16 raw + pooled QSA indexer caches for the ten attention layers, f32 GDN states, and
+// a 9-token PLE conv history. Everything is read through torsion_host_io::read_at from the shards placement->files
+// names; the model is never mapped.
 
 #include "qwen4exp_ops.cuh"
 
@@ -282,12 +283,15 @@ struct Layer {
     Mat hc_attn_norm, hc_attn_di, hc_attn_up, hc_ffn_norm, hc_ffn_di, hc_ffn_up;
     Mat qkvz, ba, conv_w, dt_bias, ssm_a, ssm_norm, ssm_out;  // GDN
     Mat q, k, v, o, q_norm, k_norm;                           // attention
+    Mat idx_q_proj, idx_k_proj, idx_q_norm, idx_k_norm;       // QSA indexer
     Mat router, sh_gate_inp, sh_gate, sh_up, sh_down;         // MoE dense part
     ExpertMat e_gate, e_up, e_down;
     float* conv_state = nullptr;
     float* gdn_state = nullptr;
     __half* kc = nullptr;
     __half* vc = nullptr;
+    __half* idx_k_raw = nullptr;   // [max_seq][kIdxHd]
+    __half* idx_k_pool = nullptr;  // [max_seq / kIdxPool][kIdxHd]
 };
 
 struct Config {
@@ -336,7 +340,10 @@ ak_status read_config(const Header& h, Config* c) {
                  {"ple.ngram_size", kPleNgram},
                  {"ple.heads_per_ngram", kPleHeads / 2},
                  {"ple.conv_kernel", kPleConvK},
-                 {"embedding_length_per_layer_input", kPleHeadDim}};
+                 {"embedding_length_per_layer_input", kPleHeadDim},
+                 {"attention.indexer.head_count", kIdxHq},
+                 {"attention.indexer.key_length", kIdxHd},
+                 {"attention.indexer.top_k", kIdxTopK}};
     for (const auto& f : fixed) {
         double v = 0;
         if (!num(f.key, &v) || v != f.want) {
@@ -368,6 +375,17 @@ ak_status read_config(const Header& h, Config* c) {
             return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: neither recurrent_layers nor full_attention_interval");
         }
         for (int l = 0; l < c->n_layers; ++l) c->linear[l] = (l + 1) % static_cast<int>(iv) != 0;
+    }
+    for (int l = 0; l < c->n_layers; ++l) {
+        if (!c->linear[l]) {
+            const auto cr = h.arr.find("qwen4exp.attention.compress_ratios");
+            if (cr == h.arr.end() || static_cast<int>(cr->second.size()) < c->n_layers ||
+                cr->second[l] != static_cast<double>(kIdxPool)) {
+                return torsion_fail(TORSION_ERR_UNSUPPORTED,
+                                    "qwen4exp: attention.compress_ratios[%d] must be %d on attention layers", l,
+                                    kIdxPool);
+            }
+        }
     }
     const auto te = h.tensors.find("token_embd.weight");
     if (te == h.tensors.end() || te->second.dims.size() != 2 || te->second.dims[0] != kD ||
@@ -531,13 +549,21 @@ ak_status describe(const Header& h, Model* m, WeightPlan* wp) {
             TRY(add_mat(h, p + "ssm_a", kHv, 1, true, &L.ssm_a, wp));
             TRY(add_mat(h, p + "ssm_norm.weight", kDk, 1, true, &L.ssm_norm, wp));
             TRY(add_mat(h, p + "ssm_out.weight", kDInner, kD, false, &L.ssm_out, wp));
-        } else {  // §3.8 attention proper (the indexer is Task 9)
+        } else {  // §3.8 attention proper + QSA indexer
             TRY(add_mat(h, p + "attn_q.weight", kD, kHq * 2 * kHd, false, &L.q, wp));
             TRY(add_mat(h, p + "attn_k.weight", kD, kHkv * kHd, false, &L.k, wp));
             TRY(add_mat(h, p + "attn_v.weight", kD, kHkv * kHd, false, &L.v, wp));
             TRY(add_mat(h, p + "attn_output.weight", kHq * kHd, kD, false, &L.o, wp));
             TRY(add_mat(h, p + "attn_q_norm.weight", kHd, 1, true, &L.q_norm, wp));
             TRY(add_mat(h, p + "attn_k_norm.weight", kHd, 1, true, &L.k_norm, wp));
+            TRY(add_mat(h, p + "indexer.q_proj.weight", kD, kIdxHq * kIdxHd, false, &L.idx_q_proj, wp));
+            TRY(add_mat(h, p + "indexer.k_proj.weight", kD, kIdxHd, false, &L.idx_k_proj, wp));
+            TRY(add_mat(h, p + "indexer.q_norm.weight", kIdxHd, 1, true, &L.idx_q_norm, wp));
+            TRY(add_mat(h, p + "indexer.k_norm.weight", kIdxHd, 1, true, &L.idx_k_norm, wp));
+            if (L.idx_q_proj.code != akd::kQtBF16 || L.idx_k_proj.code != akd::kQtBF16) {
+                return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: %sindexer.{q,k}_proj.weight must be BF16",
+                                    p.c_str());
+            }
         }
         // §3.9: router, shared expert and its gate; the routed experts stay in the files.
         TRY(add_mat(h, p + "ffn_gate_inp.weight", kD, kNExp, false, &L.router, wp));
@@ -656,10 +682,12 @@ struct Bufs {
     int8_t *swq, *xgq, *esq;
     float *swd, *xgd, *esd;
     const uint8_t** wave_ptrs;  // GPU indirection table [n_layers * kNExp]
-    // embedding rows, PLE, output
+    // embedding rows, PLE, QSA indexer scratch, output
     uint8_t* rows;
     uint8_t* ple_raw;
     float *ple_e, *ple_val, *ple_gv, *ple_nv, *ple_conv_state;
+    float* idx_scores;  // [kIdxBatch][max_seq / kIdxPool]
+    int* idx_sel;       // [kIdxBatch][kIdxTopBlocks]
     float* logits;
     unsigned long long* best;
     int* arg;
@@ -731,6 +759,8 @@ void carve(Arena& a, const Model& m, int tc, int max_seq, Bufs* b, std::vector<L
     b->ple_gv = b->xn;
     b->ple_nv = b->conv;
     b->ple_conv_state = a.take<float>(static_cast<uint64_t>(kPleHist) * kDH);
+    b->idx_scores = a.take<float>(static_cast<uint64_t>(kIdxBatch) * (max_seq / kIdxPool));
+    b->idx_sel = a.take<int>(static_cast<uint64_t>(kIdxBatch) * kIdxTopBlocks);
     b->logits = a.take<float>(static_cast<uint64_t>(kMaxCols) * m.cfg.vocab);
     b->best = a.take<unsigned long long>(kMaxCols);
     b->arg = a.take<int>(kMaxCols);
@@ -741,6 +771,8 @@ void carve(Arena& a, const Model& m, int tc, int max_seq, Bufs* b, std::vector<L
         } else {
             L.kc = a.take<__half>(static_cast<uint64_t>(max_seq) * kHkv * kHd);
             L.vc = a.take<__half>(static_cast<uint64_t>(max_seq) * kHkv * kHd);
+            L.idx_k_raw = a.take<__half>(static_cast<uint64_t>(max_seq) * kIdxHd);
+            L.idx_k_pool = a.take<__half>(static_cast<uint64_t>(max_seq / kIdxPool) * kIdxHd);
         }
     }
 }
@@ -1425,15 +1457,60 @@ ak_status attn_block(const Q4Engine& e, const Layer& L, int T, int pos0) {
     cudaStream_t s = e.stream;
     float* qg = b.g;  // free once the mix is done
     float* kin = b.qkvz;
-    float* vin = b.qkvz + static_cast<size_t>(T) * kHkv * kHd;
+    float* vin = kin + static_cast<size_t>(T) * kHkv * kHd;
+    float* idx_kraw = vin + static_cast<size_t>(T) * kHkv * kHd;
+    float* idx_q = idx_kraw + static_cast<size_t>(T) * kIdxHd;
+    static_assert(2 * kHkv * kHd + kIdxHd + kIdxHq * kIdxHd <= kQkvz, "b.qkvz holds k, v, idx_kraw, idx_q");
     float* qf = b.o;
     float* ya = b.conv;
+
+    // §3.8 QSA indexer keys: always computed and cached from token 0; completed 4-token blocks are pooled.
+    TRY(fgemv(e, L.idx_k_proj, b.cur, idx_kraw, kIdxHd, T));
+    const size_t n_kraw = static_cast<size_t>(T) * kIdxHd;
+    k_idx_store_raw<<<static_cast<unsigned>((n_kraw + 255) / 256), 256, 0, s>>>(idx_kraw, L.idx_k_raw, pos0, T);
+    const int b_start = pos0 / kIdxPool;
+    const int b_end = (pos0 + T) / kIdxPool;
+    if (b_end > b_start) {
+        const int nb = b_end - b_start;
+        k_idx_pool<<<(nb + 3) / 4, 128, 0, s>>>(L.idx_k_raw, fp(L.idx_k_norm), L.idx_k_pool, b_start, nb,
+                                                e.m.cfg.eps, e.m.cfg.theta_scale);
+    }
+
     TRY(gemv(e, L.q, b.cq, b.cd, qg, kHq * 2 * kHd, T));
     TRY(gemv(e, L.k, b.cq, b.cd, kin, kHkv * kHd, T));
     TRY(gemv(e, L.v, b.cq, b.cd, vin, kHkv * kHd, T));
     k_attn_prep<<<dim3((kHq + kHkv + 7) / 8, T), 256, 0, s>>>(qg, kin, vin, fp(L.q_norm), fp(L.k_norm), qf, L.kc, L.vc,
                                                               pos0, e.m.cfg.eps, e.m.cfg.theta_scale);
-    k_attn<<<dim3(kHq / kAttnNr, T), 256, 0, s>>>(qf, L.kc, L.vc, qg, ya, pos0);
+
+    // Ranks <= 2050 see <= 512 completed blocks (mathematically dense); ranks >= 2051 attend sparsely.
+    constexpr int kSparseFirstRank = kIdxTopBlocks * kIdxPool + (kIdxPool - 1);  // 2051
+    const int c_dense = std::min(T, std::max(0, kSparseFirstRank - pos0));
+    if (c_dense > 0) {
+        k_attn<<<dim3(kHq / kAttnNr, c_dense), 256, 0, s>>>(qf, L.kc, L.vc, qg, ya, pos0);
+    }
+    const int n_sparse = T - c_dense;
+    if (n_sparse > 0) {
+        const int pos_s = pos0 + c_dense;
+        TRY(fgemv(e, L.idx_q_proj, b.cur + static_cast<size_t>(c_dense) * kD, idx_q, kIdxHq * kIdxHd, n_sparse));
+        k_idx_q_prep<<<dim3(kIdxHq, n_sparse), 32, 0, s>>>(idx_q, fp(L.idx_q_norm), pos_s, e.m.cfg.eps,
+                                                           e.m.cfg.theta_scale);
+        const int score_stride = e.max_seq / kIdxPool;
+        const float inv_sqrt_hd = 1.0f / std::sqrt(static_cast<float>(kIdxHd));
+        for (int c0 = 0; c0 < n_sparse; c0 += kIdxBatch) {
+            const int bn = std::min(kIdxBatch, n_sparse - c0);
+            const int bp = pos_s + c0;
+            const int max_vis = (bp + bn) / kIdxPool;
+            k_idx_score<<<dim3((max_vis + 7) / 8, bn), 256, 0, s>>>(
+                idx_q + static_cast<size_t>(c0) * kIdxHq * kIdxHd, L.idx_k_pool, b.idx_scores, score_stride, bp,
+                inv_sqrt_hd);
+            k_idx_topk<<<bn, kIdxTopBlocks, 0, s>>>(b.idx_scores, score_stride, b.idx_sel, bp);
+            k_attn_sparse<<<dim3(kHq / kAttnNr, bn), 256, 0, s>>>(
+                qf + static_cast<size_t>(c_dense + c0) * kHq * kHd, L.kc, L.vc,
+                qg + static_cast<size_t>(c_dense + c0) * kHq * 2 * kHd, b.idx_sel,
+                ya + static_cast<size_t>(c_dense + c0) * kHq * kHd, bp);
+        }
+    }
+
     const size_t n = static_cast<size_t>(T) * kHq * kHd;
     k_quant<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(ya, b.oq, b.od, n);
     return gemv(e, L.o, b.oq, b.od, b.blk, kD, T);
@@ -1677,6 +1754,12 @@ ak_status ple_block(const Q4Engine& e, int T) {
                               e.stream));
 }
 
+// M6 rollback/truncate hook for QSA indexer caches (ruling M3-R4): because raw and pooled keys are indexed directly
+// by position / block id, truncating to new_p only requires discarding positions >= new_p (no extra snapshot needed).
+[[maybe_unused]] void qsa_truncate_state(Q4Engine& e, int new_p) {
+    if (new_p >= 0 && new_p <= e.p) e.p = new_p;
+}
+
 // T columns at positions pos0.. through the trunk; the output head on the last `n_out` columns (logits[0..n_out)).
 ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out) {
     const Bufs& b = e.b;
@@ -1874,7 +1957,8 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     for (Layer& L : e->m.layers) {
         for (Mat* mm : {&L.hc_attn_norm, &L.hc_attn_di, &L.hc_attn_up, &L.hc_ffn_norm, &L.hc_ffn_di, &L.hc_ffn_up,
                         &L.qkvz, &L.ba, &L.conv_w, &L.dt_bias, &L.ssm_a, &L.ssm_norm, &L.ssm_out, &L.q, &L.k, &L.v,
-                        &L.o, &L.q_norm, &L.k_norm, &L.router, &L.sh_gate_inp, &L.sh_gate, &L.sh_up, &L.sh_down}) {
+                        &L.o, &L.q_norm, &L.k_norm, &L.idx_q_proj, &L.idx_k_proj, &L.idx_q_norm, &L.idx_k_norm,
+                        &L.router, &L.sh_gate_inp, &L.sh_gate, &L.sh_up, &L.sh_down}) {
             if (mm->code >= 0) bind(*mm);
         }
     }

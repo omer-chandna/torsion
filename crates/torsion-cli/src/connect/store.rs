@@ -5,7 +5,7 @@
 //! refresh what was written, so undo always returns to the state before the first connect. A file "is ours"
 //! when it is in the manifest and its current SHA-256 is the one recorded after Torsion's last write.
 
-use super::{Edit, Meta, agent_of, block, jsonc};
+use super::{Edit, Meta, agent_of, block, jsonc, toml_doc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -119,6 +119,39 @@ impl Store {
                         jsonc::set(&text, &keys, value).map_err(parse)?
                     }
                 }
+                Edit::TomlMember {
+                    keys,
+                    value,
+                    allow_overwrite,
+                    ..
+                } => {
+                    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+                    let parse = |detail: String| ConnectError::Parse {
+                        path: path.clone(),
+                        detail,
+                    };
+                    let existing = toml_doc::get(&text, &keys).map_err(parse)?;
+                    let our_member = manifest.toml_member(path, &keys).map(|m| &m.written);
+                    let allowed = existing
+                        .as_ref()
+                        .is_some_and(|v| allow_overwrite.contains(v));
+                    if existing.as_ref() == Some(value) {
+                        text.clone()
+                    } else {
+                        if existing.is_some()
+                            && !ours
+                            && existing.as_ref() != our_member
+                            && !allowed
+                            && !force
+                        {
+                            return Err(conflict(
+                                path,
+                                &format!("`{}` is already set to something else", keys.join(".")),
+                            ));
+                        }
+                        toml_doc::set(&text, &keys, value).map_err(parse)?
+                    }
+                }
                 Edit::Block { body, .. } => {
                     if block::damaged(&text, agent) {
                         return Err(ConnectError::Parse {
@@ -141,6 +174,13 @@ impl Store {
             .filter(|(_, disk, new)| disk.as_deref() != Some(new.as_str()))
             .collect();
         if changed.is_empty() {
+            if manifest.meta.is_some() && manifest.meta.as_ref() != Some(meta) {
+                manifest.meta = Some(meta.clone());
+                self.save(key, &manifest)?;
+                return Ok(Outcome::Applied {
+                    changed: Vec::new(),
+                });
+            }
             return Ok(Outcome::Unchanged);
         }
         let kdir = self.dir.join(key);
@@ -166,6 +206,7 @@ impl Store {
                     block: false,
                     whole: false,
                     members: Vec::new(),
+                    toml_members: Vec::new(),
                     tainted: false,
                     created_dirs: missing_dirs(path),
                 });
@@ -195,6 +236,25 @@ impl Store {
                                 entry.members.push(Member {
                                     keys: keys.clone(),
                                     before: jsonc::get(&disk_text, &k).ok().flatten(),
+                                    written: value.clone(),
+                                    existed,
+                                });
+                            }
+                        }
+                    }
+                    Edit::TomlMember { keys, value, .. } => {
+                        match entry.toml_members.iter_mut().find(|m| &m.keys == keys) {
+                            Some(m) => m.written = value.clone(),
+                            None => {
+                                let k: Vec<&str> = keys.iter().map(String::as_str).collect();
+                                let existed = (0..k.len())
+                                    .take_while(|&i| {
+                                        matches!(toml_doc::get(&disk_text, &k[..=i]), Ok(Some(_)))
+                                    })
+                                    .count();
+                                entry.toml_members.push(Member {
+                                    keys: keys.clone(),
+                                    before: toml_doc::get(&disk_text, &k).ok().flatten(),
                                     written: value.clone(),
                                     existed,
                                 });
@@ -359,6 +419,9 @@ struct Entry {
     /// JSON members Torsion set in this file.
     #[serde(default)]
     members: Vec<Member>,
+    /// TOML members Torsion set in this file.
+    #[serde(default)]
+    toml_members: Vec<Member>,
     /// Torsion rewrote the file over changes it did not make, so `before` is no longer the whole story and
     /// undo must take out only Torsion's own parts.
     #[serde(default)]
@@ -395,6 +458,27 @@ impl Entry {
                         for depth in (m.existed..k.len().saturating_sub(1)).rev() {
                             if jsonc::get(&t, &k[..=depth]).ok()? == Some(serde_json::json!({})) {
                                 t = jsonc::remove(&t, &k[..=depth]).ok()?;
+                            }
+                        }
+                        t
+                    }
+                };
+            } else if now != m.before {
+                return None;
+            }
+        }
+        for m in &self.toml_members {
+            let k: Vec<&str> = m.keys.iter().map(String::as_str).collect();
+            let now = toml_doc::get(&text, &k).ok()?;
+            if now.as_ref() == Some(&m.written) {
+                text = match &m.before {
+                    Some(v) => toml_doc::set(&text, &k, v).ok()?,
+                    None => {
+                        let mut t = toml_doc::remove(&text, &k).ok()?;
+                        for depth in (m.existed..k.len().saturating_sub(1)).rev() {
+                            if toml_doc::get(&t, &k[..=depth]).ok()? == Some(serde_json::json!({}))
+                            {
+                                t = toml_doc::remove(&t, &k[..=depth]).ok()?;
                             }
                         }
                         t
@@ -443,6 +527,14 @@ impl Manifest {
             .iter()
             .filter(|e| e.path == path)
             .flat_map(|e| &e.members)
+            .find(|m| m.keys.iter().map(String::as_str).eq(keys.iter().copied()))
+    }
+
+    fn toml_member(&self, path: &Path, keys: &[&str]) -> Option<&Member> {
+        self.entries
+            .iter()
+            .filter(|e| e.path == path)
+            .flat_map(|e| &e.toml_members)
             .find(|m| m.keys.iter().map(String::as_str).eq(keys.iter().copied()))
     }
 
@@ -602,6 +694,7 @@ mod tests {
             port: 8090,
             ctx: 32768,
             scope: t.home.clone(),
+            upstream: None,
         }
     }
 

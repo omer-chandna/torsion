@@ -2,7 +2,7 @@
 
 use crate::connect::claude_code::{self, Answer};
 use crate::connect::store::{ConnectError, Outcome, Store};
-use crate::connect::{self, Meta, Scope, opencode};
+use crate::connect::{self, Meta, Scope, codex, opencode};
 use crate::model_source::CliModelSource;
 use crate::{commands, paths, table};
 use anyhow::{Result, anyhow, bail};
@@ -30,6 +30,9 @@ pub struct Args {
     /// Connect only the current directory's project, not every project.
     #[arg(long, conflicts_with = "status")]
     project: bool,
+    /// Use OpenAI API key upstream (https://api.openai.com/v1) for Codex instead of ChatGPT login.
+    #[arg(long, conflicts_with_all = ["undo", "status"])]
+    api_key: bool,
     /// Overwrite files and settings that torsion did not write.
     #[arg(long, conflicts_with_all = ["undo", "status"])]
     force: bool,
@@ -48,25 +51,27 @@ pub struct Args {
 enum Agent {
     Opencode,
     ClaudeCode,
+    Codex,
 }
 
 impl Agent {
-    const ALL: [Agent; 2] = [Agent::Opencode, Agent::ClaudeCode];
+    const ALL: [Agent; 3] = [Agent::Opencode, Agent::ClaudeCode, Agent::Codex];
 
     fn id(self) -> &'static str {
         match self {
             Agent::Opencode => opencode::ID,
             Agent::ClaudeCode => claude_code::ID,
+            Agent::Codex => codex::ID,
         }
     }
 
     /// The smallest context the coder can work in: its fixed prefix (instructions and tools) is about 4K tokens
-    /// in OpenCode and 7K in Claude Code (spec §10), and it needs room left to read code and answer (Torsion
-    /// keeps 1024 tokens for the answer of a Messages request).
+    /// in OpenCode and 7K in Claude Code / Codex (spec §10), and it needs room left to read code and answer
+    /// (Torsion keeps 1024 tokens for the answer of a Messages / Responses request).
     fn min_ctx(self) -> (u64, &'static str) {
         match self {
             Agent::Opencode => (8192, "4K"),
-            Agent::ClaudeCode => (16384, "7K"),
+            Agent::ClaudeCode | Agent::Codex => (16384, "7K"),
         }
     }
 }
@@ -125,6 +130,9 @@ pub fn run(args: Args) -> Result<()> {
         return status();
     }
     let agent = args.agent.expect("clap requires an agent without --status");
+    if args.api_key && !matches!(agent, Agent::Codex) {
+        bail!("--api-key is only used with `torsion connect codex`");
+    }
     let scope = scope(args.project)?;
     let key = connect::key(agent.id(), &scope);
     let store = Store::new(paths::connect_dir());
@@ -144,6 +152,7 @@ pub fn run(args: Args) -> Result<()> {
         );
     }
     let accepted = cfg.connect.accept_feature_loss == Some(true);
+    let codex_upstream_override = cfg.connect.codex_upstream.clone();
     let source = CliModelSource::from_config(cfg, catalog);
     let runnable = source.list();
     if runnable.is_empty()
@@ -155,11 +164,22 @@ pub fn run(args: Args) -> Result<()> {
     let model = choose_model(args.model, &runnable)?;
 
     let mut save_accept = false;
+    let mut meta_upstream: Option<String> = None;
     let edits = match agent {
         Agent::Opencode => opencode::edits(&scope, &model, port, ctx),
         Agent::ClaudeCode => {
             save_accept = accept_feature_loss(accepted, args.yes)?;
             claude_code::edits(&scope, &model, port, ctx)
+        }
+        Agent::Codex => {
+            let default_up = if args.api_key {
+                codex::OPENAI_API_UPSTREAM
+            } else {
+                codex::CHATGPT_UPSTREAM
+            };
+            meta_upstream = Some(default_up.to_string());
+            let codex_dir = codex::codex_home(&agent_home()?);
+            codex::edits(&scope, &codex_dir, &model, port)
         }
     };
     let was_connected = store.status(&key).is_some();
@@ -168,6 +188,7 @@ pub fn run(args: Args) -> Result<()> {
         port,
         ctx,
         scope: scope_dir(&scope),
+        upstream: meta_upstream.clone(),
     };
     match store.connect(&key, &edits, &meta, args.force) {
         Ok(Outcome::Unchanged) if was_connected => {
@@ -193,14 +214,30 @@ pub fn run(args: Args) -> Result<()> {
             }
             let flag = if args.project { " --project" } else { "" };
             println!("undo: torsion connect {}{flag} --undo", agent.id());
-            if let Agent::ClaudeCode = agent {
-                println!(
-                    "Claude models pass through to Anthropic unchanged. Keep torsion serve running while you \
-                     use Claude Code."
-                );
-                if !was_connected && server_up(port) {
-                    println!("restart torsion serve so it starts forwarding");
+            match agent {
+                Agent::ClaudeCode => {
+                    println!(
+                        "Claude models pass through to Anthropic unchanged. Keep torsion serve running while you \
+                         use Claude Code."
+                    );
+                    if !was_connected && server_up(port) {
+                        println!("restart torsion serve so it starts forwarding");
+                    }
                 }
+                Agent::Codex => {
+                    let effective = codex_upstream_override
+                        .as_deref()
+                        .or(meta_upstream.as_deref())
+                        .unwrap_or(codex::CHATGPT_UPSTREAM);
+                    println!(
+                        "OpenAI / ChatGPT models pass through to {effective} unchanged (HTTP SSE; WebSockets disabled). \
+                         Keep torsion serve running while you use Codex."
+                    );
+                    if !was_connected && server_up(port) {
+                        println!("restart torsion serve so it starts forwarding");
+                    }
+                }
+                Agent::Opencode => {}
             }
         }
         Err(e @ ConnectError::Conflict { .. }) => {
@@ -208,6 +245,10 @@ pub fn run(args: Args) -> Result<()> {
                 ConnectError::Conflict { detail, .. } if detail.contains("ANTHROPIC_BASE_URL") => {
                     "\nto keep that gateway, set it as Torsion's upstream: torsion config set \
                      connect.anthropic_upstream <url>"
+                }
+                ConnectError::Conflict { detail, .. } if detail.contains("model_provider") => {
+                    "\nto keep that gateway, set it as Torsion's upstream: torsion config set \
+                     connect.codex_upstream <url>"
                 }
                 _ => "",
             };

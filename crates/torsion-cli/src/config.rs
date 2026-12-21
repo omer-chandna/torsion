@@ -30,6 +30,7 @@ pub const KEYS: &[&str] = &[
     "serve.kv",
     "connect.accept_feature_loss",
     "connect.anthropic_upstream",
+    "connect.codex_upstream",
 ];
 
 /// `torsion serve`'s port, context and KV mode when neither a flag nor the config sets them.
@@ -126,6 +127,10 @@ pub struct ConnectConfig {
     /// Where `torsion serve` forwards Claude Code's own traffic [default: https://api.anthropic.com].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub anthropic_upstream: Option<String>,
+    /// Where `torsion serve` forwards Codex's own traffic [default: https://chatgpt.com/backend-api/codex,
+    /// or https://api.openai.com/v1 when connected with `--api-key`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_upstream: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -392,6 +397,13 @@ impl Config {
                     Some(parse_upstream(value)?)
                 };
             }
+            "connect.codex_upstream" => {
+                self.connect.codex_upstream = if none {
+                    None
+                } else {
+                    Some(parse_upstream(value)?)
+                };
+            }
             _ => bail!("unknown key '{key}'"),
         }
         Ok(())
@@ -429,6 +441,7 @@ impl Config {
                 self.connect.accept_feature_loss.map(|v| v.to_string())
             }
             "connect.anthropic_upstream" => self.connect.anthropic_upstream.clone(),
+            "connect.codex_upstream" => self.connect.codex_upstream.clone(),
             _ => None,
         }
     }
@@ -529,6 +542,19 @@ mod tests {
         let mut c = Config::default();
         assert_eq!(c.get("connect.accept_feature_loss"), None);
         assert_eq!(c.get("connect.anthropic_upstream"), None);
+        assert_eq!(c.get("connect.codex_upstream"), None);
+        c.set(
+            "connect.codex_upstream",
+            "https://chatgpt.com/backend-api/codex/",
+        )
+        .unwrap();
+        assert_eq!(
+            c.get("connect.codex_upstream").as_deref(),
+            Some("https://chatgpt.com/backend-api/codex")
+        );
+        assert!(c.set("connect.codex_upstream", "ftp://bad").is_err());
+        c.set("connect.codex_upstream", "none").unwrap();
+        assert_eq!(c.get("connect.codex_upstream"), None);
         c.set("connect.accept_feature_loss", "true").unwrap();
         assert_eq!(c.connect.accept_feature_loss, Some(true));
         assert_eq!(

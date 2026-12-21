@@ -6,9 +6,11 @@
 pub mod block;
 pub mod claude_code;
 pub mod coder;
+pub mod codex;
 pub mod jsonc;
 pub mod opencode;
 pub mod store;
+pub mod toml_doc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -55,6 +57,15 @@ pub enum Edit {
         keys: Vec<String>,
         value: serde_json::Value,
     },
+    /// The member at `keys` in the TOML file `path` equals `value`; the file is created if missing.
+    /// Values in `allow_overwrite` (such as Codex's built-in `"openai"` provider) may be replaced
+    /// without `--force` and are still restored on undo.
+    TomlMember {
+        path: PathBuf,
+        keys: Vec<String>,
+        value: serde_json::Value,
+        allow_overwrite: Vec<serde_json::Value>,
+    },
     /// `path` holds the agent's marked block with `body`; the file is created if missing.
     Block { path: PathBuf, body: String },
 }
@@ -62,9 +73,10 @@ pub enum Edit {
 impl Edit {
     pub fn path(&self) -> &PathBuf {
         match self {
-            Edit::File { path, .. } | Edit::JsonMember { path, .. } | Edit::Block { path, .. } => {
-                path
-            }
+            Edit::File { path, .. }
+            | Edit::JsonMember { path, .. }
+            | Edit::TomlMember { path, .. }
+            | Edit::Block { path, .. } => path,
         }
     }
 }
@@ -77,6 +89,10 @@ pub struct Meta {
     pub ctx: u64,
     /// The project dir, or the home dir for a user-scope connection.
     pub scope: PathBuf,
+    /// Optional default upstream chosen at connect time (e.g. `https://api.openai.com/v1` for
+    /// `torsion connect codex --api-key`). Overridden by `connect.*_upstream` in config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
 }
 
 /// The store key of a connection: `opencode` for user scope, `opencode@<12 hex>` for a project, so a user-level

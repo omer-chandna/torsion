@@ -99,13 +99,20 @@ __global__ void k_fast_math_probe(int* ok) {
     *ok = good;
 }
 
-// ---- Token embedding (facts §3.1): rows of token_embd (Q5_K, gathered on the host), dequantized as ggml's
-// dequantize_row_q5_K (dequant.cuh), copied into the four residual streams. grid T, 256 threads.
+// ---- Token embedding (facts §3.1): rows of token_embd (Q5_K in Q4_K_M, Q6_K in Q6_K; gathered on the host),
+// dequantized as ggml's dequantize_row_q{5,6}_K, copied into the four residual streams. grid T, 256 threads.
+template <int code>
 __global__ void __launch_bounds__(256) k_embed(const uint8_t* rows, size_t row_bytes, float* R) {
     const size_t c = blockIdx.x;
     const uint8_t* row = rows + c * row_bytes;
     for (int i = threadIdx.x; i < kD; i += blockDim.x) {
-        const float v = akd::dequant_at<akd::kQtQ5_K>(row, i);
+        float v;
+        if constexpr (code == akd::kQtQ5_K) {
+            v = akd::dequant_at<akd::kQtQ5_K>(row, i);
+        } else {
+            static_assert(code == akd::kQtQ6_K, "k_embed: Q5_K or Q6_K");
+            v = akd::q6k_at(row + (i >> 8) * 210, i & 255);
+        }
 #pragma unroll
         for (int s = 0; s < kHc; ++s) R[c * kDH + s * kD + i] = v;
     }

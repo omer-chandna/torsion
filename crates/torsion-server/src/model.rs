@@ -75,7 +75,8 @@ pub struct ServerConfig {
     /// Context length in tokens (the engine's KV cache size).
     pub ctx: usize,
     pub kv: KvMode,
-    /// RAM for an engine's expert tier (`--ram-budget`); `None` = RAM available at load minus 2 GB.
+    /// RAM for an engine's expert tier (`--ram-budget`); `None` = RAM available at load minus
+    /// `ram_safety`.
     pub ram_budget: Option<u64>,
     /// RAM kept free of model data when `ram_budget` is `None` (`memory.ram_safety_gb`).
     pub ram_safety: u64,
@@ -437,7 +438,7 @@ impl Worker {
             l.engine.info().max_seq,
         )?;
 
-        let mut parser = if text.ends_with("<think>\n") {
+        let mut parser = if text.ends_with("<think>\n") || text.ends_with("<think>") {
             OutputParser::starting_in_think()
         } else {
             OutputParser::new()
@@ -664,19 +665,20 @@ fn load_text(path: &Path) -> Result<Text, (Unusable, String)> {
     })
 }
 
-/// What a created engine must offer for the server to use it: an MTP head, since decoding is
-/// speculative.
+/// What a created engine must offer for the server to use it: at least one decode column, or two
+/// when speculative decoding (`has_mtp`) is enabled. Greedy-only engines (`has_mtp == false`, e.g.
+/// `qwen4exp` in M3) decode through plain `forward`.
 fn check_loaded(name: &str, info: &ModelInfo) -> Result<(), ApiError> {
-    if info.has_mtp {
-        Ok(())
-    } else {
+    if info.max_cols < 1 || (info.has_mtp && info.max_cols < 2) {
         Err(unusable(
-            Unusable::NoMtpHead,
+            Unusable::Unsupported,
             format!(
-                "`{name}` has no MTP head, which decoding needs; use a GGUF that keeps the \
-                 model's MTP layer"
+                "`{name}` reports max_cols = {} (has_mtp = {}), which cannot decode",
+                info.max_cols, info.has_mtp
             ),
         ))
+    } else {
+        Ok(())
     }
 }
 
@@ -813,12 +815,14 @@ mod tests {
     }
 
     #[test]
-    fn a_model_without_an_mtp_head_is_refused_at_load() {
-        let e = check_loaded("m", &info(false)).unwrap_err();
-        assert_eq!(e.status, StatusCode::BAD_REQUEST);
-        assert_eq!(e.code, Some("no_mtp_head"));
-        assert_eq!(e.param, Some("model"));
-        assert!(e.message.contains("MTP"), "{}", e.message);
+    fn a_greedy_only_engine_is_accepted_at_load() {
+        assert!(check_loaded("m", &info(false)).is_ok());
         assert!(check_loaded("m", &info(true)).is_ok());
+        let mut bad = info(true);
+        bad.max_cols = 1;
+        let e = check_loaded("m", &bad).unwrap_err();
+        assert_eq!(e.status, StatusCode::BAD_REQUEST);
+        assert_eq!(e.code, Some("unsupported_model"));
+        assert_eq!(e.param, Some("model"));
     }
 }

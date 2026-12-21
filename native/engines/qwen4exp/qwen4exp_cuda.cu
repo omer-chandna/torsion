@@ -65,7 +65,6 @@ constexpr uint64_t kReserve = 256ull << 20;   // headroom for the CUDA runtime, 
 constexpr size_t kLoadChunk = 32ull << 20;    // pinned staging for loading dense weights
 constexpr uint64_t kRamChunkMax = 256ull << 20;  // initial chunk size for pinned RAM tier
 constexpr double kMiB = 1024.0 * 1024.0;
-constexpr int kRowBytes = 1408;               // token_embd row: Q5_K, 2048 values
 
 std::filesystem::path utf8_path(const char* path) { return std::filesystem::u8path(path); }
 
@@ -388,9 +387,11 @@ ak_status read_config(const Header& h, Config* c) {
         }
     }
     const auto te = h.tensors.find("token_embd.weight");
+    const int te_code = te == h.tensors.end() ? -1 : akd::qt_code(te->second.type);
     if (te == h.tensors.end() || te->second.dims.size() != 2 || te->second.dims[0] != kD ||
-        akd::qt_code(te->second.type) != akd::kQtQ5_K) {
-        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: token_embd.weight must be Q5_K [%d, vocab]", kD);
+        (te_code != akd::kQtQ5_K && te_code != akd::kQtQ6_K)) {
+        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: token_embd.weight must be Q5_K or Q6_K [%d, vocab]",
+                            kD);
     }
     c->vocab = static_cast<int>(te->second.dims[1]);
     // §1, §3.6: PLE metadata.
@@ -520,6 +521,8 @@ struct Model {
     Mat out_hc_norm, out_hc_down, out_hc_up, output;
     uint64_t embd_offset = 0;
     int embd_file = 0;
+    int embd_code = akd::kQtQ5_K;
+    uint64_t embd_row_bytes = 1408;
     int ple_file = -1;
     uint64_t ple_offset = 0;
     int ple_code = akd::kQtIQ4_NL;
@@ -627,6 +630,8 @@ ak_status describe(const Header& h, Model* m, WeightPlan* wp) {
     const Tensor& te = h.tensors.at("token_embd.weight");
     m->embd_offset = te.offset;
     m->embd_file = te.file;
+    m->embd_code = akd::qt_code(te.type);
+    m->embd_row_bytes = akd::qt_bytes(m->embd_code, kD);
     return AK_OK;
 }
 
@@ -749,7 +754,7 @@ void carve(Arena& a, const Model& m, int tc, int max_seq, Bufs* b, std::vector<L
     b->esd = a.take<float>(T * kFf / 32);
     b->edn = a.take<float>(T * kD);
     b->wave_ptrs = a.take<const uint8_t*>(static_cast<uint64_t>(m.cfg.n_layers) * kNExp);
-    b->rows = a.take<uint8_t>(T * kRowBytes);
+    b->rows = a.take<uint8_t>(T * m.embd_row_bytes);
     b->ple_raw = a.take<uint8_t>(T * kPleHeads * m.ple_row_bytes);
     // PLE scratch runs before layer 1's hc_attn mix; alias onto disjoint scratch buffers to save ~167 MB VRAM.
     static_assert(kDInner >= kPleDim + kD, "b->o holds ple_e and ple_val");
@@ -878,9 +883,10 @@ const std::array<LlIndFn, kMaxCols>* ll_ind_fns(int code) {
 struct PinnedRows {
     std::vector<uint8_t*> chunks;
     uint64_t rows_per_chunk = 0;
+    uint64_t row_bytes = 0;
     uint64_t bytes = 0;
     const uint8_t* row(int tok) const {
-        return chunks[tok / rows_per_chunk] + (tok % rows_per_chunk) * static_cast<uint64_t>(kRowBytes);
+        return chunks[tok / rows_per_chunk] + (tok % rows_per_chunk) * row_bytes;
     }
     void release() {
         for (uint8_t* c : chunks) cudaFreeHost(c);
@@ -888,18 +894,18 @@ struct PinnedRows {
     }
 };
 
-// Pins `rows` rows of kRowBytes: one allocation if the driver grants it, else chunks halving down to 1 MiB, then
+// Pins `rows` rows of `row_bytes`: one allocation if the driver grants it, else chunks halving down to 1 MiB, then
 // TORSION_ERR_OOM naming the sizes.
-ak_status pin_rows(uint64_t rows, PinnedRows* p) {
-    const uint64_t total = rows * kRowBytes;
+ak_status pin_rows(uint64_t rows, uint64_t row_bytes, PinnedRows* p) {
+    const uint64_t total = rows * row_bytes;
     uint64_t chunk_rows = rows;
-    const uint64_t min_rows = (1ull << 20) / kRowBytes;
+    const uint64_t min_rows = (1ull << 20) / row_bytes;
     while (true) {
         bool ok = true;
         for (uint64_t r = 0; r < rows; r += chunk_rows) {
             const uint64_t n = std::min(chunk_rows, rows - r);
             void* q = nullptr;
-            if (cudaHostAlloc(&q, n * kRowBytes, cudaHostAllocDefault) != cudaSuccess) {
+            if (cudaHostAlloc(&q, n * row_bytes, cudaHostAllocDefault) != cudaSuccess) {
                 cudaGetLastError();
                 ok = false;
                 break;
@@ -908,6 +914,7 @@ ak_status pin_rows(uint64_t rows, PinnedRows* p) {
         }
         if (ok) {
             p->rows_per_chunk = chunk_rows;
+            p->row_bytes = row_bytes;
             p->bytes = total;
             return AK_OK;
         }
@@ -916,7 +923,7 @@ ak_status pin_rows(uint64_t rows, PinnedRows* p) {
             return torsion_fail(TORSION_ERR_OOM,
                                 "qwen4exp: cannot pin %.1f MiB of host memory for token_embd (refused down to %.1f MiB "
                                 "chunks)",
-                                total / kMiB, chunk_rows * static_cast<double>(kRowBytes) / kMiB);
+                                total / kMiB, chunk_rows * static_cast<double>(row_bytes) / kMiB);
         }
         chunk_rows = std::max(min_rows, chunk_rows / 2);
     }
@@ -1116,13 +1123,14 @@ ak_status load_weights(Q4Engine* e, const WeightPlan& wp) {
 
 ak_status load_embd(Q4Engine* e) {
     const uint64_t rows = e->m.cfg.vocab;
-    TRY(pin_rows(rows, &e->embd));
+    const uint64_t rb = e->m.embd_row_bytes;
+    TRY(pin_rows(rows, rb, &e->embd));
     for (uint64_t r = 0; r < rows; r += e->embd.rows_per_chunk) {
         const uint64_t n = std::min(e->embd.rows_per_chunk, rows - r);
         uint8_t* dst = e->embd.chunks[r / e->embd.rows_per_chunk];
-        for (uint64_t o = 0; o < n * kRowBytes; o += kLoadChunk) {
-            const uint64_t len = std::min<uint64_t>(kLoadChunk, n * kRowBytes - o);
-            TRY(read_at(*e, e->m.embd_file, e->m.embd_offset + r * kRowBytes + o, len, dst + o));
+        for (uint64_t o = 0; o < n * rb; o += kLoadChunk) {
+            const uint64_t len = std::min<uint64_t>(kLoadChunk, n * rb - o);
+            TRY(read_at(*e, e->m.embd_file, e->m.embd_offset + r * rb + o, len, dst + o));
         }
     }
     return AK_OK;
@@ -1765,8 +1773,9 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out) {
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
     // §3.1: token_embd rows (pinned host) -> four streams.
-    for (int c = 0; c < T; ++c) std::memcpy(e.h_rows + static_cast<size_t>(c) * kRowBytes, e.embd.row(tokens[c]), kRowBytes);
-    TRY(ck(cudaMemcpyAsync(b.rows, e.h_rows, static_cast<size_t>(T) * kRowBytes, cudaMemcpyHostToDevice, s)));
+    const uint64_t erb = e.m.embd_row_bytes;
+    for (int c = 0; c < T; ++c) std::memcpy(e.h_rows + static_cast<size_t>(c) * erb, e.embd.row(tokens[c]), erb);
+    TRY(ck(cudaMemcpyAsync(b.rows, e.h_rows, static_cast<size_t>(T) * erb, cudaMemcpyHostToDevice, s)));
     // §3.6: gather 16 PLE n-gram rows per token from shard 2 through host I/O (deduped within this chunk).
     {
         auto tok_at = [&](int rank) -> int32_t {
@@ -1795,7 +1804,11 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out) {
         TRY(ck(cudaMemcpyAsync(b.ple_raw, e.h_ple_raw, static_cast<size_t>(T) * kPleHeads * rb, cudaMemcpyHostToDevice,
                                s)));
     }
-    k_embed<<<T, 256, 0, s>>>(b.rows, kRowBytes, b.R);
+    if (e.m.embd_code == akd::kQtQ5_K) {
+        k_embed<akd::kQtQ5_K><<<T, 256, 0, s>>>(b.rows, erb, b.R);
+    } else {
+        k_embed<akd::kQtQ6_K><<<T, 256, 0, s>>>(b.rows, erb, b.R);
+    }
     for (int l = 0; l < e.m.cfg.n_layers; ++l) {
         if (l == e.m.cfg.ple_layer) {
             TRY(ple_block(e, T));
@@ -1976,7 +1989,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     TRY(load_embd(e.get()));
     e->eset = expert_set_bytes(e->m);
     void* q = nullptr;
-    TRY(pin(static_cast<uint64_t>(e->tc) * kRowBytes, "embedding rows", &q));
+    TRY(pin(static_cast<uint64_t>(e->tc) * e->m.embd_row_bytes, "embedding rows", &q));
     e->h_rows = static_cast<uint8_t*>(q);
     TRY(pin(static_cast<uint64_t>(e->tc) * kPleHeads * e->m.ple_row_bytes, "PLE rows", &q));
     e->h_ple_raw = static_cast<uint8_t*>(q);

@@ -251,7 +251,7 @@ static void check_embed(std::mt19937& rng) {
     }
     uint8_t* dr = to_dev(rows);
     float* dR = dev_n<float>(static_cast<size_t>(T) * R::kDH);
-    q4x::k_embed<<<T, 256>>>(dr, rb, dR);
+    q4x::k_embed<akd::kQtQ5_K><<<T, 256>>>(dr, rb, dR);
     CK(cudaGetLastError());
     const std::vector<float> got = to_host(dR, static_cast<size_t>(T) * R::kDH);
     std::vector<float> want(static_cast<size_t>(T) * R::kDH);

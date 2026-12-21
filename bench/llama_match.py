@@ -57,10 +57,13 @@ def post(url: str, body: dict, timeout: int) -> dict:
 class Serve:
     """`torsion serve` on 127.0.0.1:port for the lifetime of the `with` block."""
 
-    def __init__(self, exe: Path, port: int, ctx: int, timeout: int):
+    def __init__(self, exe: Path, port: int, ctx: int, timeout: int, ram_budget: str | None = None):
         self.base = f"http://127.0.0.1:{port}"
         self.log = tempfile.NamedTemporaryFile("w+", suffix=".log", delete=False, encoding="utf-8")
-        self.proc = subprocess.Popen([str(exe), "serve", "--port", str(port), "--ctx", str(ctx)], stdout=self.log,
+        cmd = [str(exe), "serve", "--port", str(port), "--ctx", str(ctx)]
+        if ram_budget is not None:
+            cmd += ["--ram-budget", str(ram_budget)]
+        self.proc = subprocess.Popen(cmd, stdout=self.log,
                                      stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -136,12 +139,28 @@ def load_reference(path: Path, tasks: list[dict], template: str, n: int) -> dict
     for e, t in zip(entries, tasks):
         if e["prompt_text"] != llama_baseline.render(template, t["messages"]):
             die(f"{path}: task {e['name']!r}: prompt_text is not what this GGUF's chat template renders")
+        pt = e.get("prompt_tokens")
+        if not isinstance(pt, list) or not pt or not all(isinstance(x, int) for x in pt):
+            die(f"{path}: task {e['name']!r} has missing or malformed prompt_tokens")
         if len(e["greedy_tokens"]) != n:
             die(f"{path}: task {e['name']!r} has {len(e['greedy_tokens'])} greedy tokens, --n is {n}")
         if not e.get("greedy_text"):
             die(f"{path}: task {e['name']!r} has no greedy_text")
         ref[e["name"]] = e["greedy_text"]
     return ref
+
+
+def check_split_shards(model: Path) -> None:
+    """If `model` is shard 1 of a split GGUF (`-00001-of-NNNNN.gguf`), verify all sibling shards exist."""
+    import re
+    m = re.search(r"-00001-of-(\d{5})\.gguf$", model.name)
+    if not m:
+        return
+    count = int(m.group(1))
+    for i in range(2, count + 1):
+        sib = model.with_name(model.name.replace("-00001-of-", f"-{i:05d}-of-"))
+        if not sib.is_file():
+            die(f"split GGUF shard {i}/{count} not found beside shard 1: {sib}")
 
 
 def agree_len(a: str, b: str) -> int:
@@ -157,6 +176,7 @@ def main() -> None:
     ap.add_argument("--n", type=int, default=64, help="tokens to compare")
     ap.add_argument("--port", type=int, default=8091)
     ap.add_argument("--ctx", type=int, default=8192)
+    ap.add_argument("--ram-budget", default=None, help="optional --ram-budget GB passed to torsion serve")
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--path-add", action="append", default=[], help="folder prepended to PATH (CUDA runtime DLLs)")
     ap.add_argument("--reference", help="frozen llama.cpp output (json) to compare against instead of running llama.cpp")
@@ -164,13 +184,13 @@ def main() -> None:
     args = ap.parse_args()
 
     suffix = ".exe" if os.name == "nt" else ""
-    llama = Path(args.llama_bin or "") / f"llama-completion{suffix}"
-    if args.reference:
-        pass
-    elif not args.llama_bin:
-        die("give --llama-bin or set LLAMA_CPP_BIN to llama.cpp's build/bin folder, or --reference")
-    elif not llama.is_file():
-        die(f"{llama} not found")
+    llama: Path | None = None
+    if not args.reference:
+        if not args.llama_bin:
+            die("give --llama-bin or set LLAMA_CPP_BIN to llama.cpp's build/bin folder, or --reference")
+        llama = Path(args.llama_bin) / f"llama-completion{suffix}"
+        if not llama.is_file():
+            die(f"{llama} not found")
     if args.dry_run and not args.reference:
         die("--dry-run needs --reference")
     exe = Path(args.torsion) if args.torsion else ROOT / "target" / "release" / f"torsion{suffix}"
@@ -179,6 +199,7 @@ def main() -> None:
     model = Path(args.model)
     if not model.is_file():
         die(f"{model} is not a file; --model must be a GGUF path")
+    check_split_shards(model)
     env = dict(os.environ)
     if args.path_add:
         env["PATH"] = os.pathsep.join(args.path_add + [env.get("PATH", "")])
@@ -189,14 +210,15 @@ def main() -> None:
     if args.reference:
         ref = load_reference(Path(args.reference), tasks, template, args.n)
         if args.dry_run:
-            print(f"{args.reference}: {len(ref)} tasks, rendered prompts and token counts consistent; dry run, "
-                  f"nothing started")
+            print(f"{args.reference}: {len(ref)} tasks, rendered prompt_text and greedy_tokens count ({args.n}) "
+                  f"validated (prompt_tokens present); dry run, nothing started")
             return
     else:
+        assert llama is not None
         # llama.cpp first, so that only one of the two holds the GPU at a time
         ref = {t["name"]: llama_text(llama, str(model), llama_baseline.render(template, t["messages"]), args.n, env,
                                      args.timeout) for t in tasks}
-    with Serve(exe, args.port, args.ctx, args.timeout) as serve:
+    with Serve(exe, args.port, args.ctx, args.timeout, args.ram_budget) as serve:
         for t in tasks:
             ours, n_ours = torsion_text(serve, str(model), t["messages"], args.n, args.timeout)
             theirs = ref[t["name"]]

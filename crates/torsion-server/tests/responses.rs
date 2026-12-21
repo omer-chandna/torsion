@@ -138,9 +138,24 @@ async fn multi_turn_function_call_and_output_round_trip() {
 async fn codex_coder_fixture_translates_and_runs_end_to_end() {
     let addr = start(config(8192), None).await;
     let raw = include_str!("fixtures/codex_coder.json");
-    // The toy engine's 64-token vocabulary is lowercase without '&'.
-    let mut lower: Value =
-        serde_json::from_str(&raw.to_ascii_lowercase().replace('&', " ")).unwrap();
+    // The toy engine's vocabulary spells only these characters: map every string onto them.
+    fn toy_text(v: &mut Value) {
+        const TOY: &str = "abcdefghijklmnopqrstuvwxyz0123456789 \n<>/_=-.,:\"{}[]()|!?'*#";
+        match v {
+            Value::String(s) => {
+                *s = s
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if TOY.contains(c) { c } else { ' ' })
+                    .collect();
+            }
+            Value::Array(a) => a.iter_mut().for_each(toy_text),
+            Value::Object(o) => o.values_mut().for_each(toy_text),
+            _ => {}
+        }
+    }
+    let mut lower: Value = serde_json::from_str(raw).unwrap();
+    toy_text(&mut lower);
     lower["max_output_tokens"] = json!(4);
     let (status, j) = post_json(addr, "/v1/responses", &lower).await;
     assert_eq!(status, 200, "{j}");

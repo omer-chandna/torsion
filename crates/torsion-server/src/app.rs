@@ -944,9 +944,10 @@ async fn codex_responses(
     }
 }
 
-/// `GET /codex/models`: merges local models ahead of upstream `/models` (supporting both OpenAI's
-/// `{"object":"list","data":[...]}` and ChatGPT's `{"models":[...]}` catalog shapes). On upstream
-/// error or timeout, returns local models alone.
+/// `GET /codex/models`: merges local models ahead of an upstream OpenAI `{"object":"list","data":[...]}` list,
+/// and passes ChatGPT's `{"models":[...]}` catalog through unchanged: Codex parses every catalog entry strictly
+/// and drops the whole catalog over one missing its fields, and the `torsion-coder` role pins the local model,
+/// which Codex then runs with generic settings. On upstream error or timeout, returns local models alone.
 async fn codex_models(State(s): State<AppState>, uri: Uri, headers: HeaderMap) -> Response {
     let source = s.source.clone();
     let names = tokio::task::spawn_blocking(move || source.list())
@@ -977,25 +978,12 @@ async fn codex_models(State(s): State<AppState>, uri: Uri, headers: HeaderMap) -
             return None;
         }
         let bytes = r.bytes().await.ok()?;
-        serde_json::from_slice::<Value>(&bytes).ok()
+        let v = serde_json::from_slice::<Value>(&bytes).ok()?;
+        Some((bytes, v))
     };
-    if let Ok(Some(mut v)) = tokio::time::timeout(s.models_timeout, fetch).await {
-        if let Some(theirs) = v.get_mut("models").and_then(Value::as_array_mut) {
-            let mut merged: Vec<Value> = names
-                .iter()
-                .map(|n| {
-                    json!({
-                        "slug": n,
-                        "id": n,
-                        "display_name": n,
-                        "owned_by": "torsion",
-                        "context_window": s.ctx,
-                    })
-                })
-                .collect();
-            merged.append(theirs);
-            *theirs = merged;
-            return axum::Json(v).into_response();
+    if let Ok(Some((bytes, v))) = tokio::time::timeout(s.models_timeout, fetch).await {
+        if v.get("models").is_some_and(Value::is_array) {
+            return ([(header::CONTENT_TYPE, "application/json")], bytes).into_response();
         }
         if let Some(theirs) = v["data"].as_array() {
             let mut merged = local_openai;

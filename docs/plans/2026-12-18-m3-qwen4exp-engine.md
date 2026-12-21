@@ -65,8 +65,8 @@ binding source for every tensor, type, shape and formula below; cite its section
   - for native changes, the GPU suites per CONTRIBUTING.md (`--ignored --test-threads=1`) and the kernel harnesses
     in `native/tools/`.
 - **Environment:** `source .superpowers/sdd/2026-12-14-m2-qwen35-engine/env.sh`. llama.cpp `b13259` is at
-  `C:\Users\OmerC\kernel-sanders\third_party\llama.cpp-b13259\build\bin`, with
-  `C:\Users\OmerC\kernel-sanders\.conda-cuda\Library\bin` on PATH. The models are under
+  `$LLAMA_CPP_BIN` (its `build\bin`), with the CUDA runtime it was built against (`$LLAMA_CPP_DLL_DIR`) on
+  PATH. The models are under
   `%LOCALAPPDATA%\torsion\models\unsloth__Qwen4-35B-A3B-GGUF\`.
 - **Commits:** conventional (`feat(qwen4exp): …`, `feat(plan): …`, `test(…)`, `bench(…)`, `docs(…)`), one concern
   each, author the repo's git user, no co-author or AI attribution lines. Never commit `crates/*/tests/zz_*.rs` or

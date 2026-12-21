@@ -7,7 +7,7 @@ design (§6.8, §6.11), which were read from the Q6_K header alone; corrections 
 
 **Sources**
 - llama.cpp `b13259` (`8d406b03c`), the pin for Qwen4 (`docs/perf/2026-12-14-baselines.md`), at
-  `C:/Users/OmerC/kernel-sanders/third_party/llama.cpp-b13259`. Citations without a directory are under its
+  `$LLAMA_CPP` (the source tree; `$LLAMA_CPP_BIN` is its `build/bin`). Citations without a directory are under its
   `src/`: `qwen4exp.cpp` is `src/models/qwen4exp.cpp`. `ggml-cuda/...` is `ggml/src/ggml-cuda/...`.
 - The GGUF headers (metadata and the full tensor table; no tensor data read) of
   `%LOCALAPPDATA%/torsion/models/unsloth__Qwen4-35B-A3B-GGUF/UD-{Q4_K_M,Q6_K}/Qwen4-35B-A3B-UD-*-0000{1,2}-of-00002.gguf`

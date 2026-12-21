@@ -70,9 +70,9 @@ constexpr int kIdxBatch = 64;    // QSA indexer score/topk mini-batch columns
 constexpr int kNumStaging = 2;   // Pinned file-tier staging slots for expert reads
 
 const torsion_tunable kTunables[] = {
-    {"pf_cols", TORSION_TUNABLE_INT, kMinPfCols, kMaxPfCols, kDefaultPfCols, nullptr},
-    {"gemv_cols", TORSION_TUNABLE_INT, kMinGemvCols, kMaxGemvCols, kDefaultGemvCols, nullptr},
-    {"cache_aging", TORSION_TUNABLE_INT, kMinAging, kMaxAging, kDefaultAging, nullptr},
+    {"pf_cols", 0, kMinPfCols, kMaxPfCols, kDefaultPfCols, nullptr},
+    {"gemv_cols", 0, kMinGemvCols, kMaxGemvCols, kDefaultGemvCols, nullptr},
+    {"cache_aging", 0, kMinAging, kMaxAging, kDefaultAging, nullptr},
 };
 constexpr int32_t kTCount = static_cast<int32_t>(sizeof(kTunables) / sizeof(kTunables[0]));
 

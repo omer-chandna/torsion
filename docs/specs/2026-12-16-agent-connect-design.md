@@ -16,7 +16,7 @@ that agent generates come from a model running on their own PC through Torsion.
    subagent that runs on a local model through Torsion and uses the agent's own tools (read, edit, shell). The
    frontier model reviews the coder's diff before accepting it.
 
-Agents: **Claude Code** (primary) and **OpenCode**. Codex is out of scope (section 2, non-goals).
+Agents: **Claude Code** (primary), **OpenCode**, and **OpenAI Codex CLI** (added in C4, 2026-12-21, using the same pass-through gateway pattern under `/codex/*`).
 
 Why: frontier output tokens are the expensive part of agentic coding and most of them are code. Moving the
 writing to local hardware cuts frontier spend and usage-limit burn, while planning and review keep frontier
@@ -29,13 +29,14 @@ IDE, chat UI or agent of its own.
 
 ### Goals
 
-1. `torsion connect claude-code | opencode` writes that agent's config (backup first) and installs the
+1. `torsion connect claude-code | opencode | codex` writes that agent's config (backup first) and installs the
    `torsion-coder` subagent and a marked delegation block in the agent's global instructions (5.5);
    `torsion connect <agent> --undo` restores the backup; `torsion connect --status`
    shows what is connected.
 2. In each agent, the main conversation keeps working on the user's existing frontier login, **including
-   subscription logins** (Claude Pro/Max), unchanged in billing and, apart from features Claude Code itself turns off for a non-Anthropic base URL
-   (5.9), in behaviour.
+   subscription logins** (Claude Pro/Max, ChatGPT Plus/Pro/Team), unchanged in billing and, apart from features
+   the agent itself turns off behind a gateway (5.9; WebSocket transport disabled for Codex in favor of HTTP SSE),
+   in behaviour.
 3. The coder subagent is **default-on**: the frontier model hands off substantial implementation work on its own,
    with a self-contained task, the way it would to a cheaper-model subagent. Tiny edits it makes itself.
 4. Review is part of the protocol: the frontier model reviews the coder's diff; it sends work back with specific
@@ -45,11 +46,10 @@ IDE, chat UI or agent of its own.
 
 ### Non-goals (this design)
 
-- **Codex.** Its agent roles may change `model` but are forbidden from changing `model_provider`,
-  `openai_base_url` or `chatgpt_base_url` (`codex-rs/core/src/agent/role_tests.rs`), so a Codex subagent cannot
-  reach Torsion on its own. Supporting it would mean Torsion serving the Responses API and carrying all of Codex's
-  traffic, including the ChatGPT backend. Dropped by the author on 2026-12-16; revisit if Codex roles gain a
-  provider setting.
+- ~~**Codex.**~~ *(Amended 2026-12-21 — moved into scope as C4, `docs/plans/2026-12-21-c4-connect-codex.md`.)*
+  Originally deferred because Codex subagents inherit `model_provider` from the parent session; C4 uses the same
+  pass-through gateway pattern built for Claude Code, mounted independently under `/codex/*` over the OpenAI
+  Responses API so `claude-code`, `opencode`, and `codex` coexist on one `torsion serve`.
 - A Torsion IDE, GUI, chat client or agent loop of its own (rejected approach 2, section 4).
 - Running Torsion as an OS service that starts at login (worth doing later; see 9).
 - Parallel coders, i.e. holding several conversations' KV state at once (see 5.6).
@@ -69,7 +69,7 @@ IDE, chat UI or agent of its own.
 
 ### Success criteria
 
-- In Claude Code and OpenCode on the author's machine: a multi-file task where the frontier model
+- In Claude Code, OpenCode, and Codex on the author's machine: a multi-file task where the frontier model
   delegates to `torsion-coder`, the coder edits files and runs tests with the agent's tools, the frontier model
   reviews and accepts (or sends back once) — with the main conversation on a subscription login.
 - Frontier output tokens for the task drop by at least half against a baseline run of the same task with the
@@ -86,9 +86,9 @@ IDE, chat UI or agent of its own.
   trailers).
 - **Amendment to main §2 "Phoning home":** Torsion may open network connections for (a) model downloads the user
   asked for and (b) **forwarding a connected agent's own frontier requests**, only to that agent's provider
-  (Anthropic, for Claude Code), only while the user has connected that
+  (Anthropic for Claude Code; OpenAI / ChatGPT for Codex), only while the user has connected that
   agent, adding nothing and storing nothing but token counts. Still no telemetry.
-- Each agent fixes how a subagent can reach a different model (researched 2026-12-16):
+- Each agent fixes how a subagent can reach a different model (researched 2026-12-16; Codex updated 2026-12-21):
   - **Claude Code**: a subagent's `model` field takes an alias or a full model ID; base URL and provider are
     global per session (no per-subagent endpoint). So all of Claude Code's traffic goes to `ANTHROPIC_BASE_URL`,
     and Torsion must serve local model IDs and forward everything else to Anthropic. Claude Code's gateway
@@ -99,6 +99,12 @@ IDE, chat UI or agent of its own.
     pass-through: Torsion is just one more provider. OpenCode's docs on main describe a V2 provider format
     (`providers.<id>.package` / `settings.baseURL`), but the current release (1.19.6) runs the V1 format
     (`provider.<id>.npm` / `options.baseURL`), which V2 also reads; connect writes V1 (§10).
+  - **Codex**: subagent roles (`~/.codex/agents/<name>.toml`) may override `model` but inherit the parent session's
+    `model_provider`. `[model_providers.torsion]` in `~/.codex/config.toml` points Codex at
+    `http://127.0.0.1:<port>/codex` with `wire_api = "responses"`, `requires_openai_auth = true`, and
+    `supports_websockets = false`; Torsion serves local models via the Responses API and forwards everything else
+    to `https://chatgpt.com/backend-api/codex` (default) or `https://api.openai.com/v1` (`--api-key`), keeping
+    `Authorization` and `ChatGPT-Account-ID` untouched.
 - Torsion's server runs one generation at a time on one engine thread (main §2 non-goal "serving many users").
 
 ## 4. Approaches considered — **chosen: 1**
@@ -130,6 +136,7 @@ $ torsion connect --status
   AGENT        CONNECTED   CODER MODEL          SERVER
   claude-code  yes         qwen35-9b:q4_k_m     running on 127.0.0.1:8090
   opencode     no
+  codex        no
 
 $ torsion usage --since 7d
   AGENT        LOCAL OUT  LOCAL IN  LOCAL CACHED  FRONTIER OUT  FRONTIER IN  FRONTIER CACHED
@@ -146,13 +153,13 @@ $ torsion usage --since 7d
 
 ### 5.2 Wiring per agent
 
-| | Claude Code | OpenCode |
-|---|---|---|
-| API Torsion serves locally | Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`) | OpenAI Chat Completions (exists) |
-| Frontier traffic | forwarded by Torsion to `https://api.anthropic.com` | direct from OpenCode; Torsion never sees it |
-| Settings written | `~/.claude/settings.json` `env`: `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (= `--ctx`) | `~/.config/opencode/opencode.json(c)`: `provider.torsion` (V1 shape, read by OpenCode 1 and 2: `npm: @ai-sdk/openai-compatible`, `options.baseURL`, the model with `limit.context`/`limit.output`; see 10) |
-| Coder definition | `~/.claude/agents/torsion-coder.md` (`model: <local id>`, description, system prompt) | `~/.config/opencode/agents/torsion-coder.md` (`mode: subagent`, `model: torsion/<local id>`) |
-| Delegation block | `~/.claude/CLAUDE.md` | `~/.config/opencode/AGENTS.md` |
+| | Claude Code | OpenCode | Codex |
+|---|---|---|---|
+| API Torsion serves locally | Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`) | OpenAI Chat Completions (exists) | OpenAI Responses (`/codex/responses`, `/v1/responses`) |
+| Frontier traffic | forwarded by Torsion to `https://api.anthropic.com` | direct from OpenCode; Torsion never sees it | forwarded by Torsion to `https://chatgpt.com/backend-api/codex` (or `https://api.openai.com/v1` with `--api-key`) |
+| Settings written | `~/.claude/settings.json` `env`: `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (= `--ctx`) | `~/.config/opencode/opencode.json(c)`: `provider.torsion` (V1 shape, read by OpenCode 1 and 2: `npm: @ai-sdk/openai-compatible`, `options.baseURL`, the model with `limit.context`/`limit.output`; see 10) | `~/.codex/config.toml`: `model_provider = "torsion"` and `[model_providers.torsion]` (`base_url = "http://127.0.0.1:<port>/codex"`, `wire_api = "responses"`, `requires_openai_auth = true`, `supports_websockets = false`) |
+| Coder definition | `~/.claude/agents/torsion-coder.md` (`model: <local id>`, description, system prompt) | `~/.config/opencode/agents/torsion-coder.md` (`mode: subagent`, `model: torsion/<local id>`) | `~/.codex/agents/torsion-coder.toml` (`name`, `description`, `model = "<local id>"`, `developer_instructions`) |
+| Delegation block | `~/.claude/CLAUDE.md` | `~/.config/opencode/AGENTS.md` | `~/.codex/AGENTS.md` |
 
 The local model id the agent sends is Torsion's model name (as `torsion models` prints it, or the catalog id).
 Routing (5.3) needs no special prefix, because frontier model names never resolve to a local model.
@@ -356,6 +363,7 @@ A track alongside the engine milestones M3–M6, branch per phase, PR each, CI g
 | C1 | `torsion connect opencode` (+ README's OpenCode section updated to the current format), backup/undo, `--status` | Success-criteria task passes in OpenCode |
 | C2 | Anthropic Messages front door, routing, pass-through, `torsion connect claude-code` | Success-criteria task passes in Claude Code on a subscription login |
 | C3 | Usage accounting and `torsion usage` | Counts match the agents' own reports within 1% for a recorded session |
+| C4 | OpenAI Responses API front door, `/codex/*` pass-through + Responses usage tap, `torsion connect codex` (`docs/plans/2026-12-21-c4-connect-codex.md`) | C4.0 protocol spike recorded in §10 and success-criteria task passes in Codex on a subscription login |
 
 The coder's quality depends on the local model. Until `qwen4exp` lands (M3+), the only engine is `qwen35`; C1–C2
 are built and tested against it.

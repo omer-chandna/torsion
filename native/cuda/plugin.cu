@@ -8,7 +8,8 @@
 
 #define TORSION_PLUGIN_API extern "C" TORSION_PLUGIN_EXPORT
 
-const torsion_engine_desc& torsion_qwen35_cuda_desc();  // engines/qwen35/qwen35_cuda.cu
+const torsion_engine_desc& torsion_qwen35_cuda_desc();    // engines/qwen35/qwen35_cuda.cu
+const torsion_engine_desc& torsion_qwen4exp_cuda_desc();  // engines/qwen4exp/qwen4exp_cuda.cu
 
 namespace {
 
@@ -19,7 +20,10 @@ constexpr uint32_t kPluginAbiVersion = TORSION_ABI_VERSION;
 TORSION_PLUGIN_API uint32_t torsion_plugin_abi_version(void) { return kPluginAbiVersion; }
 
 TORSION_PLUGIN_API const torsion_engine_desc* torsion_plugin_engines(int32_t* n) {
-  static const torsion_engine_desc* const engines = &torsion_qwen35_cuda_desc();
-  if (n != nullptr) *n = 1;
+  static const torsion_engine_desc engines[] = {
+      torsion_qwen35_cuda_desc(),
+      torsion_qwen4exp_cuda_desc(),
+  };
+  if (n != nullptr) *n = 2;
   return engines;
 }

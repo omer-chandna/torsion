@@ -1,0 +1,1354 @@
+// Qwen4 35B-A3B ("qwen4exp" GGUF architecture) on CUDA, part 1 (M3 Task 6): the dense trunk with hyper-connections,
+// Gated DeltaNet and gated attention, the output head, and a temporary MoE path. Facts: docs/specs/
+// 2026-12-18-qwen4exp-facts.md (section numbers below are its own).
+//
+// Per token column (facts §3.4): R = [x0, x0, x0, x0] (four residual streams, §3.1); per trunk layer
+//   (a, inj) = hc_mix(R) (§3.2) -> GDN (§3.7) or attention (§3.8) -> R = combine(R, o, inj) (§3.3)
+//   (f, inj) = hc_mix(R) -> MoE + shared expert (§3.9) -> R = combine(R, o, inj)
+// and logits = output . hc_mix(R) with the output head's mixer (§3.5).
+//
+// Every matrix product goes through the column-batched GEMV family (ruling M3-R1): quantized weights take
+// llama.cpp-exact q8_1 activations through dp4a (qgemv.cuh *_ll), F32 weights f32 activations (fgemv). A column's
+// arithmetic does not depend on how many columns a launch carries (gemv_cols) or on prefill chunking (pf_cols). The
+// ops between the products are qwen4exp_ops.cuh, compiled with --use_fast_math to reproduce llama.cpp's arithmetic
+// (rulings PF4 / PF5; CMake sets the flag on this file only).
+//
+// Not yet here (later M3 tasks): the n-gram embedding (PLE, §3.6) at layer 1, the QSA indexer (attention is dense),
+// the expert VRAM / RAM tiers (the temporary MoE path reads the eight selected experts of every layer through the
+// host I/O on each pass, into pinned staging, and computes them with the same GEMVs), and the MTP layer (layer 40 is
+// not loaded; the engine is greedy-only, ruling M3-R4).
+//
+// Memory: dense trunk weights in VRAM (one allocation), token_embd (Q5_K, 1408 B per row) in pinned host memory with
+// one row copied per token, an fp16 KV cache for the ten attention layers, f32 GDN states. Everything is read through
+// torsion_host_io::read_at from the shards placement->files names; the model is never mapped.
+
+#include "qwen4exp_ops.cuh"
+
+#include "error.h"
+#include "qtypes.h"
+
+#include "torsion/engine.h"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace q4x;
+
+constexpr int kMaxCols = 16;            // widest forward pass
+constexpr int kPfColsDefault = 2048;    // ruling M3-R1
+constexpr int kGemvColsDefault = 8;
+constexpr int kExpGroup = 16;           // experts per pinned staging buffer (temporary MoE path)
+constexpr uint64_t kReserve = 256ull << 20;   // headroom for the CUDA runtime, as qwen35
+constexpr size_t kLoadChunk = 32ull << 20;    // pinned staging for loading dense weights
+constexpr double kMiB = 1024.0 * 1024.0;
+constexpr int kRowBytes = 1408;               // token_embd row: Q5_K, 2048 values
+
+std::filesystem::path utf8_path(const char* path) { return std::filesystem::u8path(path); }
+
+ak_status ck(cudaError_t e) {
+    if (e != cudaSuccess) {
+        const ak_status st = e == cudaErrorMemoryAllocation ? AK_ERR_OOM : AK_ERR_CUDA;
+        (void)torsion_fail(st, "qwen4exp: CUDA: %s", cudaGetErrorString(e));
+        return st;
+    }
+    return AK_OK;
+}
+
+#define TRY(x)                               \
+    do {                                     \
+        const ak_status st_ = (x);           \
+        if (st_ != AK_OK) return st_;        \
+    } while (0)
+
+// ------------------------------------------------------------------------------------------------
+// GGUF headers (every shard)
+// ------------------------------------------------------------------------------------------------
+
+struct Tensor {
+    std::vector<uint64_t> dims;
+    uint32_t type = 0;
+    int file = 0;
+    uint64_t offset = 0;  // absolute, in its file
+};
+
+struct Header {
+    std::map<std::string, double> num;
+    std::map<std::string, std::string> str;
+    std::map<std::string, std::vector<double>> arr;  // numeric arrays of up to 4096 entries
+    std::map<std::string, Tensor> tensors;           // of every shard
+    std::vector<uint64_t> file_size;
+};
+
+struct Rd {
+    std::ifstream in;
+    template <class T>
+    T get() {
+        T v{};
+        in.read(reinterpret_cast<char*>(&v), sizeof(T));
+        return v;
+    }
+    std::string s() {
+        const uint64_t n = get<uint64_t>();
+        if (n > (1ull << 30)) {
+            in.setstate(std::ios::failbit);
+            return {};
+        }
+        std::string r(static_cast<size_t>(n), '\0');
+        if (n) in.read(r.data(), static_cast<std::streamsize>(n));
+        return r;
+    }
+    bool scalar(uint32_t t, double* d) {
+        switch (t) {
+            case 0: *d = get<uint8_t>(); return true;
+            case 1: *d = get<int8_t>(); return true;
+            case 2: *d = get<uint16_t>(); return true;
+            case 3: *d = get<int16_t>(); return true;
+            case 4: *d = get<uint32_t>(); return true;
+            case 5: *d = get<int32_t>(); return true;
+            case 6: *d = get<float>(); return true;
+            case 7: *d = get<uint8_t>(); return true;
+            case 10: *d = static_cast<double>(get<uint64_t>()); return true;
+            case 11: *d = static_cast<double>(get<int64_t>()); return true;
+            case 12: *d = get<double>(); return true;
+            default: return false;
+        }
+    }
+    // Skips a value of type t (arrays nest at most 4 deep).
+    void skip(uint32_t t, int depth) {
+        double d;
+        if (scalar(t, &d)) return;
+        if (t == 8) {
+            (void)s();
+            return;
+        }
+        if (t == 9 && depth < 4) {
+            const uint32_t et = get<uint32_t>();
+            const uint64_t n = get<uint64_t>();
+            for (uint64_t i = 0; i < n && in; ++i) skip(et, depth + 1);
+            return;
+        }
+        in.setstate(std::ios::failbit);
+    }
+};
+
+ak_status parse_one(const char* path, int file, Header* h) {
+    Rd r;
+    r.in.open(utf8_path(path), std::ios::binary);
+    if (!r.in) return torsion_fail(TORSION_ERR_IO, "qwen4exp: cannot open %s", path);
+    if (r.get<uint32_t>() != 0x46554747u || r.get<uint32_t>() < 2) {
+        return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: %s is not a GGUF v2+ file", path);
+    }
+    const uint64_t n_tensors = r.get<uint64_t>();
+    const uint64_t n_kv = r.get<uint64_t>();
+    std::map<std::string, double> num;
+    for (uint64_t i = 0; i < n_kv && r.in; ++i) {
+        const std::string key = r.s();
+        const uint32_t t = r.get<uint32_t>();
+        double d = 0;
+        if (r.scalar(t, &d)) {
+            num[key] = d;
+        } else if (t == 8) {
+            const std::string v = r.s();
+            if (file == 0) h->str[key] = v;
+        } else if (t == 9) {
+            const uint32_t et = r.get<uint32_t>();
+            const uint64_t n = r.get<uint64_t>();
+            std::vector<double> v;
+            const bool keep = n <= 4096 && et != 8 && et != 9;
+            for (uint64_t k = 0; k < n && r.in; ++k) {
+                if (keep && r.scalar(et, &d)) {
+                    v.push_back(d);
+                } else {
+                    r.skip(et, 1);
+                }
+            }
+            if (keep && file == 0) h->arr[key] = std::move(v);
+        } else {
+            r.in.setstate(std::ios::failbit);
+        }
+    }
+    const auto split = num.find("split.no");
+    if (split != num.end() && split->second != file) {
+        return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: %s is shard %g, expected shard %d (placement.files order)",
+                            path, split->second, file);
+    }
+    if (file == 0) h->num = num;
+    std::vector<std::pair<std::string, Tensor>> ts;
+    for (uint64_t i = 0; i < n_tensors && r.in; ++i) {
+        std::string name = r.s();
+        Tensor t;
+        const uint32_t nd = r.get<uint32_t>();
+        if (nd > 4) return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: tensor %s has %u dims", name.c_str(), nd);
+        for (uint32_t k = 0; k < nd; ++k) t.dims.push_back(r.get<uint64_t>());
+        t.type = r.get<uint32_t>();
+        t.offset = r.get<uint64_t>();
+        t.file = file;
+        ts.emplace_back(std::move(name), t);
+    }
+    if (!r.in) return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: %s: truncated header", path);
+    uint64_t align = 32;
+    const auto a = num.find("general.alignment");
+    if (a != num.end()) {
+        if (!(a->second >= 1 && a->second <= (1 << 20)) ||
+            a->second != static_cast<double>(static_cast<uint64_t>(a->second))) {
+            return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: general.alignment %g is not an integer in 1..%d",
+                                a->second, 1 << 20);
+        }
+        align = static_cast<uint64_t>(a->second);
+    }
+    const uint64_t end = static_cast<uint64_t>(r.in.tellg());
+    const uint64_t data = (end + align - 1) / align * align;
+    for (auto& [name, t] : ts) {
+        t.offset += data;
+        h->tensors[name] = t;
+    }
+    std::error_code ec;
+    const uint64_t size = std::filesystem::file_size(utf8_path(path), ec);
+    if (ec) return torsion_fail(TORSION_ERR_IO, "qwen4exp: cannot stat %s", path);
+    h->file_size.push_back(size);
+    return AK_OK;
+}
+
+// The header of gguf (shard 0) and, when a placement names them, of every shard.
+ak_status parse_all(const char* gguf, const torsion_placement* pl, Header* h) {
+    std::vector<const char*> files{gguf};
+    if (pl && pl->n_files > 0) {
+        if (!pl->files) return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: placement.files is NULL");
+        for (int32_t i = 1; i < pl->n_files; ++i) files.push_back(pl->files[i]);
+    }
+    for (size_t i = 0; i < files.size(); ++i) TRY(parse_one(files[i], static_cast<int>(i), h));
+    const auto sc = h->num.find("split.count");
+    const size_t want = sc == h->num.end() ? 1 : static_cast<size_t>(sc->second);
+    if (pl && files.size() != want) {
+        return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: the model has %zu shards, placement.files names %zu", want,
+                            files.size());
+    }
+    return AK_OK;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Model description (facts §1, §2)
+// ------------------------------------------------------------------------------------------------
+
+struct Mat {
+    const uint8_t* w = nullptr;  // device
+    int code = -1;
+    int rows = 0, K = 0;
+    uint64_t off = 0;  // in the weight blob
+};
+
+struct ExpertMat {
+    int code = -1;
+    int file = 0;
+    uint64_t offset = 0;  // expert 0's slice, absolute in its file
+    uint64_t slice = 0;   // bytes per expert
+    int rows = 0, K = 0;
+};
+
+struct Layer {
+    bool linear = true;
+    Mat hc_attn_norm, hc_attn_di, hc_attn_up, hc_ffn_norm, hc_ffn_di, hc_ffn_up;
+    Mat qkvz, ba, conv_w, dt_bias, ssm_a, ssm_norm, ssm_out;  // GDN
+    Mat q, k, v, o, q_norm, k_norm;                           // attention
+    Mat router, sh_gate_inp, sh_gate, sh_up, sh_down;         // MoE dense part
+    ExpertMat e_gate, e_up, e_down;
+    float* conv_state = nullptr;
+    float* gdn_state = nullptr;
+    __half* kc = nullptr;
+    __half* vc = nullptr;
+};
+
+struct Config {
+    int vocab = 0;
+    int n_layers = 0;
+    float eps = 1e-6f;
+    float theta_scale = 0.f;
+    std::vector<bool> linear;
+};
+
+ak_status read_config(const Header& h, Config* c) {
+    const auto s = h.str.find("general.architecture");
+    const std::string arch = s == h.str.end() ? "" : s->second;
+    if (arch != "qwen4exp") {
+        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: architecture '%s' is not qwen4exp", arch.c_str());
+    }
+    auto num = [&](const char* key, double* out) {
+        const auto it = h.num.find(std::string("qwen4exp.") + key);
+        if (it == h.num.end()) return false;
+        *out = it->second;
+        return true;
+    };
+    // Shapes the kernels are written for (facts §1); a file with other values is refused.
+    const struct {
+        const char* key;
+        double want;
+    } fixed[] = {{"embedding_length", kD},
+                 {"hyper_connection.count", kHc},
+                 {"hyper_connection.low_rank", kLow},
+                 {"attention.head_count", kHq},
+                 {"attention.head_count_kv", kHkv},
+                 {"attention.key_length", kHd},
+                 {"attention.value_length", kHd},
+                 {"rope.dimension_count", kNRot},
+                 {"ssm.conv_kernel", 4},
+                 {"ssm.state_size", kDk},
+                 {"ssm.group_count", kHk},
+                 {"ssm.time_step_rank", kHv},
+                 {"ssm.inner_size", kDInner},
+                 {"expert_count", kNExp},
+                 {"expert_used_count", kNUsed},
+                 {"expert_feed_forward_length", kFf},
+                 {"expert_shared_feed_forward_length", kFf}};
+    for (const auto& f : fixed) {
+        double v = 0;
+        if (!num(f.key, &v) || v != f.want) {
+            return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: qwen4exp.%s is %g, this engine supports %g", f.key,
+                                v, f.want);
+        }
+    }
+    double blocks = 0, nextn = 0, theta = 0, eps = 0;
+    if (!num("block_count", &blocks) || !num("rope.freq_base", &theta) ||
+        !num("attention.layer_norm_rms_epsilon", &eps)) {
+        return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: block_count, rope.freq_base or the rms epsilon is missing");
+    }
+    num("nextn_predict_layers", &nextn);
+    c->n_layers = static_cast<int>(blocks - nextn);
+    if (c->n_layers < 1 || c->n_layers > 256) {
+        return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: %d trunk layers", c->n_layers);
+    }
+    c->eps = static_cast<float>(eps);
+    // rope.cu: theta_scale = powf(freq_base, -2.0f / n_dims), on the host.
+    c->theta_scale = std::pow(static_cast<float>(theta), -2.0f / static_cast<float>(kNRot));
+    // attention.recurrent_layers first, full_attention_interval as the fallback (facts §1).
+    const auto rec = h.arr.find("qwen4exp.attention.recurrent_layers");
+    c->linear.assign(c->n_layers, true);
+    if (rec != h.arr.end() && static_cast<int>(rec->second.size()) >= c->n_layers) {
+        for (int l = 0; l < c->n_layers; ++l) c->linear[l] = rec->second[l] != 0;
+    } else {
+        double iv = 0;
+        if (!num("full_attention_interval", &iv) || iv < 1) {
+            return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: neither recurrent_layers nor full_attention_interval");
+        }
+        for (int l = 0; l < c->n_layers; ++l) c->linear[l] = (l + 1) % static_cast<int>(iv) != 0;
+    }
+    const auto te = h.tensors.find("token_embd.weight");
+    if (te == h.tensors.end() || te->second.dims.size() != 2 || te->second.dims[0] != kD ||
+        akd::qt_code(te->second.type) != akd::kQtQ5_K) {
+        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: token_embd.weight must be Q5_K [%d, vocab]", kD);
+    }
+    c->vocab = static_cast<int>(te->second.dims[1]);
+    return AK_OK;
+}
+
+uint64_t tensor_bytes(const Tensor& t) {
+    uint64_t n = 1;
+    for (uint64_t d : t.dims) n *= d;
+    return akd::qt_bytes(akd::qt_code(t.type), n);
+}
+
+uint64_t align256(uint64_t x) { return (x + 255) / 256 * 256; }
+
+// The dense tensors that go to VRAM, in blob order, with each Mat's place in the blob.
+struct WeightPlan {
+    std::vector<std::pair<const Tensor*, Mat*>> list;
+    uint64_t bytes = 0;
+};
+
+// Codes the GEMVs accept for a dense matrix: the trunk is Q8_0 and F32 (facts §2); K-quants allowed too.
+bool gemv_code(int code) {
+    return code == akd::kQtQ8_0 || code == akd::kQtQ4_K || code == akd::kQtQ5_K || code == akd::kQtQ6_K ||
+           code == akd::kQtIQ4_XS || code == akd::kQtF32;
+}
+
+ak_status add_mat(const Header& h, const std::string& name, int K, int rows, bool vec, Mat* m, WeightPlan* wp) {
+    const auto it = h.tensors.find(name);
+    if (it == h.tensors.end()) return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: tensor %s is missing", name.c_str());
+    const Tensor& t = it->second;
+    const int code = akd::qt_code(t.type);
+    const bool shape = vec ? (t.dims.size() >= 1 && t.dims[0] == static_cast<uint64_t>(K) &&
+                              (t.dims.size() == 1 || t.dims[1] == 1) && code == akd::kQtF32)
+                           : (t.dims.size() == 2 && t.dims[0] == static_cast<uint64_t>(K) &&
+                              t.dims[1] == static_cast<uint64_t>(rows) && gemv_code(code));
+    if (!shape) {
+        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: %s has an unexpected shape or type %u (want [%d, %d])",
+                            name.c_str(), t.type, K, rows);
+    }
+    m->code = code;
+    m->rows = rows;
+    m->K = K;
+    m->off = wp->bytes;
+    wp->bytes += align256(tensor_bytes(t));
+    wp->list.emplace_back(&t, m);
+    return AK_OK;
+}
+
+ak_status add_experts(const Header& h, const std::string& name, int K, int rows, ExpertMat* e) {
+    const auto it = h.tensors.find(name);
+    if (it == h.tensors.end()) return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: tensor %s is missing", name.c_str());
+    const Tensor& t = it->second;
+    const int code = akd::qt_code(t.type);
+    if (t.dims.size() != 3 || t.dims[0] != static_cast<uint64_t>(K) || t.dims[1] != static_cast<uint64_t>(rows) ||
+        t.dims[2] != kNExp || !gemv_code(code) || code == akd::kQtF32) {
+        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: %s has an unexpected shape or type %u", name.c_str(),
+                            t.type);
+    }
+    e->code = code;
+    e->file = t.file;
+    e->offset = t.offset;
+    e->slice = akd::qt_bytes(code, static_cast<uint64_t>(K)) * rows;
+    e->rows = rows;
+    e->K = K;
+    return AK_OK;
+}
+
+// Every tensor's data must lie inside its file (a truncated download fails here, not halfway through a pass).
+ak_status check_inside(const Header& h) {
+    for (const auto& [name, t] : h.tensors) {
+        if (t.file >= static_cast<int>(h.file_size.size())) continue;  // a shard the placement did not name
+        const uint64_t size = h.file_size[t.file];
+        const uint64_t b = tensor_bytes(t);
+        if (t.offset > size || b > size - t.offset) {
+            return torsion_fail(TORSION_ERR_IO, "qwen4exp: the data of %s lies past the end of shard %d; is it truncated?",
+                                name.c_str(), t.file);
+        }
+    }
+    return AK_OK;
+}
+
+struct Model {
+    Config cfg;
+    std::vector<Layer> layers;
+    Mat out_hc_norm, out_hc_down, out_hc_up, output;
+    uint64_t embd_offset = 0;
+    int embd_file = 0;
+};
+
+ak_status describe(const Header& h, Model* m, WeightPlan* wp) {
+    TRY(read_config(h, &m->cfg));
+    m->layers.resize(m->cfg.n_layers);
+    for (int l = 0; l < m->cfg.n_layers; ++l) {
+        Layer& L = m->layers[l];
+        L.linear = m->cfg.linear[l];
+        const std::string p = "blk." + std::to_string(l) + ".";
+        // §2: hyper-connection mixers of both modules.
+        TRY(add_mat(h, p + "hc_attn_norm.weight", kDH, 1, true, &L.hc_attn_norm, wp));
+        TRY(add_mat(h, p + "hc_attn_down_inject.weight", kDH, kInjRows, false, &L.hc_attn_di, wp));
+        TRY(add_mat(h, p + "hc_attn_up.weight", kLow, kDH, false, &L.hc_attn_up, wp));
+        TRY(add_mat(h, p + "hc_ffn_norm.weight", kDH, 1, true, &L.hc_ffn_norm, wp));
+        TRY(add_mat(h, p + "hc_ffn_down_inject.weight", kDH, kInjRows, false, &L.hc_ffn_di, wp));
+        TRY(add_mat(h, p + "hc_ffn_up.weight", kLow, kDH, false, &L.hc_ffn_up, wp));
+        if (L.linear) {  // §3.7: merged [qkv | z] and [beta | alpha]
+            TRY(add_mat(h, p + "attn_qkv_gate.weight", kD, kQkvz, false, &L.qkvz, wp));
+            TRY(add_mat(h, p + "ssm_beta_alpha.weight", kD, 2 * kHv, false, &L.ba, wp));
+            TRY(add_mat(h, p + "ssm_conv1d.weight", 4, kConvC, false, &L.conv_w, wp));
+            TRY(add_mat(h, p + "ssm_dt.bias", kHv, 1, true, &L.dt_bias, wp));
+            TRY(add_mat(h, p + "ssm_a", kHv, 1, true, &L.ssm_a, wp));
+            TRY(add_mat(h, p + "ssm_norm.weight", kDk, 1, true, &L.ssm_norm, wp));
+            TRY(add_mat(h, p + "ssm_out.weight", kDInner, kD, false, &L.ssm_out, wp));
+        } else {  // §3.8 attention proper (the indexer is Task 9)
+            TRY(add_mat(h, p + "attn_q.weight", kD, kHq * 2 * kHd, false, &L.q, wp));
+            TRY(add_mat(h, p + "attn_k.weight", kD, kHkv * kHd, false, &L.k, wp));
+            TRY(add_mat(h, p + "attn_v.weight", kD, kHkv * kHd, false, &L.v, wp));
+            TRY(add_mat(h, p + "attn_output.weight", kHq * kHd, kD, false, &L.o, wp));
+            TRY(add_mat(h, p + "attn_q_norm.weight", kHd, 1, true, &L.q_norm, wp));
+            TRY(add_mat(h, p + "attn_k_norm.weight", kHd, 1, true, &L.k_norm, wp));
+        }
+        // §3.9: router, shared expert and its gate; the routed experts stay in the files.
+        TRY(add_mat(h, p + "ffn_gate_inp.weight", kD, kNExp, false, &L.router, wp));
+        TRY(add_mat(h, p + "ffn_gate_inp_shexp.weight", kD, 1, true, &L.sh_gate_inp, wp));
+        TRY(add_mat(h, p + "ffn_gate_shexp.weight", kD, kFf, false, &L.sh_gate, wp));
+        TRY(add_mat(h, p + "ffn_up_shexp.weight", kD, kFf, false, &L.sh_up, wp));
+        TRY(add_mat(h, p + "ffn_down_shexp.weight", kFf, kD, false, &L.sh_down, wp));
+        TRY(add_experts(h, p + "ffn_gate_exps.weight", kD, kFf, &L.e_gate));
+        TRY(add_experts(h, p + "ffn_up_exps.weight", kD, kFf, &L.e_up));
+        TRY(add_experts(h, p + "ffn_down_exps.weight", kFf, kD, &L.e_down));
+        if (L.router.code != akd::kQtF32) {
+            return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: %sffn_gate_inp.weight must be F32", p.c_str());
+        }
+        if (L.linear && L.conv_w.code != akd::kQtF32) {
+            return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: %sssm_conv1d.weight must be F32", p.c_str());
+        }
+    }
+    // §3.5: output head mixer and LM head.
+    TRY(add_mat(h, "output_hc_norm.weight", kDH, 1, true, &m->out_hc_norm, wp));
+    TRY(add_mat(h, "output_hc_down.weight", kDH, kLow, false, &m->out_hc_down, wp));
+    TRY(add_mat(h, "output_hc_up.weight", kLow, kDH, false, &m->out_hc_up, wp));
+    TRY(add_mat(h, "output.weight", kD, m->cfg.vocab, false, &m->output, wp));
+    for (const Mat* mm : {&m->out_hc_down, &m->out_hc_up, &m->output}) {
+        if (mm->code == akd::kQtF32) return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: F32 output head matrices");
+    }
+    const Tensor& te = h.tensors.at("token_embd.weight");
+    m->embd_offset = te.offset;
+    m->embd_file = te.file;
+    return AK_OK;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Tunables
+// ------------------------------------------------------------------------------------------------
+
+enum { kTPfCols, kTGemvCols, kTCount };
+
+const torsion_tunable kTunables[kTCount] = {
+    {"pf_cols", 0, 16, 4096, kPfColsDefault, nullptr},
+    {"gemv_cols", 0, 1, kMaxCols, kGemvColsDefault, nullptr},
+};
+
+torsion_status read_tunables(const int32_t* in, std::array<int32_t, kTCount>* out) {
+    for (int i = 0; i < kTCount; ++i) {
+        const torsion_tunable& t = kTunables[i];
+        const int32_t v = in ? in[i] : t.def;
+        if (v < t.min || v > t.max) {
+            return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: tunable %s = %d is outside %d..%d", t.name, v, t.min,
+                                t.max);
+        }
+        (*out)[i] = v;
+    }
+    return TORSION_OK;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Device buffers: carved twice from one layout, once to size them (plan) and once from the allocation
+// ------------------------------------------------------------------------------------------------
+
+struct Arena {
+    char* base = nullptr;
+    uint64_t off = 0;
+    template <class T>
+    T* take(uint64_t n) {
+        off = align256(off);
+        T* p = base ? reinterpret_cast<T*>(base + off) : nullptr;
+        off += n * sizeof(T);
+        return p;
+    }
+};
+
+struct Bufs {
+    float *R, *xn, *y, *inj, *g, *cur, *qkvz, *ba, *conv, *o, *blk;
+    int8_t *xq, *loq, *cq, *oq;
+    float *xd, *lod, *cd, *od;
+    // MoE
+    float *rlog, *wts, *sg, *gs, *us, *sh, *ybuf, *eg, *eu, *edn;
+    int* ids;
+    int* idx;  // [cols | slots] of every selected expert of a layer
+    int8_t *swq, *xgq, *esq;
+    float *swd, *xgd, *esd;
+    uint8_t* estage[2];  // expert weights, kExpGroup experts each
+    // embedding rows, output
+    uint8_t* rows;
+    float* logits;
+    unsigned long long* best;
+    int* arg;
+};
+
+uint64_t expert_set_bytes(const Model& m) {  // the largest gate + up + down of one expert over the layers
+    uint64_t b = 0;
+    for (const Layer& L : m.layers) {
+        b = std::max(b, align256(L.e_gate.slice) + align256(L.e_up.slice) + align256(L.e_down.slice));
+    }
+    return b;
+}
+
+void carve(Arena& a, const Model& m, int tc, int max_seq, Bufs* b, std::vector<Layer>* layers) {
+    const uint64_t T = tc;
+    b->R = a.take<float>(T * kDH);
+    b->xn = a.take<float>(T * kDH);
+    b->xq = a.take<int8_t>(T * kDH);
+    b->xd = a.take<float>(T * kDH / 32);
+    b->y = a.take<float>(T * kInjRows);
+    b->loq = a.take<int8_t>(T * kLow);
+    b->lod = a.take<float>(T * kLow / 32);
+    b->inj = a.take<float>(T * kHc);
+    b->g = a.take<float>(T * kDH);
+    b->cur = a.take<float>(T * kD);
+    b->cq = a.take<int8_t>(T * kD);
+    b->cd = a.take<float>(T * kD / 32);
+    b->qkvz = a.take<float>(T * kQkvz);
+    b->ba = a.take<float>(T * 2 * kHv);
+    b->conv = a.take<float>(T * kConvC);
+    b->o = a.take<float>(T * kDInner);
+    b->oq = a.take<int8_t>(T * kDInner);
+    b->od = a.take<float>(T * kDInner / 32);
+    b->blk = a.take<float>(T * kD);
+    b->rlog = a.take<float>(T * kNExp);
+    b->ids = a.take<int>(T * kNUsed);
+    b->wts = a.take<float>(T * kNUsed);
+    b->sg = a.take<float>(T);
+    b->gs = a.take<float>(T * kFf);
+    b->us = a.take<float>(T * kFf);
+    b->swq = a.take<int8_t>(T * kFf);
+    b->swd = a.take<float>(T * kFf / 32);
+    b->sh = a.take<float>(T * kD);
+    b->ybuf = a.take<float>(T * kNUsed * kD);
+    b->idx = a.take<int>(T * kNUsed * 2);
+    b->xgq = a.take<int8_t>(T * kD);
+    b->xgd = a.take<float>(T * kD / 32);
+    b->eg = a.take<float>(T * kFf);
+    b->eu = a.take<float>(T * kFf);
+    b->esq = a.take<int8_t>(T * kFf);
+    b->esd = a.take<float>(T * kFf / 32);
+    b->edn = a.take<float>(T * kD);
+    const uint64_t eset = expert_set_bytes(m) * kExpGroup;
+    b->estage[0] = a.take<uint8_t>(eset);
+    b->estage[1] = a.take<uint8_t>(eset);
+    b->rows = a.take<uint8_t>(T * kRowBytes);
+    b->logits = a.take<float>(static_cast<uint64_t>(kMaxCols) * m.cfg.vocab);
+    b->best = a.take<unsigned long long>(kMaxCols);
+    b->arg = a.take<int>(kMaxCols);
+    for (Layer& L : *layers) {
+        if (L.linear) {
+            L.conv_state = a.take<float>(3 * kConvC);
+            L.gdn_state = a.take<float>(static_cast<uint64_t>(kHv) * kDk * kDk);
+        } else {
+            L.kc = a.take<__half>(static_cast<uint64_t>(max_seq) * kHkv * kHd);
+            L.vc = a.take<__half>(static_cast<uint64_t>(max_seq) * kHkv * kHd);
+        }
+    }
+}
+
+uint64_t buffer_bytes(const Model& m, int tc, int max_seq) {
+    Arena a;
+    Bufs b{};
+    std::vector<Layer> layers = m.layers;
+    carve(a, m, tc, max_seq, &b, &layers);
+    return align256(a.off);
+}
+
+// ------------------------------------------------------------------------------------------------
+// GEMV dispatch: weight code x column tile NC (1..16)
+// ------------------------------------------------------------------------------------------------
+
+using LlFn = void (*)(const uint8_t*, const int8_t*, const float*, float*, int, int, int, int, cudaStream_t);
+using FFn = void (*)(const uint8_t*, const float*, float*, int, int, int, int, cudaStream_t);
+
+template <int code, int NC>
+void ll_launch(const uint8_t* W, const int8_t* xq, const float* xd, float* y, int ystride, int rows, int K, int ncols,
+               cudaStream_t s) {
+    const int per_block = 4 * akd::qgemv_ll_rows_per_warp(code);
+    const dim3 grid((rows + per_block - 1) / per_block, (ncols + NC - 1) / NC);
+    k_gemv_ll<code, NC><<<grid, 128, 0, s>>>(W, xq, xd, y, ystride, rows, K, ncols);
+}
+
+template <int code, int NC>
+void f_launch(const uint8_t* W, const float* x, float* y, int ystride, int rows, int K, int ncols, cudaStream_t s) {
+    const dim3 grid((rows + 3) / 4, (ncols + NC - 1) / NC);
+    k_fgemv<code, NC><<<grid, 128, 0, s>>>(W, x, y, ystride, rows, K, ncols);
+}
+
+template <int code>
+const std::array<LlFn, kMaxCols>& ll_table() {
+    static const std::array<LlFn, kMaxCols> t = {
+        &ll_launch<code, 1>,  &ll_launch<code, 2>,  &ll_launch<code, 3>,  &ll_launch<code, 4>,
+        &ll_launch<code, 5>,  &ll_launch<code, 6>,  &ll_launch<code, 7>,  &ll_launch<code, 8>,
+        &ll_launch<code, 9>,  &ll_launch<code, 10>, &ll_launch<code, 11>, &ll_launch<code, 12>,
+        &ll_launch<code, 13>, &ll_launch<code, 14>, &ll_launch<code, 15>, &ll_launch<code, 16>,
+    };
+    return t;
+}
+
+template <int code>
+const std::array<FFn, kMaxCols>& f_table() {
+    static const std::array<FFn, kMaxCols> t = {
+        &f_launch<code, 1>,  &f_launch<code, 2>,  &f_launch<code, 3>,  &f_launch<code, 4>,
+        &f_launch<code, 5>,  &f_launch<code, 6>,  &f_launch<code, 7>,  &f_launch<code, 8>,
+        &f_launch<code, 9>,  &f_launch<code, 10>, &f_launch<code, 11>, &f_launch<code, 12>,
+        &f_launch<code, 13>, &f_launch<code, 14>, &f_launch<code, 15>, &f_launch<code, 16>,
+    };
+    return t;
+}
+
+const std::array<LlFn, kMaxCols>* ll_fns(int code) {
+    switch (code) {
+        case akd::kQtQ8_0: return &ll_table<akd::kQtQ8_0>();
+        case akd::kQtQ4_K: return &ll_table<akd::kQtQ4_K>();
+        case akd::kQtQ5_K: return &ll_table<akd::kQtQ5_K>();
+        case akd::kQtQ6_K: return &ll_table<akd::kQtQ6_K>();
+        case akd::kQtIQ4_XS: return &ll_table<akd::kQtIQ4_XS>();
+        default: return nullptr;
+    }
+}
+
+const std::array<FFn, kMaxCols>& f_fns() { return f_table<akd::kQtF32>(); }
+
+// ------------------------------------------------------------------------------------------------
+// Pinned host memory: token_embd in chunks (halving on failure), staging buffers
+// ------------------------------------------------------------------------------------------------
+
+struct PinnedRows {
+    std::vector<uint8_t*> chunks;
+    uint64_t rows_per_chunk = 0;
+    uint64_t bytes = 0;
+    const uint8_t* row(int tok) const {
+        return chunks[tok / rows_per_chunk] + (tok % rows_per_chunk) * static_cast<uint64_t>(kRowBytes);
+    }
+    void release() {
+        for (uint8_t* c : chunks) cudaFreeHost(c);
+        chunks.clear();
+    }
+};
+
+// Pins `rows` rows of kRowBytes: one allocation if the driver grants it, else chunks halving down to 1 MiB, then
+// TORSION_ERR_OOM naming the sizes.
+ak_status pin_rows(uint64_t rows, PinnedRows* p) {
+    const uint64_t total = rows * kRowBytes;
+    uint64_t chunk_rows = rows;
+    const uint64_t min_rows = (1ull << 20) / kRowBytes;
+    while (true) {
+        bool ok = true;
+        for (uint64_t r = 0; r < rows; r += chunk_rows) {
+            const uint64_t n = std::min(chunk_rows, rows - r);
+            void* q = nullptr;
+            if (cudaHostAlloc(&q, n * kRowBytes, cudaHostAllocDefault) != cudaSuccess) {
+                cudaGetLastError();
+                ok = false;
+                break;
+            }
+            p->chunks.push_back(static_cast<uint8_t*>(q));
+        }
+        if (ok) {
+            p->rows_per_chunk = chunk_rows;
+            p->bytes = total;
+            return AK_OK;
+        }
+        p->release();
+        if (chunk_rows <= min_rows) {
+            return torsion_fail(TORSION_ERR_OOM,
+                                "qwen4exp: cannot pin %.1f MiB of host memory for token_embd (refused down to %.1f MiB "
+                                "chunks)",
+                                total / kMiB, chunk_rows * static_cast<double>(kRowBytes) / kMiB);
+        }
+        chunk_rows = std::max(min_rows, chunk_rows / 2);
+    }
+}
+
+ak_status pin(uint64_t bytes, const char* what, void** out) {
+    if (cudaHostAlloc(out, bytes, cudaHostAllocDefault) != cudaSuccess) {
+        cudaGetLastError();
+        *out = nullptr;
+        return torsion_fail(TORSION_ERR_OOM, "qwen4exp: cannot pin %.1f MiB of host memory for %s", bytes / kMiB, what);
+    }
+    return AK_OK;
+}
+
+// ------------------------------------------------------------------------------------------------
+// The engine
+// ------------------------------------------------------------------------------------------------
+
+std::atomic<bool> g_live{false};  // one instance per process (engine.h)
+
+struct Q4Engine {
+    Model m;
+    torsion_host_io io{};
+    int dev = 0;
+    int max_seq = 0;
+    int tc = 0;        // buffer columns: max(pf_cols, kMaxCols)
+    int pf_cols = 0;
+    int gemv_nc = 0;
+    uint64_t vram = 0;
+    cudaStream_t stream = nullptr;
+    uint8_t* wblob = nullptr;
+    char* arena = nullptr;
+    Bufs b{};
+    PinnedRows embd;
+    uint8_t* h_rows = nullptr;           // pinned [tc][kRowBytes]
+    int* h_ids = nullptr;                // pinned [tc][8]
+    int* h_idx = nullptr;                // pinned [tc * 8 * 2]
+    uint8_t* h_estage[2] = {nullptr, nullptr};
+    cudaEvent_t ev_stage[2] = {nullptr, nullptr};
+    uint64_t eset = 0;                   // bytes of one expert's gate + up + down slot
+    int p = 0;                           // committed positions
+    bool ready = false;
+    // expert statistics (all file tier until Task 8)
+    uint64_t hits_file = 0, bytes_file = 0;
+    double stall_ms = 0;
+    std::vector<uint64_t> layer_hits;
+};
+
+Q4Engine* E(torsion_engine* e) { return reinterpret_cast<Q4Engine*>(e); }
+
+ak_status read_at(const Q4Engine& e, int file, uint64_t off, uint64_t len, void* dst) {
+    const torsion_status st = e.io.read_at(e.io.ctx, file, off, len, dst);
+    if (st != TORSION_OK) {
+        return torsion_fail(st, "qwen4exp: reading %llu bytes at %llu of shard %d failed",
+                            static_cast<unsigned long long>(len), static_cast<unsigned long long>(off), file);
+    }
+    return AK_OK;
+}
+
+void destroy_engine(Q4Engine* e) {
+    if (!e) return;
+    cudaSetDevice(e->dev);
+    if (e->stream) cudaStreamSynchronize(e->stream);
+    for (cudaEvent_t& ev : e->ev_stage) {
+        if (ev) cudaEventDestroy(ev);
+    }
+    if (e->stream) cudaStreamDestroy(e->stream);
+    if (e->wblob) cudaFree(e->wblob);
+    if (e->arena) cudaFree(e->arena);
+    e->embd.release();
+    for (void* p : {static_cast<void*>(e->h_rows), static_cast<void*>(e->h_ids), static_cast<void*>(e->h_idx),
+                    static_cast<void*>(e->h_estage[0]), static_cast<void*>(e->h_estage[1])}) {
+        if (p) cudaFreeHost(p);
+    }
+    delete e;
+}
+
+// Dense weights: read through the host I/O into two pinned staging buffers, copied to the blob as they fill.
+ak_status load_weights(Q4Engine* e, const WeightPlan& wp) {
+    void* stage[2] = {nullptr, nullptr};
+    cudaEvent_t ev[2] = {nullptr, nullptr};
+    ak_status st = pin(kLoadChunk, "weight staging", &stage[0]);
+    if (st == AK_OK) st = pin(kLoadChunk, "weight staging", &stage[1]);
+    for (cudaEvent_t& x : ev) {
+        if (st == AK_OK) st = ck(cudaEventCreateWithFlags(&x, cudaEventDisableTiming));
+    }
+    int k = 0;
+    for (const auto& [t, mat] : wp.list) {
+        if (st != AK_OK) break;
+        const uint64_t bytes = tensor_bytes(*t);
+        for (uint64_t o = 0; o < bytes && st == AK_OK; o += kLoadChunk) {
+            const uint64_t n = std::min<uint64_t>(kLoadChunk, bytes - o);
+            st = ck(cudaEventSynchronize(ev[k]));
+            if (st == AK_OK) st = read_at(*e, t->file, t->offset + o, n, stage[k]);
+            if (st == AK_OK) st = ck(cudaMemcpyAsync(e->wblob + mat->off + o, stage[k], n, cudaMemcpyHostToDevice, e->stream));
+            if (st == AK_OK) st = ck(cudaEventRecord(ev[k], e->stream));
+            k ^= 1;
+        }
+    }
+    if (st == AK_OK) st = ck(cudaStreamSynchronize(e->stream));
+    cudaStreamSynchronize(e->stream);
+    for (cudaEvent_t x : ev) {
+        if (x) cudaEventDestroy(x);
+    }
+    for (void* s : stage) {
+        if (s) cudaFreeHost(s);
+    }
+    return st;
+}
+
+ak_status load_embd(Q4Engine* e) {
+    const uint64_t rows = e->m.cfg.vocab;
+    TRY(pin_rows(rows, &e->embd));
+    for (uint64_t r = 0; r < rows; r += e->embd.rows_per_chunk) {
+        const uint64_t n = std::min(e->embd.rows_per_chunk, rows - r);
+        uint8_t* dst = e->embd.chunks[r / e->embd.rows_per_chunk];
+        for (uint64_t o = 0; o < n * kRowBytes; o += kLoadChunk) {
+            const uint64_t len = std::min<uint64_t>(kLoadChunk, n * kRowBytes - o);
+            TRY(read_at(*e, e->m.embd_file, e->m.embd_offset + r * kRowBytes + o, len, dst + o));
+        }
+    }
+    return AK_OK;
+}
+
+// ---- Passes
+
+ak_status gemv(const Q4Engine& e, const Mat& m, const int8_t* xq, const float* xd, float* y, int ystride, int ncols) {
+    const std::array<LlFn, kMaxCols>* t = ll_fns(m.code);
+    if (!t) return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no q8_1 GEMV for weight code %d", m.code);
+    (*t)[e.gemv_nc - 1](m.w, xq, xd, y, ystride, m.rows, m.K, ncols, e.stream);
+    return AK_OK;
+}
+
+void fgemv(const Q4Engine& e, const Mat& m, const float* x, float* y, int ystride, int ncols) {
+    f_fns()[e.gemv_nc - 1](m.w, x, y, ystride, m.rows, m.K, ncols, e.stream);
+}
+
+const float* fp(const Mat& m) { return reinterpret_cast<const float*>(m.w); }
+
+// hc_mix (facts §3.2) on T columns of R: cur (f32 + q8_1) and, for a trunk module, inj.
+ak_status hc_mix(const Q4Engine& e, const float* R, const Mat& norm, const Mat& di, const Mat& up, bool head, int T) {
+    const Bufs& b = e.b;
+    cudaStream_t s = e.stream;
+    k_hc_norm<<<dim3(kHc, T), 256, 0, s>>>(R, fp(norm), b.xn, b.xq, b.xd, e.m.cfg.eps);
+    TRY(gemv(e, di, b.xq, b.xd, b.y, di.rows, T));
+    k_hc_lo<<<T, 256, 0, s>>>(b.y, di.rows, b.loq, b.lod, head ? nullptr : b.inj);
+    TRY(gemv(e, up, b.loq, b.lod, b.g, kDH, T));
+    if (head) {
+        k_hc_pre<false><<<dim3(kD / 256, T), 256, 0, s>>>(b.xn, b.g, b.cur, b.cq, b.cd);
+    } else {
+        k_hc_pre<true><<<dim3(kD / 256, T), 256, 0, s>>>(b.xn, b.g, b.cur, b.cq, b.cd);
+    }
+    return AK_OK;
+}
+
+ak_status gdn_block(const Q4Engine& e, const Layer& L, int T) {
+    const Bufs& b = e.b;
+    cudaStream_t s = e.stream;
+    TRY(gemv(e, L.qkvz, b.cq, b.cd, b.qkvz, kQkvz, T));
+    TRY(gemv(e, L.ba, b.cq, b.cd, b.ba, 2 * kHv, T));
+    k_gdn_conv<<<kConvC / 128, 128, 0, s>>>(b.qkvz, kQkvz, L.conv_state, fp(L.conv_w), b.conv, T);
+    k_gdn<<<dim3(kHv, kDk / kGdnRows), 256, 0, s>>>(b.conv, b.ba, fp(L.dt_bias), fp(L.ssm_a), L.gdn_state, b.o, T,
+                                                     e.m.cfg.eps / static_cast<float>(kDk),
+                                                     1.0f / std::sqrt(static_cast<float>(kDk)));
+    k_gdn_gated_norm<<<dim3(kHv, T), 128, 0, s>>>(b.o, b.qkvz, fp(L.ssm_norm), b.oq, b.od, e.m.cfg.eps);
+    return gemv(e, L.ssm_out, b.oq, b.od, b.blk, kD, T);
+}
+
+ak_status attn_block(const Q4Engine& e, const Layer& L, int T, int pos0) {
+    const Bufs& b = e.b;
+    cudaStream_t s = e.stream;
+    float* qg = b.g;  // free once the mix is done
+    float* kin = b.qkvz;
+    float* vin = b.qkvz + static_cast<size_t>(T) * kHkv * kHd;
+    float* qf = b.o;
+    float* ya = b.conv;
+    TRY(gemv(e, L.q, b.cq, b.cd, qg, kHq * 2 * kHd, T));
+    TRY(gemv(e, L.k, b.cq, b.cd, kin, kHkv * kHd, T));
+    TRY(gemv(e, L.v, b.cq, b.cd, vin, kHkv * kHd, T));
+    k_attn_prep<<<dim3((kHq + kHkv + 7) / 8, T), 256, 0, s>>>(qg, kin, vin, fp(L.q_norm), fp(L.k_norm), qf, L.kc, L.vc,
+                                                              pos0, e.m.cfg.eps, e.m.cfg.theta_scale);
+    k_attn<<<dim3(kHq / kAttnNr, T), 256, 0, s>>>(qf, L.kc, L.vc, qg, ya, pos0);
+    const size_t n = static_cast<size_t>(T) * kHq * kHd;
+    k_quant<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(ya, b.oq, b.od, n);
+    return gemv(e, L.o, b.oq, b.od, b.blk, kD, T);
+}
+
+// MoE + shared expert (facts §3.9), temporary path: the selected experts of this layer are read through the host
+// I/O into pinned staging (kExpGroup experts per buffer, two buffers so reading overlaps the GPU) and computed with
+// the GEMVs, each expert over the columns that selected it.
+ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
+    const Bufs& b = e.b;
+    cudaStream_t s = e.stream;
+    fgemv(e, L.router, b.cur, b.rlog, kNExp, T);
+    k_router<<<T, 32, 0, s>>>(b.rlog, b.ids, b.wts);
+    TRY(ck(cudaMemcpyAsync(e.h_ids, b.ids, sizeof(int) * T * kNUsed, cudaMemcpyDeviceToHost, s)));
+    // Shared expert while the ids travel.
+    fgemv(e, L.sh_gate_inp, b.cur, b.sg, 1, T);
+    TRY(gemv(e, L.sh_gate, b.cq, b.cd, b.gs, kFf, T));
+    TRY(gemv(e, L.sh_up, b.cq, b.cd, b.us, kFf, T));
+    k_swiglu<<<dim3(kFf / 256, T), 256, 0, s>>>(b.gs, b.us, b.swq, b.swd, kFf);
+    TRY(gemv(e, L.sh_down, b.swq, b.swd, b.sh, kD, T));
+    TRY(ck(cudaStreamSynchronize(s)));
+
+    // Columns per expert, experts in ascending id order.
+    std::array<int, kNExp> count{};
+    for (int i = 0; i < T * kNUsed; ++i) {
+        const int ex = e.h_ids[i];
+        if (ex < 0 || ex >= kNExp) return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: router chose expert %d", ex);
+        ++count[ex];
+    }
+    std::array<int, kNExp + 1> start{};
+    for (int x = 0; x < kNExp; ++x) start[x + 1] = start[x] + count[x];
+    const int n_sel = T * kNUsed;
+    std::array<int, kNExp> fill = {};
+    for (int i = 0; i < n_sel; ++i) {
+        const int ex = e.h_ids[i];
+        const int at = start[ex] + fill[ex]++;
+        e.h_idx[at] = i / kNUsed;  // column
+        e.h_idx[n_sel + at] = i;   // slot in ybuf: column * 8 + k
+    }
+    TRY(ck(cudaMemcpyAsync(b.idx, e.h_idx, sizeof(int) * 2 * n_sel, cudaMemcpyHostToDevice, s)));
+    std::vector<int> used;
+    for (int x = 0; x < kNExp; ++x) {
+        if (count[x]) used.push_back(x);
+    }
+    const uint64_t og = 0, ou = align256(L.e_gate.slice), od = ou + align256(L.e_up.slice);
+    int buf = 0;
+    for (size_t g0 = 0; g0 < used.size(); g0 += kExpGroup) {
+        const size_t g1 = std::min(used.size(), g0 + kExpGroup);
+        TRY(ck(cudaEventSynchronize(e.ev_stage[buf])));
+        const auto t0 = std::chrono::steady_clock::now();
+        for (size_t j = g0; j < g1; ++j) {
+            const int x = used[j];
+            uint8_t* dst = e.h_estage[buf] + (j - g0) * e.eset;
+            TRY(read_at(e, L.e_gate.file, L.e_gate.offset + x * L.e_gate.slice, L.e_gate.slice, dst + og));
+            TRY(read_at(e, L.e_up.file, L.e_up.offset + x * L.e_up.slice, L.e_up.slice, dst + ou));
+            TRY(read_at(e, L.e_down.file, L.e_down.offset + x * L.e_down.slice, L.e_down.slice, dst + od));
+            e.bytes_file += L.e_gate.slice + L.e_up.slice + L.e_down.slice;
+        }
+        e.stall_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        e.hits_file += g1 - g0;
+        e.layer_hits[static_cast<size_t>(layer) * 3 + TORSION_TIER_FILE] += g1 - g0;
+        TRY(ck(cudaMemcpyAsync(b.estage[buf], e.h_estage[buf], (g1 - g0) * e.eset, cudaMemcpyHostToDevice, s)));
+        TRY(ck(cudaEventRecord(e.ev_stage[buf], s)));
+        for (size_t j = g0; j < g1; ++j) {
+            const int x = used[j];
+            const int n = count[x];
+            const uint8_t* w = b.estage[buf] + (j - g0) * e.eset;
+            const Mat gate{w + og, L.e_gate.code, L.e_gate.rows, L.e_gate.K, 0};
+            const Mat up{w + ou, L.e_up.code, L.e_up.rows, L.e_up.K, 0};
+            const Mat down{w + od, L.e_down.code, L.e_down.rows, L.e_down.K, 0};
+            k_gather_q8<<<n, 256, 0, s>>>(b.cq, b.cd, b.idx + start[x], b.xgq, b.xgd, kD);
+            TRY(gemv(e, gate, b.xgq, b.xgd, b.eg, kFf, n));
+            TRY(gemv(e, up, b.xgq, b.xgd, b.eu, kFf, n));
+            k_swiglu<<<dim3(kFf / 256, n), 256, 0, s>>>(b.eg, b.eu, b.esq, b.esd, kFf);
+            TRY(gemv(e, down, b.esq, b.esd, b.edn, kD, n));
+            k_scatter<<<n, 256, 0, s>>>(b.edn, b.idx + n_sel + start[x], b.ybuf);
+        }
+        buf ^= 1;
+    }
+    k_moe_reduce<<<dim3(kD / 256, T), 256, 0, s>>>(b.ybuf, b.wts, b.sh, b.sg, b.blk);
+    return AK_OK;
+}
+
+// T columns at positions pos0.. through the trunk; the output head on the last `n_out` columns (logits[0..n_out)).
+ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out) {
+    const Bufs& b = e.b;
+    cudaStream_t s = e.stream;
+    // §3.1: token_embd rows (pinned host) -> four streams.
+    for (int c = 0; c < T; ++c) std::memcpy(e.h_rows + static_cast<size_t>(c) * kRowBytes, e.embd.row(tokens[c]), kRowBytes);
+    TRY(ck(cudaMemcpyAsync(b.rows, e.h_rows, static_cast<size_t>(T) * kRowBytes, cudaMemcpyHostToDevice, s)));
+    k_embed<<<T, 256, 0, s>>>(b.rows, kRowBytes, b.R);
+    for (int l = 0; l < e.m.cfg.n_layers; ++l) {
+        const Layer& L = e.m.layers[l];
+        TRY(hc_mix(e, b.R, L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up, false, T));
+        if (L.linear) {
+            TRY(gdn_block(e, L, T));
+        } else {
+            TRY(attn_block(e, L, T, pos0));
+        }
+        k_hc_post<<<dim3(kDH / 256, T), 256, 0, s>>>(b.R, b.blk, b.inj);
+        TRY(hc_mix(e, b.R, L.hc_ffn_norm, L.hc_ffn_di, L.hc_ffn_up, false, T));
+        TRY(moe_block(e, L, l, T));
+        k_hc_post<<<dim3(kDH / 256, T), 256, 0, s>>>(b.R, b.blk, b.inj);
+    }
+    TRY(ck(cudaGetLastError()));
+    if (n_out > 0) {  // §3.5: output head mixer, LM head, argmax
+        const float* Rl = b.R + static_cast<size_t>(T - n_out) * kDH;
+        TRY(hc_mix(e, Rl, e.m.out_hc_norm, e.m.out_hc_down, e.m.out_hc_up, true, n_out));
+        TRY(gemv(e, e.m.output, b.cq, b.cd, b.logits, e.m.cfg.vocab, n_out));
+        k_argmax<<<dim3((e.m.cfg.vocab + 4095) / 4096, n_out), 256, 0, s>>>(b.logits, e.m.cfg.vocab, b.best);
+        k_argmax_final<<<1, 32, 0, s>>>(b.best, b.arg, n_out);
+    }
+    return ck(cudaGetLastError());
+}
+
+ak_status reset_state(Q4Engine& e) {
+    for (const Layer& L : e.m.layers) {
+        if (!L.linear) continue;
+        TRY(ck(cudaMemsetAsync(L.conv_state, 0, sizeof(float) * 3 * kConvC, e.stream)));
+        TRY(ck(cudaMemsetAsync(L.gdn_state, 0, sizeof(float) * kHv * kDk * kDk, e.stream)));
+    }
+    return AK_OK;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Engine ABI
+// ------------------------------------------------------------------------------------------------
+
+struct Plan {
+    Header h;
+    Model m;
+    WeightPlan wp;
+    uint64_t buffers = 0;
+    uint64_t total = 0;
+};
+
+torsion_status plan(const char* gguf, int32_t max_seq, const std::array<int32_t, kTCount>& t,
+                    const torsion_placement* placement, Plan* pl) {
+    if (max_seq < kMaxCols) return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: max_seq %d is below %d", max_seq, kMaxCols);
+    TRY(parse_all(gguf, placement, &pl->h));
+    TRY(describe(pl->h, &pl->m, &pl->wp));
+    pl->buffers = buffer_bytes(pl->m, std::max<int>(t[kTPfCols], kMaxCols), max_seq);
+    pl->total = pl->wp.bytes + pl->buffers + kReserve;
+    return TORSION_OK;
+}
+
+torsion_status q_vram_bytes(const char* gguf, int32_t max_seq, const int32_t* tunables,
+                            const torsion_placement* placement, uint64_t* out) {
+    return torsion_guard([&]() -> torsion_status {
+        if (!gguf || !out) return torsion_fail(TORSION_ERR_INVALID, "vram_bytes: NULL argument");
+        *out = 0;
+        std::array<int32_t, kTCount> t{};
+        TRY(read_tunables(tunables, &t));
+        Plan pl;
+        TRY(plan(gguf, max_seq, t, placement, &pl));
+        *out = pl.total;
+        return TORSION_OK;
+    });
+}
+
+torsion_status init_device(int* dev, size_t* free_b, size_t* total_b) {
+    int n = 0;
+    const cudaError_t err = cudaGetDeviceCount(&n);
+    if (err != cudaSuccess || n < 1) {
+        cudaGetLastError();
+        return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: no CUDA device (%s)",
+                            err != cudaSuccess ? cudaGetErrorString(err) : "none found");
+    }
+    *dev = 0;
+    if (ck(cudaSetDevice(*dev)) != AK_OK || ck(cudaFree(nullptr)) != AK_OK) return TORSION_ERR_DEVICE;
+    int major = 0, minor = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, *dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, *dev);
+    if (major * 10 + minor < 80) {
+        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: needs compute capability 8.0 or newer; device %d is %d.%d",
+                            *dev, major, minor);
+    }
+    return ck(cudaMemGetInfo(free_b, total_b)) == AK_OK ? TORSION_OK : TORSION_ERR_DEVICE;
+}
+
+// Checks that the device code was built with --use_fast_math (CMake's per-source flag); without it the arithmetic is
+// not llama.cpp's.
+torsion_status check_fast_math(cudaStream_t s) {
+    int* d = nullptr;
+    int ok = 0;
+    if (ck(cudaMalloc(&d, sizeof(int))) != AK_OK) return TORSION_ERR_DEVICE;
+    k_fast_math_probe<<<1, 1, 0, s>>>(d);
+    ak_status st = ck(cudaGetLastError());
+    if (st == AK_OK) st = ck(cudaMemcpyAsync(&ok, d, sizeof(int), cudaMemcpyDeviceToHost, s));
+    if (st == AK_OK) st = ck(cudaStreamSynchronize(s));
+    cudaFree(d);
+    if (st != AK_OK) return st;
+    if (!ok) return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: the plugin was built without --use_fast_math");
+    return TORSION_OK;
+}
+
+torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tunables,
+                           const torsion_placement* placement, const torsion_host_io* io, torsion_engine** out,
+                           torsion_model_info* info) {
+    std::array<int32_t, kTCount> t{};
+    TRY(read_tunables(tunables, &t));
+    if (!io || !io->read_at) {
+        return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: create needs the host I/O (it reads the model through it)");
+    }
+    if (!placement || placement->n_files < 1) {
+        return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: create needs a placement naming every shard");
+    }
+    std::unique_ptr<Plan> pl(new Plan());
+    TRY(plan(gguf, max_seq, t, placement, pl.get()));
+    TRY(check_inside(pl->h));
+    int dev = 0;
+    size_t free_b = 0, total_b = 0;
+    TRY(init_device(&dev, &free_b, &total_b));
+    if (pl->total > free_b) {
+        return torsion_fail(TORSION_ERR_OOM,
+                            "qwen4exp: needs %.0f MiB of VRAM (dense weights %.0f MiB, buffers and caches %.0f MiB for "
+                            "max_seq %d and pf_cols %d), but only %.0f MiB of %.0f MiB are free",
+                            pl->total / kMiB, pl->wp.bytes / kMiB, pl->buffers / kMiB, max_seq, t[kTPfCols],
+                            free_b / kMiB, total_b / kMiB);
+    }
+    std::unique_ptr<Q4Engine, void (*)(Q4Engine*)> e(new Q4Engine(), destroy_engine);
+    e->m = pl->m;
+    e->io = *io;
+    e->dev = dev;
+    e->max_seq = max_seq;
+    e->pf_cols = t[kTPfCols];
+    e->gemv_nc = t[kTGemvCols];
+    e->tc = std::max(e->pf_cols, kMaxCols);
+    e->vram = pl->total;
+    e->layer_hits.assign(static_cast<size_t>(e->m.cfg.n_layers) * 3, 0);
+    TRY(ck(cudaStreamCreateWithFlags(&e->stream, cudaStreamNonBlocking)));
+    TRY(check_fast_math(e->stream));
+    for (cudaEvent_t& ev : e->ev_stage) TRY(ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming)));
+    // Weights: Mats point into the blob (describe fills their offsets directly into e->m).
+    TRY(ck(cudaMalloc(&e->wblob, pl->wp.bytes)));
+    WeightPlan wp;
+    TRY(describe(pl->h, &e->m, &wp));
+    TRY(load_weights(e.get(), wp));
+    auto bind = [&](Mat& mm) { mm.w = e->wblob + mm.off; };
+    for (Layer& L : e->m.layers) {
+        for (Mat* mm : {&L.hc_attn_norm, &L.hc_attn_di, &L.hc_attn_up, &L.hc_ffn_norm, &L.hc_ffn_di, &L.hc_ffn_up,
+                        &L.qkvz, &L.ba, &L.conv_w, &L.dt_bias, &L.ssm_a, &L.ssm_norm, &L.ssm_out, &L.q, &L.k, &L.v,
+                        &L.o, &L.q_norm, &L.k_norm, &L.router, &L.sh_gate_inp, &L.sh_gate, &L.sh_up, &L.sh_down}) {
+            if (mm->code >= 0) bind(*mm);
+        }
+    }
+    for (Mat* mm : {&e->m.out_hc_norm, &e->m.out_hc_down, &e->m.out_hc_up, &e->m.output}) bind(*mm);
+    // Buffers, caches, states.
+    const uint64_t bb = buffer_bytes(e->m, e->tc, max_seq);
+    TRY(ck(cudaMalloc(&e->arena, bb)));
+    Arena a{e->arena, 0};
+    carve(a, e->m, e->tc, max_seq, &e->b, &e->m.layers);
+    TRY(ck(cudaMemsetAsync(e->b.best, 0, sizeof(unsigned long long) * kMaxCols, e->stream)));
+    // Pinned host memory.
+    TRY(load_embd(e.get()));
+    e->eset = expert_set_bytes(e->m);
+    void* q = nullptr;
+    TRY(pin(static_cast<uint64_t>(e->tc) * kRowBytes, "embedding rows", &q));
+    e->h_rows = static_cast<uint8_t*>(q);
+    TRY(pin(sizeof(int) * e->tc * kNUsed, "router ids", &q));
+    e->h_ids = static_cast<int*>(q);
+    TRY(pin(sizeof(int) * e->tc * kNUsed * 2, "expert columns", &q));
+    e->h_idx = static_cast<int*>(q);
+    for (uint8_t*& hs : e->h_estage) {
+        TRY(pin(e->eset * kExpGroup, "expert staging", &q));
+        hs = static_cast<uint8_t*>(q);
+    }
+    TRY(ck(cudaStreamSynchronize(e->stream)));
+    info->vocab = e->m.cfg.vocab;
+    info->n_layers = e->m.cfg.n_layers;
+    info->d_model = kD;
+    info->max_seq = max_seq;
+    info->has_mtp = 0;  // ruling M3-R4: greedy only
+    info->max_cols = kMaxCols;
+    info->n_snapshot_slots = 0;
+    info->vram_bytes = e->vram;
+    *out = reinterpret_cast<torsion_engine*>(e.release());
+    return TORSION_OK;
+}
+
+torsion_status q_create(const char* gguf, int32_t max_seq, const int32_t* tunables, const torsion_placement* placement,
+                        const torsion_host_io* io, torsion_engine** out, torsion_model_info* info) {
+    return torsion_guard([&]() -> torsion_status {
+        if (!gguf || !out || !info) return torsion_fail(TORSION_ERR_INVALID, "create: NULL argument");
+        *out = nullptr;
+        bool expect = false;
+        if (!g_live.compare_exchange_strong(expect, true)) {
+            return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: one instance per process; destroy the live one first");
+        }
+        const torsion_status st = create_impl(gguf, max_seq, tunables, placement, io, out, info);
+        if (st != TORSION_OK) g_live = false;
+        return st;
+    });
+}
+
+void q_destroy(torsion_engine* e) {
+    if (!e) return;
+    destroy_engine(E(e));
+    g_live = false;
+}
+
+torsion_status use_device(const Q4Engine& e) {
+    const cudaError_t err = cudaSetDevice(e.dev);
+    if (err != cudaSuccess) return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: cudaSetDevice: %s", cudaGetErrorString(err));
+    return TORSION_OK;
+}
+
+torsion_status check_tokens(const Q4Engine& e, const int32_t* tokens, int32_t n, const char* fn) {
+    for (int32_t i = 0; i < n; ++i) {
+        if (tokens[i] < 0 || tokens[i] >= e.m.cfg.vocab) {
+            return torsion_fail(TORSION_ERR_INVALID, "%s: token %d at %d outside the vocabulary", fn, tokens[i], i);
+        }
+    }
+    return TORSION_OK;
+}
+
+torsion_status q_prefill(torsion_engine* eng, const int32_t* tokens, int32_t n, int32_t start, const torsion_snap*,
+                         int32_t n_snaps, int32_t* first, float* last_logits) {
+    return torsion_guard([&]() -> torsion_status {
+        if (!eng || !tokens || !first) return torsion_fail(TORSION_ERR_INVALID, "prefill: NULL argument");
+        Q4Engine& e = *E(eng);
+        if (n < 1 || n > e.max_seq) return torsion_fail(TORSION_ERR_INVALID, "prefill: n %d outside 1..%d", n, e.max_seq);
+        if (start != 0) {
+            return torsion_fail(TORSION_ERR_INVALID, "prefill: start %d, but qwen4exp has no snapshot slots", start);
+        }
+        if (n_snaps != 0) return torsion_fail(TORSION_ERR_INVALID, "prefill: qwen4exp has no snapshot slots");
+        TRY(check_tokens(e, tokens, n, "prefill"));
+        TRY(use_device(e));
+        e.ready = false;
+        e.p = 0;
+        ak_status st = reset_state(e);
+        for (int c0 = 0; c0 < n && st == AK_OK; c0 += e.pf_cols) {
+            const int T = std::min(e.pf_cols, n - c0);
+            st = pass(e, tokens + c0, T, c0, c0 + T == n ? 1 : 0);
+        }
+        int32_t f0 = 0;
+        if (st == AK_OK) st = ck(cudaMemcpyAsync(&f0, e.b.arg, sizeof(int32_t), cudaMemcpyDeviceToHost, e.stream));
+        if (st == AK_OK && last_logits) {
+            st = ck(cudaMemcpyAsync(last_logits, e.b.logits, sizeof(float) * e.m.cfg.vocab, cudaMemcpyDeviceToHost,
+                                    e.stream));
+        }
+        if (st == AK_OK) st = ck(cudaStreamSynchronize(e.stream));
+        if (st != AK_OK) return st;
+        e.p = n;
+        e.ready = true;
+        *first = f0;
+        return TORSION_OK;
+    });
+}
+
+torsion_status q_forward(torsion_engine* eng, const int32_t* tokens, int32_t n, int32_t pos, int32_t* argmax) {
+    return torsion_guard([&]() -> torsion_status {
+        if (!eng || !tokens || !argmax) return torsion_fail(TORSION_ERR_INVALID, "forward: NULL argument");
+        Q4Engine& e = *E(eng);
+        if (!e.ready) return torsion_fail(TORSION_ERR_INVALID, "forward: no sequence (call prefill)");
+        if (n < 1 || n > kMaxCols) return torsion_fail(TORSION_ERR_INVALID, "forward: n %d outside 1..%d", n, kMaxCols);
+        if (pos != e.p) {
+            return torsion_fail(TORSION_ERR_INVALID, "forward: pos %d is not the committed end %d", pos, e.p);
+        }
+        if (pos + n > e.max_seq) {
+            return torsion_fail(TORSION_ERR_INVALID, "forward: pos %d + n %d exceeds max_seq %d", pos, n, e.max_seq);
+        }
+        TRY(check_tokens(e, tokens, n, "forward"));
+        TRY(use_device(e));
+        e.ready = false;
+        ak_status st = pass(e, tokens, n, pos, n);
+        if (st == AK_OK) st = ck(cudaMemcpyAsync(argmax, e.b.arg, sizeof(int32_t) * n, cudaMemcpyDeviceToHost, e.stream));
+        if (st == AK_OK) st = ck(cudaStreamSynchronize(e.stream));
+        if (st != AK_OK) return st;
+        e.p += n;
+        e.ready = true;
+        return TORSION_OK;
+    });
+}
+
+torsion_status q_round(torsion_engine*, const torsion_round_in*, torsion_round_out*) {
+    return torsion_fail(TORSION_ERR_UNSUPPORTED, "round: qwen4exp is greedy-only (has_mtp = 0)");
+}
+
+torsion_status q_commit(torsion_engine*, int32_t) {
+    return torsion_fail(TORSION_ERR_UNSUPPORTED, "commit: qwen4exp is greedy-only (has_mtp = 0)");
+}
+
+torsion_status q_snapshot(torsion_engine*, int32_t) {
+    return torsion_fail(TORSION_ERR_UNSUPPORTED, "snapshot: qwen4exp has no snapshot slots");
+}
+
+torsion_status q_restore(torsion_engine*, int32_t) {
+    return torsion_fail(TORSION_ERR_UNSUPPORTED, "restore: qwen4exp has no snapshot slots");
+}
+
+torsion_status q_drop_slot(torsion_engine*, int32_t) {
+    return torsion_fail(TORSION_ERR_UNSUPPORTED, "drop_slot: qwen4exp has no snapshot slots");
+}
+
+torsion_status q_profile(torsion_engine* e, float* ms, int32_t* count, int32_t n_kinds) {
+    if (!e || !ms || !count || n_kinds < 0) return torsion_fail(TORSION_ERR_INVALID, "profile: bad argument");
+    for (int32_t i = 0; i < n_kinds; ++i) {
+        ms[i] = 0.0f;
+        count[i] = 0;
+    }
+    return TORSION_OK;
+}
+
+// Until the expert tiers land (Task 8) every routed expert is read from the files: all hits are TORSION_TIER_FILE.
+torsion_status q_expert_stats(torsion_engine* eng, torsion_expert_stats* st) {
+    if (!eng || !st) return torsion_fail(TORSION_ERR_INVALID, "expert_stats: NULL argument");
+    const Q4Engine& e = *E(eng);
+    for (int t = 0; t < 3; ++t) {
+        st->hits[t] = 0;
+        st->bytes_in[t] = 0;
+    }
+    st->hits[TORSION_TIER_FILE] = e.hits_file;
+    st->bytes_in[TORSION_TIER_FILE] = e.bytes_file;
+    st->stall_ms = e.stall_ms;
+    const int32_t cap = st->n_layers;
+    st->n_layers = e.m.cfg.n_layers;
+    if (st->layer_hits && cap > 0) {
+        const int32_t n = std::min(cap, e.m.cfg.n_layers);
+        std::copy(e.layer_hits.begin(), e.layer_hits.begin() + static_cast<size_t>(n) * 3, st->layer_hits);
+    }
+    return TORSION_OK;
+}
+
+const char* const kArchitectures[] = {"qwen4exp"};
+
+}  // namespace
+
+const torsion_engine_desc& torsion_qwen4exp_cuda_desc() {
+    static const torsion_engine_desc desc = {
+        "qwen4exp",   "cuda",     kArchitectures, 1,          80,        kTunables, kTCount,
+        q_vram_bytes, q_create,   q_destroy,      q_prefill,  q_forward, q_round,   q_commit,
+        q_snapshot,   q_restore,  q_drop_slot,    q_profile,  q_expert_stats,
+    };
+    return desc;
+}

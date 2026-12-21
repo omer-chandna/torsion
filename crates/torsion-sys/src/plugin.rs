@@ -202,13 +202,19 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "needs an NVIDIA GPU"]
-    fn plugin_lists_the_qwen35_engine() {
+    fn plugin_lists_the_cuda_engines() {
         let plugin = CudaPlugin::load().expect("torsion_cuda plugin loads");
         let engines: Vec<(String, String)> = plugin
             .engines()
             .iter()
             .map(|d| (d.name(), d.backend()))
             .collect();
-        assert_eq!(engines, [("qwen35".to_string(), "cuda".to_string())]);
+        assert_eq!(
+            engines,
+            [
+                ("qwen35".to_string(), "cuda".to_string()),
+                ("qwen4exp".to_string(), "cuda".to_string()),
+            ]
+        );
     }
 }

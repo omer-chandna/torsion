@@ -648,10 +648,11 @@ ak_status describe(const Header& h, Model* m, WeightPlan* wp) {
 
 enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTCount };
 
+// pf_cols 1 runs a prefill one column per pass, as token-by-token forward does (tests compare the two bitwise).
 // pin_limit_mib is a test hook: the RAM tier behaves as if the driver refused pinned memory past that many MiB
 // (0 = no limit), so the demotion of RAM-tier experts to the file tier can be tested on any machine.
 const torsion_tunable kTunables[kTCount] = {
-    {"pf_cols", 0, 16, 4096, kPfColsDefault, nullptr},
+    {"pf_cols", 0, 1, 4096, kPfColsDefault, nullptr},
     {"gemv_cols", 0, 1, kMaxCols, kGemvColsDefault, nullptr},
     {"lfu_age", 0, 0, 65536, kLfuAgeDefault, nullptr},
     {"pin_limit_mib", 0, 0, 1 << 20, 0, nullptr},

@@ -1,26 +1,26 @@
-// Qwen4 35B-A3B ("qwen4exp" GGUF architecture) on CUDA, part 1 (M3 Task 6): the dense trunk with hyper-connections,
-// Gated DeltaNet and gated attention, the output head, and a temporary MoE path. Facts: docs/specs/
-// 2026-12-18-qwen4exp-facts.md (section numbers below are its own).
+// Qwen4 35B-A3B ("qwen4exp" GGUF architecture) on CUDA: the dense trunk with hyper-connections, Gated DeltaNet,
+// gated attention, PLE n-gram injection at layer 1, MoE with VRAM slot cache / pinned RAM tier / file-tier reads,
+// and the output head. Facts: docs/specs/2026-12-18-qwen4exp-facts.md (section numbers below are its own).
 //
-// Per token column (facts §3.4): R = [x0, x0, x0, x0] (four residual streams, §3.1); per trunk layer
+// Per token column (facts §3.4): R = [x0, x0, x0, x0] (four residual streams, §3.1); at layer 1, PLE n-gram
+// embedding injection (§3.6); per trunk layer
 //   (a, inj) = hc_mix(R) (§3.2) -> GDN (§3.7) or attention (§3.8) -> R = combine(R, o, inj) (§3.3)
 //   (f, inj) = hc_mix(R) -> MoE + shared expert (§3.9) -> R = combine(R, o, inj)
 // and logits = output . hc_mix(R) with the output head's mixer (§3.5).
 //
 // Every matrix product goes through the column-batched GEMV family (ruling M3-R1): quantized weights take
-// llama.cpp-exact q8_1 activations through dp4a (qgemv.cuh *_ll), F32 weights f32 activations (fgemv). A column's
-// arithmetic does not depend on how many columns a launch carries (gemv_cols) or on prefill chunking (pf_cols). The
-// ops between the products are qwen4exp_ops.cuh, compiled with --use_fast_math to reproduce llama.cpp's arithmetic
-// (rulings PF4 / PF5; CMake sets the flag on this file only).
+// llama.cpp-exact q8_1 activations through dp4a (qgemv.cuh *_ll), F32/BF16 weights f32 activations (fgemv). A
+// column's arithmetic does not depend on how many columns a launch carries (gemv_cols), on prefill chunking
+// (pf_cols), or on which tier an expert starts in. The ops between the products are qwen4exp_ops.cuh, compiled with
+// --use_fast_math to reproduce llama.cpp's arithmetic (rulings PF4 / PF5; CMake sets the flag on this file only).
 //
-// Not yet here (later M3 tasks): the n-gram embedding (PLE, §3.6) at layer 1, the QSA indexer (attention is dense),
-// the expert VRAM / RAM tiers (the temporary MoE path reads the eight selected experts of every layer through the
-// host I/O on each pass, into pinned staging, and computes them with the same GEMVs), and the MTP layer (layer 40 is
-// not loaded; the engine is greedy-only, ruling M3-R4).
+// Not yet here: the QSA sparse attention indexer (Task 9; attention is dense) and the MTP layer (layer 40 is not
+// loaded; the engine is greedy-only, ruling M3-R4).
 //
-// Memory: dense trunk weights in VRAM (one allocation), token_embd (Q5_K, 1408 B per row) in pinned host memory with
-// one row copied per token, an fp16 KV cache for the ten attention layers, f32 GDN states. Everything is read through
-// torsion_host_io::read_at from the shards placement->files names; the model is never mapped.
+// Memory: dense trunk weights in VRAM (one allocation), expert VRAM slot cache (LFU with aging, or full preload),
+// chunked pinned RAM expert tier, token_embd (Q5_K, 1408 B per row) in pinned host memory with one row copied per
+// token, an fp16 KV cache for the ten attention layers, f32 GDN states, and a 9-token PLE conv history. Everything
+// is read through torsion_host_io::read_at from the shards placement->files names; the model is never mapped.
 
 #include "qwen4exp_ops.cuh"
 
@@ -57,9 +57,12 @@ using namespace q4x;
 constexpr int kMaxCols = 16;            // widest forward pass
 constexpr int kPfColsDefault = 2048;    // ruling M3-R1
 constexpr int kGemvColsDefault = 8;
-constexpr int kExpGroup = 16;           // experts per pinned staging buffer (temporary MoE path)
+constexpr int kLfuAgeDefault = 1024;    // lookups between LFU counter halvings (0 = no aging)
+constexpr int kExpGroup = 16;           // fallback VRAM slots when placement->vram_expert_bytes == 0
+constexpr int kFileStage = 16;          // pinned file-tier staging slots (ring)
 constexpr uint64_t kReserve = 256ull << 20;   // headroom for the CUDA runtime, as qwen35
 constexpr size_t kLoadChunk = 32ull << 20;    // pinned staging for loading dense weights
+constexpr uint64_t kRamChunkMax = 256ull << 20;  // initial chunk size for pinned RAM tier
 constexpr double kMiB = 1024.0 * 1024.0;
 constexpr int kRowBytes = 1408;               // token_embd row: Q5_K, 2048 values
 
@@ -605,11 +608,12 @@ ak_status describe(const Header& h, Model* m, WeightPlan* wp) {
 // Tunables
 // ------------------------------------------------------------------------------------------------
 
-enum { kTPfCols, kTGemvCols, kTCount };
+enum { kTPfCols, kTGemvCols, kTLfuAge, kTCount };
 
 const torsion_tunable kTunables[kTCount] = {
     {"pf_cols", 0, 16, 4096, kPfColsDefault, nullptr},
     {"gemv_cols", 0, 1, kMaxCols, kGemvColsDefault, nullptr},
+    {"lfu_age", 0, 0, 65536, kLfuAgeDefault, nullptr},
 };
 
 torsion_status read_tunables(const int32_t* in, std::array<int32_t, kTCount>* out) {
@@ -651,7 +655,7 @@ struct Bufs {
     int* idx;  // [cols | slots] of every selected expert of a layer
     int8_t *swq, *xgq, *esq;
     float *swd, *xgd, *esd;
-    uint8_t* estage[2];  // expert weights, kExpGroup experts each
+    const uint8_t** wave_ptrs;  // GPU indirection table [n_layers * kNExp]
     // embedding rows, PLE, output
     uint8_t* rows;
     uint8_t* ple_raw;
@@ -661,11 +665,19 @@ struct Bufs {
     int* arg;
 };
 
+uint64_t layer_expert_bytes(const Layer& L) {
+    return align256(L.e_gate.slice) + align256(L.e_up.slice) + align256(L.e_down.slice);
+}
+
 uint64_t expert_set_bytes(const Model& m) {  // the largest gate + up + down of one expert over the layers
     uint64_t b = 0;
-    for (const Layer& L : m.layers) {
-        b = std::max(b, align256(L.e_gate.slice) + align256(L.e_up.slice) + align256(L.e_down.slice));
-    }
+    for (const Layer& L : m.layers) b = std::max(b, layer_expert_bytes(L));
+    return b;
+}
+
+uint64_t total_expert_bytes(const Model& m) {
+    uint64_t b = 0;
+    for (const Layer& L : m.layers) b += layer_expert_bytes(L) * kNExp;
     return b;
 }
 
@@ -708,15 +720,16 @@ void carve(Arena& a, const Model& m, int tc, int max_seq, Bufs* b, std::vector<L
     b->esq = a.take<int8_t>(T * kFf);
     b->esd = a.take<float>(T * kFf / 32);
     b->edn = a.take<float>(T * kD);
-    const uint64_t eset = expert_set_bytes(m) * kExpGroup;
-    b->estage[0] = a.take<uint8_t>(eset);
-    b->estage[1] = a.take<uint8_t>(eset);
+    b->wave_ptrs = a.take<const uint8_t*>(static_cast<uint64_t>(m.cfg.n_layers) * kNExp);
     b->rows = a.take<uint8_t>(T * kRowBytes);
     b->ple_raw = a.take<uint8_t>(T * kPleHeads * m.ple_row_bytes);
-    b->ple_e = a.take<float>(T * kPleDim);
-    b->ple_val = a.take<float>(T * kD);
-    b->ple_gv = a.take<float>(T * kDH);
-    b->ple_nv = a.take<float>(T * kDH);
+    // PLE scratch runs before layer 1's hc_attn mix; alias onto disjoint scratch buffers to save ~167 MB VRAM.
+    static_assert(kDInner >= kPleDim + kD, "b->o holds ple_e and ple_val");
+    static_assert(kConvC >= kDH, "b->conv holds ple_nv");
+    b->ple_e = b->o;
+    b->ple_val = b->o ? b->o + T * kPleDim : nullptr;
+    b->ple_gv = b->xn;
+    b->ple_nv = b->conv;
     b->ple_conv_state = a.take<float>(static_cast<uint64_t>(kPleHist) * kDH);
     b->logits = a.take<float>(static_cast<uint64_t>(kMaxCols) * m.cfg.vocab);
     b->best = a.take<unsigned long long>(kMaxCols);
@@ -745,6 +758,8 @@ uint64_t buffer_bytes(const Model& m, int tc, int max_seq) {
 // ------------------------------------------------------------------------------------------------
 
 using LlFn = void (*)(const uint8_t*, const int8_t*, const float*, float*, int, int, int, int, cudaStream_t);
+using LlIndFn = void (*)(const uint8_t* const*, int, size_t, const int8_t*, const float*, float*, int, int, int, int,
+                         cudaStream_t);
 using FFn = void (*)(const uint8_t*, const float*, float*, int, int, int, int, cudaStream_t);
 
 template <int code, int NC>
@@ -753,6 +768,14 @@ void ll_launch(const uint8_t* W, const int8_t* xq, const float* xd, float* y, in
     const int per_block = 4 * akd::qgemv_ll_rows_per_warp(code);
     const dim3 grid((rows + per_block - 1) / per_block, (ncols + NC - 1) / NC);
     k_gemv_ll<code, NC><<<grid, 128, 0, s>>>(W, xq, xd, y, ystride, rows, K, ncols);
+}
+
+template <int code, int NC>
+void ll_ind_launch(const uint8_t* const* ptrs, int slot_idx, size_t mat_off, const int8_t* xq, const float* xd,
+                   float* y, int ystride, int rows, int K, int ncols, cudaStream_t s) {
+    const int per_block = 4 * akd::qgemv_ll_rows_per_warp(code);
+    const dim3 grid((rows + per_block - 1) / per_block, (ncols + NC - 1) / NC);
+    k_gemv_ll_ind<code, NC><<<grid, 128, 0, s>>>(ptrs, slot_idx, mat_off, xq, xd, y, ystride, rows, K, ncols);
 }
 
 template <int code, int NC>
@@ -768,6 +791,17 @@ const std::array<LlFn, kMaxCols>& ll_table() {
         &ll_launch<code, 5>,  &ll_launch<code, 6>,  &ll_launch<code, 7>,  &ll_launch<code, 8>,
         &ll_launch<code, 9>,  &ll_launch<code, 10>, &ll_launch<code, 11>, &ll_launch<code, 12>,
         &ll_launch<code, 13>, &ll_launch<code, 14>, &ll_launch<code, 15>, &ll_launch<code, 16>,
+    };
+    return t;
+}
+
+template <int code>
+const std::array<LlIndFn, kMaxCols>& ll_ind_table() {
+    static const std::array<LlIndFn, kMaxCols> t = {
+        &ll_ind_launch<code, 1>,  &ll_ind_launch<code, 2>,  &ll_ind_launch<code, 3>,  &ll_ind_launch<code, 4>,
+        &ll_ind_launch<code, 5>,  &ll_ind_launch<code, 6>,  &ll_ind_launch<code, 7>,  &ll_ind_launch<code, 8>,
+        &ll_ind_launch<code, 9>,  &ll_ind_launch<code, 10>, &ll_ind_launch<code, 11>, &ll_ind_launch<code, 12>,
+        &ll_ind_launch<code, 13>, &ll_ind_launch<code, 14>, &ll_ind_launch<code, 15>, &ll_ind_launch<code, 16>,
     };
     return t;
 }
@@ -790,6 +824,17 @@ const std::array<LlFn, kMaxCols>* ll_fns(int code) {
         case akd::kQtQ5_K: return &ll_table<akd::kQtQ5_K>();
         case akd::kQtQ6_K: return &ll_table<akd::kQtQ6_K>();
         case akd::kQtIQ4_XS: return &ll_table<akd::kQtIQ4_XS>();
+        default: return nullptr;
+    }
+}
+
+const std::array<LlIndFn, kMaxCols>* ll_ind_fns(int code) {
+    switch (code) {
+        case akd::kQtQ8_0: return &ll_ind_table<akd::kQtQ8_0>();
+        case akd::kQtQ4_K: return &ll_ind_table<akd::kQtQ4_K>();
+        case akd::kQtQ5_K: return &ll_ind_table<akd::kQtQ5_K>();
+        case akd::kQtQ6_K: return &ll_ind_table<akd::kQtQ6_K>();
+        case akd::kQtIQ4_XS: return &ll_ind_table<akd::kQtIQ4_XS>();
         default: return nullptr;
     }
 }
@@ -855,6 +900,86 @@ ak_status pin(uint64_t bytes, const char* what, void** out) {
 }
 
 // ------------------------------------------------------------------------------------------------
+// Expert tiers: VRAM slot cache (LFU with aging), chunked pinned RAM tier, file-tier staging
+// ------------------------------------------------------------------------------------------------
+
+struct ExpertManager {
+    // Starting backing tier per expert [n_layers * kNExp]: VRAM (preloaded), RAM, or FILE.
+    std::vector<uint8_t> home_tier;
+    // Pinned host RAM tier: chunked allocations + per-expert contiguous [gate | up | down] pointer (or nullptr).
+    std::vector<uint8_t*> ram_chunks;
+    std::vector<uint8_t*> ram_ptr;  // [n_layers * kNExp]
+    uint64_t ram_bytes = 0;
+
+    // VRAM expert pool: either full-preload (all experts packed tightly) or dynamic LFU slot cache.
+    uint8_t* vram_blob = nullptr;
+    uint64_t vram_bytes = 0;
+    bool full_preload = false;
+    uint64_t slot_stride = 0;  // eset in dynamic mode
+    int n_slots = 0;
+    std::vector<const uint8_t*> preload_ptr;  // [n_layers * kNExp] when full_preload
+    std::vector<int> slot_of;                 // [n_layers * kNExp]: current slot index or -1
+    std::vector<int> owner_layer;             // [n_slots]
+    std::vector<int> owner_exp;               // [n_slots]
+    std::vector<uint32_t> slot_freq;          // [n_slots]
+    std::vector<uint64_t> slot_last;          // [n_slots]
+    std::vector<uint8_t> slot_pinned;         // [n_slots], pinned for the active wave
+    std::vector<cudaEvent_t> ev_slot_ready;   // [n_slots], copy_stream -> compute stream
+    std::vector<cudaEvent_t> ev_slot_used;    // [n_slots], compute stream -> copy_stream
+    uint64_t lfu_tick = 0;
+    uint64_t lfu_lookups = 0;
+
+    // Pinned file-tier staging ring.
+    uint8_t* h_fstage[kFileStage] = {};
+    cudaEvent_t ev_fstage_done[kFileStage] = {};
+    int fstage_next = 0;
+
+    // Per-layer H2D copy timing on copy_stream.
+    std::vector<cudaEvent_t> ev_copy_t0;
+    std::vector<cudaEvent_t> ev_copy_t1;
+    std::vector<uint8_t> copy_timed;
+
+    void release() {
+        for (cudaEvent_t& ev : ev_slot_ready) {
+            if (ev) cudaEventDestroy(ev);
+        }
+        ev_slot_ready.clear();
+        for (cudaEvent_t& ev : ev_slot_used) {
+            if (ev) cudaEventDestroy(ev);
+        }
+        ev_slot_used.clear();
+        for (cudaEvent_t& ev : ev_fstage_done) {
+            if (ev) {
+                cudaEventDestroy(ev);
+                ev = nullptr;
+            }
+        }
+        for (cudaEvent_t& ev : ev_copy_t0) {
+            if (ev) cudaEventDestroy(ev);
+        }
+        ev_copy_t0.clear();
+        for (cudaEvent_t& ev : ev_copy_t1) {
+            if (ev) cudaEventDestroy(ev);
+        }
+        ev_copy_t1.clear();
+        copy_timed.clear();
+        if (vram_blob) {
+            cudaFree(vram_blob);
+            vram_blob = nullptr;
+        }
+        for (uint8_t*& p : h_fstage) {
+            if (p) {
+                cudaFreeHost(p);
+                p = nullptr;
+            }
+        }
+        for (uint8_t* c : ram_chunks) cudaFreeHost(c);
+        ram_chunks.clear();
+        ram_ptr.clear();
+    }
+};
+
+// ------------------------------------------------------------------------------------------------
 // The engine
 // ------------------------------------------------------------------------------------------------
 
@@ -868,8 +993,11 @@ struct Q4Engine {
     int tc = 0;        // buffer columns: max(pf_cols, kMaxCols)
     int pf_cols = 0;
     int gemv_nc = 0;
+    int lfu_age = kLfuAgeDefault;
     uint64_t vram = 0;
     cudaStream_t stream = nullptr;
+    cudaStream_t copy_stream = nullptr;
+    cudaEvent_t ev_ids = nullptr;
     uint8_t* wblob = nullptr;
     char* arena = nullptr;
     Bufs b{};
@@ -878,14 +1006,15 @@ struct Q4Engine {
     uint8_t* h_ple_raw = nullptr;        // pinned [tc][kPleHeads][ple_row_bytes]
     int* h_ids = nullptr;                // pinned [tc][8]
     int* h_idx = nullptr;                // pinned [tc * 8 * 2]
-    uint8_t* h_estage[2] = {nullptr, nullptr};
-    cudaEvent_t ev_stage[2] = {nullptr, nullptr};
-    uint64_t eset = 0;                   // bytes of one expert's gate + up + down slot
+    const uint8_t** h_wave_ptrs = nullptr;  // pinned [n_layers * kNExp]
+    uint64_t eset = 0;                   // bytes of largest expert's gate + up + down slot
+    ExpertManager ex;
     int p = 0;                           // committed positions
     std::vector<int32_t> seq_tokens;     // committed token history for PLE n-gram hashing
     bool ready = false;
-    // expert statistics (all file tier until Task 8)
-    uint64_t hits_file = 0, bytes_file = 0;
+    // expert statistics by tier (VRAM = 0, RAM = 1, FILE = 2)
+    uint64_t hits[3] = {0, 0, 0};
+    uint64_t bytes_in[3] = {0, 0, 0};
     double stall_ms = 0;
     std::vector<uint64_t> layer_hits;
 };
@@ -905,16 +1034,16 @@ void destroy_engine(Q4Engine* e) {
     if (!e) return;
     cudaSetDevice(e->dev);
     if (e->stream) cudaStreamSynchronize(e->stream);
-    for (cudaEvent_t& ev : e->ev_stage) {
-        if (ev) cudaEventDestroy(ev);
-    }
+    if (e->copy_stream) cudaStreamSynchronize(e->copy_stream);
+    e->ex.release();
+    if (e->ev_ids) cudaEventDestroy(e->ev_ids);
+    if (e->copy_stream) cudaStreamDestroy(e->copy_stream);
     if (e->stream) cudaStreamDestroy(e->stream);
     if (e->wblob) cudaFree(e->wblob);
     if (e->arena) cudaFree(e->arena);
     e->embd.release();
     for (void* p : {static_cast<void*>(e->h_rows), static_cast<void*>(e->h_ple_raw), static_cast<void*>(e->h_ids),
-                    static_cast<void*>(e->h_idx), static_cast<void*>(e->h_estage[0]),
-                    static_cast<void*>(e->h_estage[1])}) {
+                    static_cast<void*>(e->h_idx), static_cast<void*>(e->h_wave_ptrs)}) {
         if (p) cudaFreeHost(p);
     }
     delete e;
@@ -967,12 +1096,284 @@ ak_status load_embd(Q4Engine* e) {
     return AK_OK;
 }
 
+ak_status read_expert(const Q4Engine& e, const Layer& L, int x, uint8_t* dst) {
+    const uint64_t og = 0, ou = align256(L.e_gate.slice), od = ou + align256(L.e_up.slice);
+    TRY(read_at(e, L.e_gate.file, L.e_gate.offset + static_cast<uint64_t>(x) * L.e_gate.slice, L.e_gate.slice, dst + og));
+    TRY(read_at(e, L.e_up.file, L.e_up.offset + static_cast<uint64_t>(x) * L.e_up.slice, L.e_up.slice, dst + ou));
+    TRY(read_at(e, L.e_down.file, L.e_down.offset + static_cast<uint64_t>(x) * L.e_down.slice, L.e_down.slice, dst + od));
+    return AK_OK;
+}
+
+// Initializes the VRAM slot cache (or full VRAM preload), chunked pinned RAM tier, and file staging ring.
+ak_status init_experts(Q4Engine* e, const torsion_placement* pl, uint64_t engine_vram_need, size_t free_b,
+                       size_t total_b) {
+    const int NL = e->m.cfg.n_layers;
+    const size_t total_ex = static_cast<size_t>(NL) * kNExp;
+    ExpertManager& ex = e->ex;
+    ex.home_tier.assign(total_ex, TORSION_TIER_FILE);
+    ex.ram_ptr.assign(total_ex, nullptr);
+    ex.slot_of.assign(total_ex, -1);
+
+    // 1. Validate / build starting tiers (exclusive: VRAM, RAM, or FILE).
+    if (pl->expert_tier) {
+        if (pl->n_moe_layers != NL || pl->n_experts != kNExp) {
+            return torsion_fail(TORSION_ERR_INVALID,
+                                "qwen4exp: placement.expert_tier has %d x %d entries, expected %d x %d",
+                                pl->n_moe_layers, pl->n_experts, NL, kNExp);
+        }
+        for (size_t i = 0; i < total_ex; ++i) {
+            if (pl->expert_tier[i] > TORSION_TIER_FILE) {
+                return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: invalid tier %u at expert %zu", pl->expert_tier[i], i);
+            }
+            ex.home_tier[i] = pl->expert_tier[i];
+        }
+    } else if (pl->ram_expert_bytes > 0) {
+        // M3-R5 fallback when a RAM budget is given without an explicit tier array: fill lowest expert ids per layer.
+        uint64_t left = pl->ram_expert_bytes;
+        for (int x = 0; x < kNExp; ++x) {
+            for (int l = 0; l < NL; ++l) {
+                const uint64_t eb = layer_expert_bytes(e->m.layers[l]);
+                if (left >= eb) {
+                    ex.home_tier[static_cast<size_t>(l) * kNExp + x] = TORSION_TIER_RAM;
+                    left -= eb;
+                }
+            }
+        }
+    }
+
+    uint64_t needed_ram = 0;
+    size_t n_vram_pre = 0;
+    for (int l = 0; l < NL; ++l) {
+        const uint64_t eb = layer_expert_bytes(e->m.layers[l]);
+        for (int x = 0; x < kNExp; ++x) {
+            const uint8_t t = ex.home_tier[static_cast<size_t>(l) * kNExp + x];
+            if (t == TORSION_TIER_RAM) needed_ram += eb;
+            if (t == TORSION_TIER_VRAM) ++n_vram_pre;
+        }
+    }
+    if (needed_ram > pl->ram_expert_bytes) {
+        return torsion_fail(TORSION_ERR_OOM,
+                            "qwen4exp: RAM-tier experts need %.1f MiB, exceeding placement.ram_expert_bytes %.1f MiB",
+                            needed_ram / kMiB, pl->ram_expert_bytes / kMiB);
+    }
+
+    // 2. Size and allocate VRAM expert pool using actual free VRAM after dense weights & arena are allocated.
+    size_t now_free = free_b;
+    (void)cudaMemGetInfo(&now_free, &total_b);
+    const uint64_t driver_headroom = 128ull << 20;
+    const uint64_t usable_vram = now_free > driver_headroom ? now_free - driver_headroom : 0;
+    const uint64_t all_bytes = total_expert_bytes(e->m);
+    ex.full_preload = (n_vram_pre == total_ex);
+    if (ex.full_preload) {
+        if (pl->vram_expert_bytes > 0 && pl->vram_expert_bytes < all_bytes) {
+            return torsion_fail(TORSION_ERR_OOM,
+                                "qwen4exp: preloading all experts needs %.1f MiB, placement.vram_expert_bytes is %.1f MiB",
+                                all_bytes / kMiB, pl->vram_expert_bytes / kMiB);
+        }
+        if (all_bytes > usable_vram) {
+            return torsion_fail(TORSION_ERR_OOM,
+                                "qwen4exp: preloading all experts needs %.0f MiB of VRAM, but only %.0f MiB are free",
+                                all_bytes / kMiB, usable_vram / kMiB);
+        }
+        ex.vram_bytes = all_bytes;
+    } else if (pl->vram_expert_bytes > 0) {
+        if (pl->vram_expert_bytes / e->eset < kNUsed) {
+            return torsion_fail(TORSION_ERR_OOM,
+                                "qwen4exp: placement.vram_expert_bytes (%.1f MiB) cannot hold %d experts (need at least "
+                                "%.1f MiB)",
+                                pl->vram_expert_bytes / kMiB, kNUsed, (kNUsed * e->eset) / kMiB);
+        }
+        const uint64_t budget = std::min<uint64_t>(pl->vram_expert_bytes, usable_vram);
+        const uint64_t slots = budget / e->eset;
+        if (slots < kNUsed) {
+            return torsion_fail(TORSION_ERR_OOM,
+                                "qwen4exp: expert cache needs at least %.1f MiB (%d experts), only %.1f MiB of %.0f MiB "
+                                "VRAM remain after dense weights and caches",
+                                (kNUsed * e->eset) / kMiB, kNUsed, usable_vram / kMiB, total_b / kMiB);
+        }
+        ex.n_slots = static_cast<int>(std::min<uint64_t>(slots, total_ex));
+        ex.slot_stride = e->eset;
+        ex.vram_bytes = static_cast<uint64_t>(ex.n_slots) * ex.slot_stride;
+    } else {
+        ex.n_slots = kExpGroup;
+        ex.slot_stride = e->eset;
+        ex.vram_bytes = static_cast<uint64_t>(ex.n_slots) * ex.slot_stride;
+        if (ex.vram_bytes > usable_vram) {
+            return torsion_fail(TORSION_ERR_OOM,
+                                "qwen4exp: fallback expert staging needs %.1f MiB, only %.1f MiB VRAM remain",
+                                ex.vram_bytes / kMiB, usable_vram / kMiB);
+        }
+    }
+    TRY(ck(cudaMalloc(&ex.vram_blob, ex.vram_bytes)));
+    e->vram = engine_vram_need + ex.vram_bytes;
+
+    // 3. Allocate pinned file-tier staging ring + timing events.
+    void* q = nullptr;
+    for (int i = 0; i < kFileStage; ++i) {
+        TRY(pin(e->eset, "file-tier expert staging", &q));
+        ex.h_fstage[i] = static_cast<uint8_t*>(q);
+        TRY(ck(cudaEventCreateWithFlags(&ex.ev_fstage_done[i], cudaEventDisableTiming)));
+    }
+    ex.ev_copy_t0.resize(NL, nullptr);
+    ex.ev_copy_t1.resize(NL, nullptr);
+    ex.copy_timed.assign(NL, 0);
+    for (int l = 0; l < NL; ++l) {
+        TRY(ck(cudaEventCreate(&ex.ev_copy_t0[l])));
+        TRY(ck(cudaEventCreate(&ex.ev_copy_t1[l])));
+    }
+
+    // 4. Allocate pinned RAM tier in chunks (falling back to smaller chunks, then TORSION_ERR_OOM naming sizes).
+    if (needed_ram > 0) {
+        struct RamItem {
+            int l, x;
+            uint64_t bytes;
+        };
+        std::vector<RamItem> items;
+        items.reserve(total_ex);
+        for (int l = 0; l < NL; ++l) {
+            const uint64_t eb = layer_expert_bytes(e->m.layers[l]);
+            for (int x = 0; x < kNExp; ++x) {
+                if (ex.home_tier[static_cast<size_t>(l) * kNExp + x] == TORSION_TIER_RAM) items.push_back({l, x, eb});
+            }
+        }
+        uint64_t chunk_cap = kRamChunkMax;
+        size_t idx = 0;
+        uint64_t pinned_so_far = 0;
+        while (idx < items.size()) {
+            uint64_t want = 0;
+            size_t end = idx;
+            while (end < items.size() && (end == idx || want + items[end].bytes <= chunk_cap)) {
+                want += items[end].bytes;
+                ++end;
+            }
+            void* chunk = nullptr;
+            if (cudaHostAlloc(&chunk, want, cudaHostAllocDefault) != cudaSuccess) {
+                cudaGetLastError();
+                if (end == idx + 1 || chunk_cap <= e->eset) {
+                    return torsion_fail(TORSION_ERR_OOM,
+                                        "qwen4exp: cannot pin %.1f MiB for RAM expert tier (pinned %.1f MiB so far; "
+                                        "refused %.1f MiB chunk)",
+                                        needed_ram / kMiB, pinned_so_far / kMiB, want / kMiB);
+                }
+                chunk_cap = std::max(e->eset, want / 2);
+                continue;
+            }
+            uint8_t* base = static_cast<uint8_t*>(chunk);
+            ex.ram_chunks.push_back(base);
+            uint64_t off = 0;
+            for (size_t k = idx; k < end; ++k) {
+                ex.ram_ptr[static_cast<size_t>(items[k].l) * kNExp + items[k].x] = base + off;
+                off += items[k].bytes;
+            }
+            pinned_so_far += want;
+            idx = end;
+        }
+        ex.ram_bytes = pinned_so_far;
+        // Populate RAM-tier experts in sequential shard/tensor order (gate, then up, then down per layer).
+        for (int l = 0; l < NL; ++l) {
+            const Layer& L = e->m.layers[l];
+            const uint64_t og = 0, ou = align256(L.e_gate.slice), od = ou + align256(L.e_up.slice);
+            for (int x = 0; x < kNExp; ++x) {
+                uint8_t* dst = ex.ram_ptr[static_cast<size_t>(l) * kNExp + x];
+                if (dst) TRY(read_at(*e, L.e_gate.file, L.e_gate.offset + static_cast<uint64_t>(x) * L.e_gate.slice,
+                                     L.e_gate.slice, dst + og));
+            }
+            for (int x = 0; x < kNExp; ++x) {
+                uint8_t* dst = ex.ram_ptr[static_cast<size_t>(l) * kNExp + x];
+                if (dst) TRY(read_at(*e, L.e_up.file, L.e_up.offset + static_cast<uint64_t>(x) * L.e_up.slice,
+                                     L.e_up.slice, dst + ou));
+            }
+            for (int x = 0; x < kNExp; ++x) {
+                uint8_t* dst = ex.ram_ptr[static_cast<size_t>(l) * kNExp + x];
+                if (dst) TRY(read_at(*e, L.e_down.file, L.e_down.offset + static_cast<uint64_t>(x) * L.e_down.slice,
+                                     L.e_down.slice, dst + od));
+            }
+        }
+    }
+
+    // 5. Initialize VRAM slot metadata / preload VRAM-tier experts.
+    if (ex.full_preload) {
+        ex.preload_ptr.assign(total_ex, nullptr);
+        uint64_t off = 0;
+        for (int l = 0; l < NL; ++l) {
+            const Layer& L = e->m.layers[l];
+            const uint64_t eb = layer_expert_bytes(L);
+            for (int x = 0; x < kNExp; ++x) {
+                const int fi = ex.fstage_next;
+                ex.fstage_next = (ex.fstage_next + 1) % kFileStage;
+                TRY(ck(cudaEventSynchronize(ex.ev_fstage_done[fi])));
+                TRY(read_expert(*e, L, x, ex.h_fstage[fi]));
+                uint8_t* dst = ex.vram_blob + off;
+                TRY(ck(cudaMemcpyAsync(dst, ex.h_fstage[fi], eb, cudaMemcpyHostToDevice, e->copy_stream)));
+                TRY(ck(cudaEventRecord(ex.ev_fstage_done[fi], e->copy_stream)));
+                ex.preload_ptr[static_cast<size_t>(l) * kNExp + x] = dst;
+                off += eb;
+            }
+        }
+        TRY(ck(cudaStreamSynchronize(e->copy_stream)));
+    } else {
+        ex.owner_layer.assign(ex.n_slots, -1);
+        ex.owner_exp.assign(ex.n_slots, -1);
+        ex.slot_freq.assign(ex.n_slots, 0);
+        ex.slot_last.assign(ex.n_slots, 0);
+        ex.slot_pinned.assign(ex.n_slots, 0);
+        ex.ev_slot_ready.resize(ex.n_slots, nullptr);
+        ex.ev_slot_used.resize(ex.n_slots, nullptr);
+        for (int s = 0; s < ex.n_slots; ++s) {
+            TRY(ck(cudaEventCreateWithFlags(&ex.ev_slot_ready[s], cudaEventDisableTiming)));
+            TRY(ck(cudaEventCreateWithFlags(&ex.ev_slot_used[s], cudaEventDisableTiming)));
+        }
+        int next_slot = 0;
+        for (int l = 0; l < NL && next_slot < ex.n_slots; ++l) {
+            const Layer& L = e->m.layers[l];
+            const uint64_t eb = layer_expert_bytes(L);
+            for (int x = 0; x < kNExp && next_slot < ex.n_slots; ++x) {
+                if (ex.home_tier[static_cast<size_t>(l) * kNExp + x] != TORSION_TIER_VRAM) continue;
+                const int fi = ex.fstage_next;
+                ex.fstage_next = (ex.fstage_next + 1) % kFileStage;
+                TRY(ck(cudaEventSynchronize(ex.ev_fstage_done[fi])));
+                TRY(read_expert(*e, L, x, ex.h_fstage[fi]));
+                uint8_t* dst = ex.vram_blob + static_cast<uint64_t>(next_slot) * ex.slot_stride;
+                TRY(ck(cudaMemcpyAsync(dst, ex.h_fstage[fi], eb, cudaMemcpyHostToDevice, e->copy_stream)));
+                TRY(ck(cudaEventRecord(ex.ev_fstage_done[fi], e->copy_stream)));
+                ex.slot_of[static_cast<size_t>(l) * kNExp + x] = next_slot;
+                ex.owner_layer[next_slot] = l;
+                ex.owner_exp[next_slot] = x;
+                ex.slot_freq[next_slot] = 1;
+                ++next_slot;
+            }
+        }
+        TRY(ck(cudaStreamSynchronize(e->copy_stream)));
+    }
+    return AK_OK;
+}
+
+ak_status flush_copy_timers(Q4Engine& e) {
+    ExpertManager& ex = e.ex;
+    for (int l = 0; l < e.m.cfg.n_layers; ++l) {
+        if (!ex.copy_timed[l]) continue;
+        float ms = 0.f;
+        TRY(ck(cudaEventElapsedTime(&ms, ex.ev_copy_t0[l], ex.ev_copy_t1[l])));
+        e.stall_ms += static_cast<double>(ms);
+        ex.copy_timed[l] = 0;
+    }
+    return AK_OK;
+}
+
 // ---- Passes
 
 ak_status gemv(const Q4Engine& e, const Mat& m, const int8_t* xq, const float* xd, float* y, int ystride, int ncols) {
     const std::array<LlFn, kMaxCols>* t = ll_fns(m.code);
     if (!t) return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no q8_1 GEMV for weight code %d", m.code);
     (*t)[e.gemv_nc - 1](m.w, xq, xd, y, ystride, m.rows, m.K, ncols, e.stream);
+    return AK_OK;
+}
+
+ak_status gemv_ind(const Q4Engine& e, int code, const uint8_t* const* ptrs, int slot_idx, size_t mat_off,
+                   const int8_t* xq, const float* xd, float* y, int ystride, int rows, int K, int ncols) {
+    const std::array<LlIndFn, kMaxCols>* t = ll_ind_fns(code);
+    if (!t) return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no indirect q8_1 GEMV for weight code %d", code);
+    (*t)[e.gemv_nc - 1](ptrs, slot_idx, mat_off, xq, xd, y, ystride, rows, K, ncols, e.stream);
     return AK_OK;
 }
 
@@ -1038,79 +1439,208 @@ ak_status attn_block(const Q4Engine& e, const Layer& L, int T, int pos0) {
     return gemv(e, L.o, b.oq, b.od, b.blk, kD, T);
 }
 
-// MoE + shared expert (facts §3.9), temporary path: the selected experts of this layer are read through the host
-// I/O into pinned staging (kExpGroup experts per buffer, two buffers so reading overlaps the GPU) and computed with
-// the GEMVs, each expert over the columns that selected it.
+// MoE + shared expert (facts §3.9): VRAM slot cache (LFU with aging) + pinned RAM tier + file-tier reads, all H2D
+// copies on copy_stream with event sync before expert GEMVs through the GPU indirection table.
 ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
+    cudaStream_t cs = e.copy_stream;
+    ExpertManager& ex = e.ex;
     TRY(fgemv(e, L.router, b.cur, b.rlog, kNExp, T));
     k_router<<<T, 32, 0, s>>>(b.rlog, b.ids, b.wts);
     TRY(ck(cudaMemcpyAsync(e.h_ids, b.ids, sizeof(int) * T * kNUsed, cudaMemcpyDeviceToHost, s)));
-    // Shared expert while the ids travel.
+    TRY(ck(cudaEventRecord(e.ev_ids, s)));
+    // Shared expert runs on GPU while the CPU groups router ids and schedules H2D expert copies.
     TRY(fgemv(e, L.sh_gate_inp, b.cur, b.sg, 1, T));
     TRY(gemv(e, L.sh_gate, b.cq, b.cd, b.gs, kFf, T));
     TRY(gemv(e, L.sh_up, b.cq, b.cd, b.us, kFf, T));
     k_swiglu<<<dim3(kFf / 256, T), 256, 0, s>>>(b.gs, b.us, b.swq, b.swd, kFf);
     TRY(gemv(e, L.sh_down, b.swq, b.swd, b.sh, kD, T));
-    TRY(ck(cudaStreamSynchronize(s)));
+    TRY(ck(cudaEventSynchronize(e.ev_ids)));
 
     // Columns per expert, experts in ascending id order.
     std::array<int, kNExp> count{};
     for (int i = 0; i < T * kNUsed; ++i) {
-        const int ex = e.h_ids[i];
-        if (ex < 0 || ex >= kNExp) return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: router chose expert %d", ex);
-        ++count[ex];
+        const int ex_id = e.h_ids[i];
+        if (ex_id < 0 || ex_id >= kNExp) {
+            return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: router chose expert %d", ex_id);
+        }
+        ++count[ex_id];
     }
     std::array<int, kNExp + 1> start{};
     for (int x = 0; x < kNExp; ++x) start[x + 1] = start[x] + count[x];
     const int n_sel = T * kNUsed;
     std::array<int, kNExp> fill = {};
     for (int i = 0; i < n_sel; ++i) {
-        const int ex = e.h_ids[i];
-        const int at = start[ex] + fill[ex]++;
+        const int ex_id = e.h_ids[i];
+        const int at = start[ex_id] + fill[ex_id]++;
         e.h_idx[at] = i / kNUsed;  // column
         e.h_idx[n_sel + at] = i;   // slot in ybuf: column * 8 + k
     }
     TRY(ck(cudaMemcpyAsync(b.idx, e.h_idx, sizeof(int) * 2 * n_sel, cudaMemcpyHostToDevice, s)));
     std::vector<int> used;
+    used.reserve(kNExp);
     for (int x = 0; x < kNExp; ++x) {
         if (count[x]) used.push_back(x);
     }
     const uint64_t og = 0, ou = align256(L.e_gate.slice), od = ou + align256(L.e_up.slice);
-    int buf = 0;
-    for (size_t g0 = 0; g0 < used.size(); g0 += kExpGroup) {
-        const size_t g1 = std::min(used.size(), g0 + kExpGroup);
-        TRY(ck(cudaEventSynchronize(e.ev_stage[buf])));
-        const auto t0 = std::chrono::steady_clock::now();
-        for (size_t j = g0; j < g1; ++j) {
+    const uint64_t eb = layer_expert_bytes(L);
+    const uint8_t** h_ptrs = e.h_wave_ptrs + static_cast<size_t>(layer) * kNExp;
+    const uint8_t** d_ptrs = b.wave_ptrs + static_cast<size_t>(layer) * kNExp;
+
+    if (ex.full_preload) {
+        for (size_t j = 0; j < used.size(); ++j) {
             const int x = used[j];
-            uint8_t* dst = e.h_estage[buf] + (j - g0) * e.eset;
-            TRY(read_at(e, L.e_gate.file, L.e_gate.offset + x * L.e_gate.slice, L.e_gate.slice, dst + og));
-            TRY(read_at(e, L.e_up.file, L.e_up.offset + x * L.e_up.slice, L.e_up.slice, dst + ou));
-            TRY(read_at(e, L.e_down.file, L.e_down.offset + x * L.e_down.slice, L.e_down.slice, dst + od));
-            e.bytes_file += L.e_gate.slice + L.e_up.slice + L.e_down.slice;
+            h_ptrs[j] = ex.preload_ptr[static_cast<size_t>(layer) * kNExp + x];
+            e.hits[TORSION_TIER_VRAM] += static_cast<uint64_t>(count[x]);
+            e.layer_hits[static_cast<size_t>(layer) * 3 + TORSION_TIER_VRAM] += static_cast<uint64_t>(count[x]);
         }
-        e.stall_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        e.hits_file += g1 - g0;
-        e.layer_hits[static_cast<size_t>(layer) * 3 + TORSION_TIER_FILE] += g1 - g0;
-        TRY(ck(cudaMemcpyAsync(b.estage[buf], e.h_estage[buf], (g1 - g0) * e.eset, cudaMemcpyHostToDevice, s)));
-        TRY(ck(cudaEventRecord(e.ev_stage[buf], s)));
-        for (size_t j = g0; j < g1; ++j) {
+        TRY(ck(cudaMemcpyAsync(d_ptrs, h_ptrs, sizeof(const uint8_t*) * used.size(), cudaMemcpyHostToDevice, s)));
+        for (size_t j = 0; j < used.size(); ++j) {
             const int x = used[j];
             const int n = count[x];
-            const uint8_t* w = b.estage[buf] + (j - g0) * e.eset;
-            const Mat gate{w + og, L.e_gate.code, L.e_gate.rows, L.e_gate.K, 0};
-            const Mat up{w + ou, L.e_up.code, L.e_up.rows, L.e_up.K, 0};
-            const Mat down{w + od, L.e_down.code, L.e_down.rows, L.e_down.K, 0};
             k_gather_q8<<<n, 256, 0, s>>>(b.cq, b.cd, b.idx + start[x], b.xgq, b.xgd, kD);
-            TRY(gemv(e, gate, b.xgq, b.xgd, b.eg, kFf, n));
-            TRY(gemv(e, up, b.xgq, b.xgd, b.eu, kFf, n));
+            TRY(gemv_ind(e, L.e_gate.code, d_ptrs, static_cast<int>(j), og, b.xgq, b.xgd, b.eg, kFf, kFf, kD, n));
+            TRY(gemv_ind(e, L.e_up.code, d_ptrs, static_cast<int>(j), ou, b.xgq, b.xgd, b.eu, kFf, kFf, kD, n));
             k_swiglu<<<dim3(kFf / 256, n), 256, 0, s>>>(b.eg, b.eu, b.esq, b.esd, kFf);
-            TRY(gemv(e, down, b.esq, b.esd, b.edn, kD, n));
+            TRY(gemv_ind(e, L.e_down.code, d_ptrs, static_cast<int>(j), od, b.esq, b.esd, b.edn, kD, kD, kFf, n));
             k_scatter<<<n, 256, 0, s>>>(b.edn, b.idx + n_sel + start[x], b.ybuf);
         }
-        buf ^= 1;
+        k_moe_reduce<<<dim3(kD / 256, T), 256, 0, s>>>(b.ybuf, b.wts, b.sh, b.sg, b.blk);
+        return AK_OK;
+    }
+
+    // Flush any prior pass's copy timer for this layer before reusing its events.
+    if (ex.copy_timed[layer]) {
+        TRY(ck(cudaEventSynchronize(ex.ev_copy_t1[layer])));
+        float ms = 0.f;
+        TRY(ck(cudaEventElapsedTime(&ms, ex.ev_copy_t0[layer], ex.ev_copy_t1[layer])));
+        e.stall_ms += static_cast<double>(ms);
+        ex.copy_timed[layer] = 0;
+    }
+
+    bool layer_copied = false;
+    const size_t wave_cap = static_cast<size_t>(ex.n_slots);
+    std::vector<int> wave_slot;
+    std::vector<uint8_t> wave_copied;
+    wave_slot.reserve(wave_cap);
+    wave_copied.reserve(wave_cap);
+
+    auto pick_victim = [&]() -> int {
+        int best = -1;
+        uint32_t best_f = UINT32_MAX;
+        uint64_t best_t = UINT64_MAX;
+        for (int sl = 0; sl < ex.n_slots; ++sl) {
+            if (ex.slot_pinned[sl]) continue;
+            if (ex.owner_layer[sl] < 0) return sl;
+            if (ex.slot_freq[sl] < best_f || (ex.slot_freq[sl] == best_f && ex.slot_last[sl] < best_t)) {
+                best_f = ex.slot_freq[sl];
+                best_t = ex.slot_last[sl];
+                best = sl;
+            }
+        }
+        return best;
+    };
+
+    for (size_t w0 = 0; w0 < used.size(); w0 += wave_cap) {
+        const size_t w1 = std::min(used.size(), w0 + wave_cap);
+        const size_t wn = w1 - w0;
+        wave_slot.assign(wn, -1);
+        wave_copied.assign(wn, 0);
+
+        // Pin experts in this wave that are already in VRAM so no miss in this wave evicts them.
+        for (size_t k = 0; k < wn; ++k) {
+            const int x = used[w0 + k];
+            const int sl = ex.slot_of[static_cast<size_t>(layer) * kNExp + x];
+            if (sl >= 0) {
+                ex.slot_pinned[sl] = 1;
+                wave_slot[k] = sl;
+            }
+        }
+
+        // Resolve hits and schedule misses on copy_stream.
+        for (size_t k = 0; k < wn; ++k) {
+            const int x = used[w0 + k];
+            const size_t key = static_cast<size_t>(layer) * kNExp + x;
+            ++ex.lfu_tick;
+            ++ex.lfu_lookups;
+            if (e.lfu_age > 0 && (ex.lfu_lookups % static_cast<uint64_t>(e.lfu_age)) == 0) {
+                for (int sl = 0; sl < ex.n_slots; ++sl) ex.slot_freq[sl] >>= 1;
+            }
+
+            int sl = wave_slot[k];
+            if (sl >= 0) {
+                ex.slot_freq[sl] = std::min<uint32_t>(ex.slot_freq[sl] + 1, 0x7fffffffu);
+                ex.slot_last[sl] = ex.lfu_tick;
+                e.hits[TORSION_TIER_VRAM] += static_cast<uint64_t>(count[x]);
+                e.layer_hits[static_cast<size_t>(layer) * 3 + TORSION_TIER_VRAM] += static_cast<uint64_t>(count[x]);
+                h_ptrs[w0 + k] = ex.vram_blob + static_cast<uint64_t>(sl) * ex.slot_stride;
+                continue;
+            }
+
+            sl = pick_victim();
+            if (sl < 0) return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: no unpinned VRAM expert slot");
+            if (ex.owner_layer[sl] >= 0) {
+                ex.slot_of[static_cast<size_t>(ex.owner_layer[sl]) * kNExp + ex.owner_exp[sl]] = -1;
+            }
+            ex.slot_pinned[sl] = 1;
+            ex.owner_layer[sl] = layer;
+            ex.owner_exp[sl] = x;
+            ex.slot_of[key] = sl;
+            ex.slot_freq[sl] = 1;
+            ex.slot_last[sl] = ex.lfu_tick;
+            wave_slot[k] = sl;
+            wave_copied[k] = 1;
+
+            uint8_t* dst = ex.vram_blob + static_cast<uint64_t>(sl) * ex.slot_stride;
+            h_ptrs[w0 + k] = dst;
+            // Do not overwrite this VRAM slot until the compute stream finishes any earlier read from it.
+            TRY(ck(cudaStreamWaitEvent(cs, ex.ev_slot_used[sl], 0)));
+            if (!layer_copied) {
+                TRY(ck(cudaEventRecord(ex.ev_copy_t0[layer], cs)));
+                layer_copied = true;
+            }
+            if (ex.ram_ptr[key]) {
+                TRY(ck(cudaMemcpyAsync(dst, ex.ram_ptr[key], eb, cudaMemcpyHostToDevice, cs)));
+                e.hits[TORSION_TIER_RAM] += static_cast<uint64_t>(count[x]);
+                e.layer_hits[static_cast<size_t>(layer) * 3 + TORSION_TIER_RAM] += static_cast<uint64_t>(count[x]);
+                e.bytes_in[TORSION_TIER_RAM] += eb;
+            } else {
+                const int fi = ex.fstage_next;
+                ex.fstage_next = (ex.fstage_next + 1) % kFileStage;
+                const auto t0 = std::chrono::steady_clock::now();
+                TRY(ck(cudaEventSynchronize(ex.ev_fstage_done[fi])));
+                TRY(read_expert(e, L, x, ex.h_fstage[fi]));
+                e.stall_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                TRY(ck(cudaMemcpyAsync(dst, ex.h_fstage[fi], eb, cudaMemcpyHostToDevice, cs)));
+                TRY(ck(cudaEventRecord(ex.ev_fstage_done[fi], cs)));
+                e.hits[TORSION_TIER_FILE] += static_cast<uint64_t>(count[x]);
+                e.layer_hits[static_cast<size_t>(layer) * 3 + TORSION_TIER_FILE] += static_cast<uint64_t>(count[x]);
+                e.bytes_in[TORSION_TIER_FILE] += eb;
+            }
+            TRY(ck(cudaEventRecord(ex.ev_slot_ready[sl], cs)));
+        }
+
+        // Publish this wave's GPU indirection entries and execute expert GEMVs on compute stream.
+        TRY(ck(cudaMemcpyAsync(d_ptrs + w0, h_ptrs + w0, sizeof(const uint8_t*) * wn, cudaMemcpyHostToDevice, s)));
+        for (size_t k = 0; k < wn; ++k) {
+            const int x = used[w0 + k];
+            const int n = count[x];
+            const int sl = wave_slot[k];
+            if (wave_copied[k]) TRY(ck(cudaStreamWaitEvent(s, ex.ev_slot_ready[sl], 0)));
+            k_gather_q8<<<n, 256, 0, s>>>(b.cq, b.cd, b.idx + start[x], b.xgq, b.xgd, kD);
+            TRY(gemv_ind(e, L.e_gate.code, d_ptrs, static_cast<int>(w0 + k), og, b.xgq, b.xgd, b.eg, kFf, kFf, kD, n));
+            TRY(gemv_ind(e, L.e_up.code, d_ptrs, static_cast<int>(w0 + k), ou, b.xgq, b.xgd, b.eu, kFf, kFf, kD, n));
+            k_swiglu<<<dim3(kFf / 256, n), 256, 0, s>>>(b.eg, b.eu, b.esq, b.esd, kFf);
+            TRY(gemv_ind(e, L.e_down.code, d_ptrs, static_cast<int>(w0 + k), od, b.esq, b.esd, b.edn, kD, kD, kFf, n));
+            k_scatter<<<n, 256, 0, s>>>(b.edn, b.idx + n_sel + start[x], b.ybuf);
+            TRY(ck(cudaEventRecord(ex.ev_slot_used[sl], s)));
+        }
+        for (int sl : wave_slot) ex.slot_pinned[sl] = 0;
+    }
+    if (layer_copied) {
+        TRY(ck(cudaEventRecord(ex.ev_copy_t1[layer], cs)));
+        ex.copy_timed[layer] = 1;
     }
     k_moe_reduce<<<dim3(kD / 256, T), 256, 0, s>>>(b.ybuf, b.wts, b.sh, b.sg, b.blk);
     return AK_OK;
@@ -1184,7 +1714,9 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out) {
     }
     k_embed<<<T, 256, 0, s>>>(b.rows, kRowBytes, b.R);
     for (int l = 0; l < e.m.cfg.n_layers; ++l) {
-        if (l == e.m.cfg.ple_layer) TRY(ple_block(e, T));
+        if (l == e.m.cfg.ple_layer) {
+            TRY(ple_block(e, T));
+        }
         const Layer& L = e.m.layers[l];
         TRY(hc_mix(e, b.R, L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up, false, T));
         if (L.linear) {
@@ -1325,12 +1857,14 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     e->max_seq = max_seq;
     e->pf_cols = t[kTPfCols];
     e->gemv_nc = t[kTGemvCols];
+    e->lfu_age = t[kTLfuAge];
     e->tc = std::max(e->pf_cols, kMaxCols);
     e->vram = pl->total;
     e->layer_hits.assign(static_cast<size_t>(e->m.cfg.n_layers) * 3, 0);
     TRY(ck(cudaStreamCreateWithFlags(&e->stream, cudaStreamNonBlocking)));
+    TRY(ck(cudaStreamCreateWithFlags(&e->copy_stream, cudaStreamNonBlocking)));
+    TRY(ck(cudaEventCreateWithFlags(&e->ev_ids, cudaEventDisableTiming)));
     TRY(check_fast_math(e->stream));
-    for (cudaEvent_t& ev : e->ev_stage) TRY(ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming)));
     // Weights: Mats point into the blob (describe fills their offsets directly into e->m).
     TRY(ck(cudaMalloc(&e->wblob, pl->wp.bytes)));
     WeightPlan wp;
@@ -1354,7 +1888,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     Arena a{e->arena, 0};
     carve(a, e->m, e->tc, max_seq, &e->b, &e->m.layers);
     TRY(ck(cudaMemsetAsync(e->b.best, 0, sizeof(unsigned long long) * kMaxCols, e->stream)));
-    // Pinned host memory.
+    // Pinned host memory + expert tiers.
     TRY(load_embd(e.get()));
     e->eset = expert_set_bytes(e->m);
     void* q = nullptr;
@@ -1366,10 +1900,9 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     e->h_ids = static_cast<int*>(q);
     TRY(pin(sizeof(int) * e->tc * kNUsed * 2, "expert columns", &q));
     e->h_idx = static_cast<int*>(q);
-    for (uint8_t*& hs : e->h_estage) {
-        TRY(pin(e->eset * kExpGroup, "expert staging", &q));
-        hs = static_cast<uint8_t*>(q);
-    }
+    TRY(pin(sizeof(const uint8_t*) * e->m.cfg.n_layers * kNExp, "expert indirection table", &q));
+    e->h_wave_ptrs = static_cast<const uint8_t**>(q);
+    TRY(init_experts(e.get(), placement, pl->total, free_b, total_b));
     TRY(ck(cudaStreamSynchronize(e->stream)));
     info->vocab = e->m.cfg.vocab;
     info->n_layers = e->m.cfg.n_layers;
@@ -1446,6 +1979,8 @@ torsion_status q_prefill(torsion_engine* eng, const int32_t* tokens, int32_t n, 
                                     e.stream));
         }
         if (st == AK_OK) st = ck(cudaStreamSynchronize(e.stream));
+        if (st == AK_OK) st = ck(cudaStreamSynchronize(e.copy_stream));
+        if (st == AK_OK) st = flush_copy_timers(e);
         if (st != AK_OK) return st;
         e.p = n;
         e.ready = true;
@@ -1473,6 +2008,8 @@ torsion_status q_forward(torsion_engine* eng, const int32_t* tokens, int32_t n, 
         ak_status st = pass(e, tokens, n, pos, n);
         if (st == AK_OK) st = ck(cudaMemcpyAsync(argmax, e.b.arg, sizeof(int32_t) * n, cudaMemcpyDeviceToHost, e.stream));
         if (st == AK_OK) st = ck(cudaStreamSynchronize(e.stream));
+        if (st == AK_OK) st = ck(cudaStreamSynchronize(e.copy_stream));
+        if (st == AK_OK) st = flush_copy_timers(e);
         if (st != AK_OK) return st;
         e.seq_tokens.insert(e.seq_tokens.end(), tokens, tokens + n);
         e.p += n;
@@ -1510,16 +2047,13 @@ torsion_status q_profile(torsion_engine* e, float* ms, int32_t* count, int32_t n
     return TORSION_OK;
 }
 
-// Until the expert tiers land (Task 8) every routed expert is read from the files: all hits are TORSION_TIER_FILE.
 torsion_status q_expert_stats(torsion_engine* eng, torsion_expert_stats* st) {
     if (!eng || !st) return torsion_fail(TORSION_ERR_INVALID, "expert_stats: NULL argument");
     const Q4Engine& e = *E(eng);
     for (int t = 0; t < 3; ++t) {
-        st->hits[t] = 0;
-        st->bytes_in[t] = 0;
+        st->hits[t] = e.hits[t];
+        st->bytes_in[t] = e.bytes_in[t];
     }
-    st->hits[TORSION_TIER_FILE] = e.hits_file;
-    st->bytes_in[TORSION_TIER_FILE] = e.bytes_file;
     st->stall_ms = e.stall_ms;
     const int32_t cap = st->n_layers;
     st->n_layers = e.m.cfg.n_layers;

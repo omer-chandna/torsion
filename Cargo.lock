@@ -1817,6 +1817,9 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "torsion-gguf",
+ "torsion-hw",
+ "torsion-plan",
  "torsion-stream",
 ]
 

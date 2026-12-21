@@ -751,6 +751,22 @@ __global__ void __launch_bounds__(128) k_gemv_ll(const uint8_t* W, const int8_t*
                                     K, min(NC, ncols - c0));
 }
 
+// Same GEMV reading the expert's base address from the GPU indirection table `ptrs[slot_idx] + mat_off`.
+template <int code, int NC>
+__global__ void __launch_bounds__(128) k_gemv_ll_ind(const uint8_t* const* ptrs, int slot_idx, size_t mat_off,
+                                                     const int8_t* xq, const float* xd, float* y, int ystride, int rows,
+                                                     int K, int ncols) {
+    const int c0 = blockIdx.y * NC;
+    const int per_block = (blockDim.x >> 5) * akd::qgemv_ll_rows_per_warp(code);
+    const int row0 = blockIdx.x * per_block;
+    if (row0 >= rows || c0 >= ncols) return;
+    const uint8_t* W = ptrs[slot_idx] + mat_off;
+    akd::qgemv_ll_rows_mc<code, NC>(W + static_cast<size_t>(row0) * akd::qt_bytes(code, static_cast<size_t>(K)),
+                                    xq + static_cast<size_t>(c0) * K, xd + static_cast<size_t>(c0) * (K >> 5),
+                                    y + static_cast<size_t>(c0) * ystride + row0, ystride, min(per_block, rows - row0),
+                                    K, min(NC, ncols - c0));
+}
+
 template <int code, int NC>
 __global__ void __launch_bounds__(128) k_fgemv(const uint8_t* W, const float* x, float* y, int ystride, int rows,
                                                int K, int ncols) {

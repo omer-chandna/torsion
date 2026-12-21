@@ -628,6 +628,177 @@ static void check_moe(std::mt19937& rng) {
             CK(cudaFree(p));
         }
     }
+    // End-to-end MoE layer (router F32 GEMV + k_router + grouped k_gather_q8 + k_gemv_ll_ind through GPU
+    // indirection table + k_swiglu + k_scatter + shared expert + k_moe_reduce) vs scalar CPU reference, bitwise.
+    {
+        const int M = 3;
+        const std::vector<float> cur = randn(static_cast<size_t>(M) * R::kD, rng, 1.f);
+        const std::vector<float> router_w = randn(static_cast<size_t>(R::kNExp) * R::kD, rng, 0.05f);
+        const std::vector<float> sh_gate_w = randn(R::kD, rng, 0.05f);
+        auto make_quant = [&](int code, int rows, int K) {
+            const size_t rb = akd::qt_bytes(code, static_cast<size_t>(K));
+            const size_t bb = akd::qt_block_bytes(code);
+            std::vector<uint8_t> buf(static_cast<size_t>(rows) * rb);
+            std::uniform_int_distribution<int> byte(0, 255);
+            for (auto& b : buf) b = static_cast<uint8_t>(byte(rng));
+            for (size_t blk = 0; blk < buf.size() / bb; ++blk) {
+                const __half d = __float2half(std::ldexp(1.f + byte(rng) / 256.f, -9 - byte(rng) % 5));
+                std::memcpy(&buf[blk * bb], &d, 2);
+                if (code == akd::kQtQ5_K || code == akd::kQtQ4_K) {
+                    const __half dm = __float2half(std::ldexp(1.f + byte(rng) / 256.f, -11 - byte(rng) % 5));
+                    std::memcpy(&buf[blk * bb + 2], &dm, 2);
+                }
+            }
+            return buf;
+        };
+        // Shared expert (Q8_0) + 16 distinct experts (IQ4_XS gate/up, Q5_K down) backing all 256 ids mod 16.
+        const std::vector<uint8_t> sh_g = make_quant(akd::kQtQ8_0, q4x::kFf, R::kD);
+        const std::vector<uint8_t> sh_u = make_quant(akd::kQtQ8_0, q4x::kFf, R::kD);
+        const std::vector<uint8_t> sh_d = make_quant(akd::kQtQ8_0, R::kD, q4x::kFf);
+        const size_t sg_sz = akd::qt_bytes(akd::kQtIQ4_XS, R::kD) * q4x::kFf;
+        const size_t sd_sz = akd::qt_bytes(akd::kQtQ5_K, q4x::kFf) * R::kD;
+        const size_t slot_sz = sg_sz + sg_sz + sd_sz;
+        const int n_pool = 16;
+        std::vector<uint8_t> pool(static_cast<size_t>(n_pool) * slot_sz);
+        for (int s = 0; s < n_pool; ++s) {
+            auto eg = make_quant(akd::kQtIQ4_XS, q4x::kFf, R::kD);
+            auto eu = make_quant(akd::kQtIQ4_XS, q4x::kFf, R::kD);
+            auto ed = make_quant(akd::kQtQ5_K, R::kD, q4x::kFf);
+            std::memcpy(pool.data() + s * slot_sz, eg.data(), sg_sz);
+            std::memcpy(pool.data() + s * slot_sz + sg_sz, eu.data(), sg_sz);
+            std::memcpy(pool.data() + s * slot_sz + 2 * sg_sz, ed.data(), sd_sz);
+        }
+        // Quantize cur to q8_1 on GPU.
+        float *dcur = to_dev(cur), *dcd = dev_n<float>(cur.size() / 32);
+        int8_t* dcq = dev_n<int8_t>(cur.size());
+        q4x::k_quant<<<static_cast<unsigned>((cur.size() + 255) / 256), 256>>>(dcur, dcq, dcd, cur.size());
+        float *drw = to_dev(router_w), *drlog = dev_n<float>(M * R::kNExp), *dwts = dev_n<float>(M * R::kNUsed);
+        int* dids = dev_n<int>(M * R::kNUsed);
+        q4x::k_fgemv<akd::kQtF32, 4><<<dim3((R::kNExp + 3) / 4, 1), 128>>>(
+            reinterpret_cast<const uint8_t*>(drw), dcur, drlog, R::kNExp, R::kNExp, R::kD, M);
+        q4x::k_router<<<M, 32>>>(drlog, dids, dwts);
+        const std::vector<int> ids = to_host(dids, M * R::kNUsed);
+        // Shared expert on GPU.
+        float *dsgw = to_dev(sh_gate_w), *dsg = dev_n<float>(M), *dgs = dev_n<float>(M * q4x::kFf),
+              *dus = dev_n<float>(M * q4x::kFf), *dswd = dev_n<float>(M * q4x::kFf / 32), *dsh = dev_n<float>(M * R::kD);
+        int8_t* dswq = dev_n<int8_t>(M * q4x::kFf);
+        uint8_t *dshg = to_dev(sh_g), *dshu = to_dev(sh_u), *dshd = to_dev(sh_d), *dpool = to_dev(pool);
+        q4x::k_fgemv<akd::kQtF32, 4><<<dim3(1, 1), 128>>>(reinterpret_cast<const uint8_t*>(dsgw), dcur, dsg, 1, 1, R::kD,
+                                                          M);
+        q4x::k_gemv_ll<akd::kQtQ8_0, 4><<<dim3(q4x::kFf / 4, 1), 128>>>(dshg, dcq, dcd, dgs, q4x::kFf, q4x::kFf, R::kD,
+                                                                        M);
+        q4x::k_gemv_ll<akd::kQtQ8_0, 4><<<dim3(q4x::kFf / 4, 1), 128>>>(dshu, dcq, dcd, dus, q4x::kFf, q4x::kFf, R::kD,
+                                                                        M);
+        q4x::k_swiglu<<<dim3(q4x::kFf / 256, M), 256>>>(dgs, dus, dswq, dswd, q4x::kFf);
+        q4x::k_gemv_ll<akd::kQtQ8_0, 4><<<dim3(R::kD / 4, 1), 128>>>(dshd, dswq, dswd, dsh, R::kD, R::kD, q4x::kFf, M);
+        // Routed experts via GPU indirection table.
+        std::vector<int> used;
+        std::vector<int> h_idx(2 * M * R::kNUsed);
+        std::vector<int> count(R::kNExp, 0), start(R::kNExp + 1, 0), fill(R::kNExp, 0);
+        for (int ex : ids) ++count[ex];
+        for (int x = 0; x < R::kNExp; ++x) start[x + 1] = start[x] + count[x];
+        for (int i = 0; i < M * R::kNUsed; ++i) {
+            const int ex = ids[i];
+            const int at = start[ex] + fill[ex]++;
+            h_idx[at] = i / R::kNUsed;
+            h_idx[M * R::kNUsed + at] = i;
+        }
+        std::vector<const uint8_t*> h_ptrs;
+        for (int x = 0; x < R::kNExp; ++x) {
+            if (count[x]) {
+                used.push_back(x);
+                h_ptrs.push_back(dpool + (x % n_pool) * slot_sz);
+            }
+        }
+        int* didx = to_dev(h_idx);
+        const uint8_t** dptrs = to_dev(h_ptrs);
+        float *dybuf = dev_n<float>(M * R::kNUsed * R::kD), *dxgd = dev_n<float>(M * R::kD / 32),
+              *deg = dev_n<float>(M * q4x::kFf), *deu = dev_n<float>(M * q4x::kFf),
+              *desd = dev_n<float>(M * q4x::kFf / 32), *dedn = dev_n<float>(M * R::kD), *dout = dev_n<float>(M * R::kD);
+        int8_t *dxgq = dev_n<int8_t>(M * R::kD), *desq = dev_n<int8_t>(M * q4x::kFf);
+        for (size_t j = 0; j < used.size(); ++j) {
+            const int x = used[j];
+            const int n = count[x];
+            q4x::k_gather_q8<<<n, 256>>>(dcq, dcd, didx + start[x], dxgq, dxgd, R::kD);
+            q4x::k_gemv_ll_ind<akd::kQtIQ4_XS, 4><<<dim3(q4x::kFf / 8, 1), 128>>>(
+                dptrs, static_cast<int>(j), 0, dxgq, dxgd, deg, q4x::kFf, q4x::kFf, R::kD, n);
+            q4x::k_gemv_ll_ind<akd::kQtIQ4_XS, 4><<<dim3(q4x::kFf / 8, 1), 128>>>(
+                dptrs, static_cast<int>(j), sg_sz, dxgq, dxgd, deu, q4x::kFf, q4x::kFf, R::kD, n);
+            q4x::k_swiglu<<<dim3(q4x::kFf / 256, n), 256>>>(deg, deu, desq, desd, q4x::kFf);
+            q4x::k_gemv_ll_ind<akd::kQtQ5_K, 4><<<dim3(R::kD / 8, 1), 128>>>(
+                dptrs, static_cast<int>(j), 2 * sg_sz, desq, desd, dedn, R::kD, R::kD, q4x::kFf, n);
+            q4x::k_scatter<<<n, 256>>>(dedn, didx + M * R::kNUsed + start[x], dybuf);
+        }
+        q4x::k_moe_reduce<<<dim3(R::kD / 256, M), 256>>>(dybuf, dwts, dsh, dsg, dout);
+        CK(cudaGetLastError());
+        const std::vector<float> got = to_host(dout, M * R::kD);
+
+        // CPU reference of the whole MoE layer.
+        std::vector<float> want(M * R::kD);
+        with_oracle("moe_layer", [&](const R::Math& m) {
+            for (int c = 0; c < M; ++c) {
+                const float* xc = cur.data() + c * R::kD;
+                std::vector<int8_t> cq(R::kD);
+                std::vector<float> cd(R::kD / 32);
+                akd::ref::quantize_q8_1_ll(xc, cq.data(), cd.data(), R::kD, g_rcp.data());
+                std::vector<float> rlog(R::kNExp);
+                for (int r = 0; r < R::kNExp; ++r) {
+                    rlog[r] = akd::ref::fgemv_dot(akd::kQtF32, reinterpret_cast<const uint8_t*>(router_w.data() + r * R::kD),
+                                                  xc, R::kD);
+                }
+                int rids[R::kNUsed];
+                float rw[R::kNUsed];
+                R::router(rlog.data(), rids, rw, m);
+                // Shared expert
+                const float sg = akd::ref::fgemv_dot(akd::kQtF32, reinterpret_cast<const uint8_t*>(sh_gate_w.data()), xc, R::kD);
+                std::vector<float> gs(q4x::kFf), us(q4x::kFf), sw(q4x::kFf), sh(R::kD);
+                const size_t q8_rb = akd::qt_bytes(akd::kQtQ8_0, R::kD);
+                const size_t q8_ff = akd::qt_bytes(akd::kQtQ8_0, q4x::kFf);
+                for (int r = 0; r < q4x::kFf; ++r) {
+                    gs[r] = akd::ref::qgemv_ll_dot(akd::kQtQ8_0, sh_g.data() + r * q8_rb, cq.data(), cd.data(), R::kD);
+                    us[r] = akd::ref::qgemv_ll_dot(akd::kQtQ8_0, sh_u.data() + r * q8_rb, cq.data(), cd.data(), R::kD);
+                }
+                R::swiglu(gs.data(), us.data(), sw.data(), q4x::kFf, m);
+                std::vector<int8_t> swq(q4x::kFf);
+                std::vector<float> swd(q4x::kFf / 32);
+                akd::ref::quantize_q8_1_ll(sw.data(), swq.data(), swd.data(), q4x::kFf, g_rcp.data());
+                for (int r = 0; r < R::kD; ++r) {
+                    sh[r] = akd::ref::qgemv_ll_dot(akd::kQtQ8_0, sh_d.data() + r * q8_ff, swq.data(), swd.data(), q4x::kFf);
+                }
+                // 8 routed experts
+                std::vector<float> ybuf(R::kNUsed * R::kD);
+                const size_t iq4_rb = akd::qt_bytes(akd::kQtIQ4_XS, R::kD);
+                const size_t q5_rb = akd::qt_bytes(akd::kQtQ5_K, q4x::kFf);
+                for (int k = 0; k < R::kNUsed; ++k) {
+                    const uint8_t* ep = pool.data() + (rids[k] % n_pool) * slot_sz;
+                    for (int r = 0; r < q4x::kFf; ++r) {
+                        gs[r] = akd::ref::qgemv_ll_dot(akd::kQtIQ4_XS, ep + r * iq4_rb, cq.data(), cd.data(), R::kD);
+                        us[r] = akd::ref::qgemv_ll_dot(akd::kQtIQ4_XS, ep + sg_sz + r * iq4_rb, cq.data(), cd.data(), R::kD);
+                    }
+                    R::swiglu(gs.data(), us.data(), sw.data(), q4x::kFf, m);
+                    akd::ref::quantize_q8_1_ll(sw.data(), swq.data(), swd.data(), q4x::kFf, g_rcp.data());
+                    for (int r = 0; r < R::kD; ++r) {
+                        ybuf[k * R::kD + r] = akd::ref::qgemv_ll_dot(akd::kQtQ5_K, ep + 2 * sg_sz + r * q5_rb, swq.data(),
+                                                                    swd.data(), q4x::kFf);
+                    }
+                }
+                R::moe_reduce(ybuf.data(), rw, sh.data(), sg, want.data() + c * R::kD, m);
+            }
+        });
+        expect_bits("moe layer end-to-end (indirection table)", got.data(), want.data(), got.size());
+        for (void* p : {static_cast<void*>(dcur), static_cast<void*>(dcd), static_cast<void*>(dcq),
+                        static_cast<void*>(drw), static_cast<void*>(drlog), static_cast<void*>(dwts),
+                        static_cast<void*>(dids), static_cast<void*>(dsgw), static_cast<void*>(dsg),
+                        static_cast<void*>(dgs), static_cast<void*>(dus), static_cast<void*>(dswd),
+                        static_cast<void*>(dsh), static_cast<void*>(dswq), static_cast<void*>(dshg),
+                        static_cast<void*>(dshu), static_cast<void*>(dshd), static_cast<void*>(dpool),
+                        static_cast<void*>(didx), static_cast<void*>(dptrs), static_cast<void*>(dybuf),
+                        static_cast<void*>(dxgd), static_cast<void*>(deg), static_cast<void*>(deu),
+                        static_cast<void*>(desd), static_cast<void*>(dedn), static_cast<void*>(dout),
+                        static_cast<void*>(dxgq), static_cast<void*>(desq)}) {
+            CK(cudaFree(p));
+        }
+    }
 }
 
 // ---- 7. PLE (§3.6): IQ4_NL & Q8_0 row dequant, gate + grouped norms, dilated conv + residual add.

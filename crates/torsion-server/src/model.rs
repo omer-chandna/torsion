@@ -122,8 +122,6 @@ pub enum Unusable {
     Incomplete,
     /// The file is not a readable GGUF, or names no architecture.
     NotGguf,
-    /// The model has no MTP head, which decoding needs.
-    NoMtpHead,
     /// The engine or the tokenizer refuses the file.
     Unsupported,
 }
@@ -135,7 +133,6 @@ impl Unusable {
             Self::NoEngine => "engine_unavailable",
             Self::Incomplete => "incomplete_model",
             Self::NotGguf => "invalid_gguf",
-            Self::NoMtpHead => "no_mtp_head",
             Self::Unsupported => "unsupported_model",
         }
     }
@@ -438,11 +435,7 @@ impl Worker {
             l.engine.info().max_seq,
         )?;
 
-        let mut parser = if text.ends_with("<think>\n") || text.ends_with("<think>") {
-            OutputParser::starting_in_think()
-        } else {
-            OutputParser::new()
-        };
+        let mut parser = parser_for_prompt(&text);
         let stops = req.stop_strings();
         let (id, created) = (new_id(), now());
         let model = spec.name.clone();
@@ -665,6 +658,16 @@ fn load_text(path: &Path) -> Result<Text, (Unusable, String)> {
     })
 }
 
+/// The output parser for a rendered prompt: one that ends inside `<think>` (the generation prompt
+/// of Qwen3.5, `<think>\n`, or of Qwen4, `<think>`) starts in the thinking section.
+fn parser_for_prompt(text: &str) -> OutputParser {
+    if text.ends_with("<think>\n") || text.ends_with("<think>") {
+        OutputParser::starting_in_think()
+    } else {
+        OutputParser::new()
+    }
+}
+
 /// What a created engine must offer for the server to use it: at least one decode column, or two
 /// when speculative decoding (`has_mtp`) is enabled. Greedy-only engines (`has_mtp == false`, e.g.
 /// `qwen4exp` in M3) decode through plain `forward`.
@@ -824,5 +827,22 @@ mod tests {
         assert_eq!(e.status, StatusCode::BAD_REQUEST);
         assert_eq!(e.code, Some("unsupported_model"));
         assert_eq!(e.param, Some("model"));
+    }
+
+    #[test]
+    fn a_prompt_ending_in_think_starts_in_the_thinking_section() {
+        for prompt in [
+            "<|im_start|>assistant\n<think>\n",
+            "<|im_start|>assistant\n<think>",
+        ] {
+            let d = parser_for_prompt(prompt).feed("plan</think>done");
+            assert_eq!(
+                (d.reasoning.as_str(), d.content.as_str()),
+                ("plan", "done"),
+                "{prompt:?}"
+            );
+        }
+        let d = parser_for_prompt("<|im_start|>assistant\n").feed("plain");
+        assert_eq!((d.reasoning.as_str(), d.content.as_str()), ("", "plain"));
     }
 }

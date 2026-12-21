@@ -29,9 +29,10 @@
 
 ## 2. Current Status Snapshot (2026-12-21)
 
+- **State:** **WAITING FOR PC REMOTE SESSION (RTX 4060)** — All cloud/CPU-only work for Agent Connect (C0–C3) and Engine M3 (`feat/m3-qwen4exp-engine`) is complete and CI-green. Resume on the author's RTX 4060 PC to run the M3 GPU parity/gate tests and C1–C3 live gates.
 - **Open PRs:** none (keep empty when handing off).
 - **Active unmerged branches on `origin`:**
-  - `feat/m3-qwen4exp-engine` (HEAD `15f4b57`, CI green including `cuda-compile` on CUDA 12.8.1) — Engine Milestone M3 Tasks 1–9 + Task 10 catalog/tests are implemented and CUDA-compiled; ready for RTX 4060 GPU parity, 6/6 `llama.cpp` greedy gate, and perf logging (Task 10).
+  - `feat/m3-qwen4exp-engine` (HEAD `15f4b57`, CI green including `cuda-compile` on CUDA 12.8.1) — Engine Milestone M3 Tasks 1–9 + Task 10 catalog/tests are implemented and CUDA-compiled; waiting for RTX 4060 PC session for GPU parity (`check_ops.cu`), `qwen4exp_gpu`, 6/6 `llama.cpp` greedy gate, and perf logging (Task 10).
   - `claude/magical-meitner-9t89cp` (HEAD `ebd94a5`) — Superseded; its 2 C3 plan commits (`100a438`, `ebd94a5`) were cherry-picked and landed in `main` with C3 (`feat/c3-usage`).
 
 ---

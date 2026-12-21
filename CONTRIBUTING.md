@@ -47,7 +47,7 @@ them. They read these environment variables:
 | Variable | Purpose |
 | --- | --- |
 | `TORSION_QWEN35_GGUF` | Path to the Qwen3.8 9B Q4_K_M GGUF that the `qwen35` tests and the frozen reference in `bench/data/qwen38_9b_reference.json` use (GGUF sha256 `c7f6915f1d9c…`). Tests that need it panic naming it when it is unset. |
-| `TORSION_QWEN4_GGUF` | Path to shard 1 of the Qwen4 35B-A3B `UD-Q4_K_M` GGUF (architecture `qwen4exp`). The tokenizer and chat-template tests against `bench/data/qwen4_35b_reference.json` read its header; they print a note and pass when it is unset. |
+| `TORSION_QWEN4_GGUF` | Path to shard 1 of the Qwen4 35B-A3B `UD-Q4_K_M` GGUF (architecture `qwen4exp`, shard 2 beside it). Used by `qwen4exp_gpu` (panics if unset) and the tokenizer/chat-template tests against `bench/data/qwen4_35b_reference.json` (print a note and pass when unset). |
 | `LLAMA_CPP_BIN` | llama.cpp's `build/bin` folder. The tokenizer test compares with `llama-tokenize` and the runtime test with `llama-completion`; both skip that comparison when it is unset. |
 | `LLAMA_CPP_DLL_DIR` | On Windows, the folder of the CUDA runtime DLLs that llama.cpp was built against. The runtime test puts it on `llama-completion`'s PATH. `llama-tokenize` does not get it, so put the folder on PATH yourself too. |
 | `TORSION_TEST_GGUF` | Any GGUF file, for `torsion-gguf`'s `reads_real_model_header`. |
@@ -58,6 +58,7 @@ too):
 
 ```
 cargo test --release --features cuda -p torsion-sys --test qwen35_gpu -- --ignored --test-threads=1
+cargo test --release --features cuda -p torsion-sys --test qwen4exp_gpu -- --ignored --test-threads=1
 cargo test --release --features cuda -p torsion-runtime --test qwen35_gpu -- --ignored --test-threads=1
 cargo test --release -p torsion-runtime --test prefix -- --ignored --test-threads=1
 cargo test --release --features cuda -p torsion-server --test qwen35_gpu -- --ignored --test-threads=1
@@ -78,6 +79,12 @@ nvcc -O3 -std=c++17 -arch=sm_89 -I native/cuda -o check_mmq6u native/tools/qgemm
 
 ```
 nvcc -O3 -std=c++17 -arch=sm_89 -I native/cuda -I native/core/ref -o check_qgemv native/tools/qgemv_bitcheck/check_qgemv.cu native/core/ref/quant_ref.cpp && ./check_qgemv
+```
+
+`native/tools/qwen4exp_check/check_ops.cu` checks every `qwen4exp` device op (`qwen4exp_ops.cuh`: hyper-connection mix/combine, GDN conv/delta/gated norm, gated attention, QSA indexer pool/q_prep/score/topk/sparse attention, MoE router/SwiGLU/reduce, PLE dequant/gate/dilated conv, `Q5_K`/`Q6_K` token embeddings, and argmax) against the scalar CPU reference in `native/core/ref/qwen4exp_ref.cpp`. Build it with `--use_fast_math` (matching `qwen4exp_cuda.cu`):
+
+```
+nvcc -O3 -std=c++17 --use_fast_math -arch=sm_89 -I native/cuda -I native/core/ref -I native/engines/qwen4exp -o check_ops native/tools/qwen4exp_check/check_ops.cu native/core/ref/qwen4exp_ref.cpp native/core/ref/quant_ref.cpp && ./check_ops
 ```
 
 (`-arch` is your GPU's compute capability, at least `sm_80`; on Windows run from a shell with the MSVC environment loaded.)

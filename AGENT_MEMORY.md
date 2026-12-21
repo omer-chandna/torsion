@@ -33,7 +33,7 @@
 - **Open PRs:** none (keep empty when handing off).
 - **Active unmerged branches on `origin`:**
   - `feat/m3-qwen4exp-engine` (HEAD `15f4b57`, CI green including `cuda-compile` on CUDA 12.8.1) — Engine Milestone M3 Tasks 1–9 + Task 10 catalog/tests are implemented and CUDA-compiled; waiting for RTX 4060 PC session for GPU parity (`check_ops.cu`), `qwen4exp_gpu`, 6/6 `llama.cpp` greedy gate, and perf logging (Task 10).
-  - `claude/magical-meitner-9t89cp` (HEAD `ebd94a5`) — Superseded; its 2 C3 plan commits (`100a438`, `ebd94a5`) were cherry-picked and landed in `main` with C3 (`feat/c3-usage`).
+  - `claude/magical-meitner-9t89cp` — Real-client simulation of Claude Code 2.1.354 and Codex CLI 0.179.0 through `torsion serve` (spec §11) and three server fixes it found: mid-conversation `system`/`developer` messages (`71dd314`), Codex `agent_message` task items, ChatGPT `/codex/models` catalog pass-through + real `codex_coder.json` fixture (`e4d874f`). Not yet a PR.
 
 ---
 
@@ -45,7 +45,7 @@
 | **C1** | `torsion connect opencode`, backup/undo, `--status`, `torsion-coder` assets | Code Done; Live Gate Open | PR #4 (`main`) | Live checklist in `docs/perf/2026-12-agent-connect-live-checklist.md`. |
 | **C2** | Anthropic Messages front door, SSE streaming, pass-through proxy, `torsion connect claude-code` | Code Done + Deferred Polish Merged; Live Gate Open | PR #5, PR #6 (`main`) | See deferred triage below & live checklist. |
 | **C3** | Usage accounting (`usage.jsonl`, streaming frontier meter, `torsion usage`) | Code Done; Live Gate Open | PR #7 (`main`) | Tasks 1–3 merged; Task 4 live gate on author's machine. |
-| **C4** | OpenAI Codex CLI (`responses.rs`, `/codex/*` pass-through + usage tap, `torsion connect codex`) | Code Done (Tasks 1–4); Awaiting C4.0 PC Spike & Live Gate | `feat/c4-connect-codex` → `main` | Uses synthetic `tests/fixtures/codex_coder.json` until C4.0 spike captures real Codex traffic on PC. |
+| **C4** | OpenAI Codex CLI (`responses.rs`, `/codex/*` pass-through + usage tap, `torsion connect codex`) | Code Done (Tasks 1–4); C4.0 answered by container sim (spec §11) except real-backend items; Live Gate Open | PR #11 (`main`); fixes on `claude/magical-meitner-9t89cp` | Sim proved native `torsion-coder` routing on ChatGPT + API-key login; `codex_coder.json` is now a real (trimmed) capture. |
 
 ### C2 Deferred Review Items (from PR #5)
 
@@ -63,6 +63,16 @@
   - `--project` writing the delegation block into `CLAUDE.md` (explicitly required by spec §5.5).
   - `connect` checking shell/project `ANTHROPIC_BASE_URL` or Bedrock/Vertex env vars (only `settings.json` checked today).
 
+### Container Simulation (2026-12-21, spec §11)
+
+Real Claude Code 2.1.354 and Codex CLI 0.179.0 ran through a real `torsion serve` against fake frontier servers and a toy
+local model. Proven: frontier → `torsion-coder` subagent → local model → review, on both clients; header pass-through
+(OAuth bearer + `anthropic-beta`; ChatGPT JWT + `ChatGPT-Account-ID`; API key); `disallowedTools: Agent`; usage split
+local/upstream. Not provable offline (still live-gate items): real vendor backends accepting gateway-forwarded
+subscription tokens, Codex spawn payload being plaintext (`encrypted_content`), whether a real Codex model delegates
+under multi-agent v2's opt-in rule, Codex compaction for the local model (it no longer learns the window from
+`/models`; try `model_context_window` in the role file). Sim harness lived in a session scratchpad (not committed).
+
 ### Pending Manual Live Gates (Author's RTX 4060 Machine)
 
 Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
@@ -70,7 +80,7 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 2. **C2 (Claude Code):** run on a subscription login; verify `Authorization` pass-through, `disallowedTools: Agent`, `/context` unaffected by `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, compaction behavior, and ≥ 50% frontier output drop.
 3. **C3 (`torsion usage`):** compare `torsion usage --since 1h --models` against Claude Code's `/cost` (must match within 1% per model) and verify OpenCode coder attribution (`X-Torsion-Agent: opencode`).
 4. **C4 (OpenAI Codex CLI — C4.0 spike + live gate):**
-   - Run C4.0 protocol capture against real Codex CLI (ChatGPT subscription login + `--api-key`), replace synthetic `crates/torsion-server/tests/fixtures/codex_coder.json`, verify `apply_patch` (`custom` vs `function`) tool format, `/codex/models` shape, compaction error wording, and any `supports_websockets = false` feature loss; append findings to `docs/specs/2026-12-16-agent-connect-design.md` §10.
+   - C4.0 leftovers the container sim (spec §11) could not answer: against the real ChatGPT backend, confirm the `torsion-coder` task payload (`agent_message` → `encrypted_content`) is plaintext, that a real model delegates under multi-agent v2's opt-in rule, how Codex compacts the local coder (try `model_context_window` / `model_auto_compact_token_limit` in the role file), and any `supports_websockets = false` feature loss.
    - Run `torsion connect codex` (ChatGPT login) and restart `torsion serve`; verify transparent pass-through (`Authorization` + `ChatGPT-Account-ID`), native `torsion-coder` subagent delegation + `/subagents` steering, ≥ 50% frontier output drop in `torsion usage --since 1h --models`, byte-identical `--undo`, and simultaneous coexistence with `claude-code`.
 
 ---

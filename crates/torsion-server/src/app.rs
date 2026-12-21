@@ -526,6 +526,17 @@ async fn routed(
     let limit = if s.forwarding().is_some() {
         usize::MAX
     } else {
+        if headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .is_some_and(|n| n > BODY_LIMIT)
+        {
+            return Err(AnthropicError::from(ApiError::too_large(format!(
+                "the request body is over the {BODY_LIMIT_TEXT} limit"
+            )))
+            .into_response());
+        }
         BODY_LIMIT
     };
     let body = match axum::body::to_bytes(body, limit).await {

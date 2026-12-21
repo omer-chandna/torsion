@@ -260,11 +260,27 @@ async fn guard_errors_on_messages_are_anthropic_shaped() {
 
 #[tokio::test]
 async fn large_body_without_forwarding_is_rejected_with_413() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let addr = start(config(8192), None).await;
-    let body = json!({"model": "toy-a", "max_tokens": 4, "pad": "a".repeat(3 << 20),
-                      "messages": [{"role": "user", "content": "hi"}]});
-    let (status, j) = post_json(addr, "/v1/messages", &body).await;
-    assert_eq!(status, 413, "{j}");
+    // Declare a 3 MiB body without sending it: when forwarding is off, the server must reject
+    // with 413 immediately instead of waiting to buffer the whole body (also avoids racing a
+    // half-written 3 MiB body against socket close on Windows).
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        3usize << 20
+    );
+    sock.write_all(head.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    timeout(Duration::from_secs(5), sock.read_to_end(&mut raw))
+        .await
+        .expect("server waited for the oversized body instead of rejecting immediately")
+        .unwrap();
+    let text = String::from_utf8(raw).unwrap();
+    let (resp_head, resp_body) = text.split_once("\r\n\r\n").unwrap();
+    assert!(resp_head.starts_with("HTTP/1.1 413 "), "{resp_head}");
+    let j: Value = serde_json::from_str(resp_body).unwrap();
     assert_eq!(j["type"], "error", "{j}");
     assert_eq!(j["error"]["type"], "request_too_large", "{j}");
 }

@@ -1,11 +1,14 @@
 use torsion_gguf::testutil::GgufBuilder;
 use torsion_gguf::{GgmlType, GgufModel, Value};
 use torsion_hw::{CpuInfo, GpuBackend, GpuInfo, HardwareProfile, RamInfo};
-use torsion_plan::{ModelLayout, PlanError, PlanRequest, TIER_FILE, TIER_RAM, TIER_VRAM, plan};
+use torsion_plan::{
+    ModelLayout, PlanError, PlanRequest, TIER_FILE, TIER_RAM, TIER_VRAM, pinned_ram_cap, plan,
+};
 
 const GB: u64 = 1_000_000_000;
 const MIB: u64 = 1 << 20;
 
+/// A Windows machine whose physical RAM is `ram_available` + 8 GB.
 fn hw(vram_total: u64, vram_free: Option<u64>, ram_available: u64) -> HardwareProfile {
     HardwareProfile {
         os: "windows".into(),
@@ -55,7 +58,16 @@ fn q4_layout() -> ModelLayout {
         expert_bytes,
         table_bytes: 11_869_892_608,
         kv_bytes_per_token: 25_600,
+        // token_embd (Q5_K, 248,320 x 1,408 B) + 16 x 2,301,952 B of staging + 64 MiB.
+        host_pinned_bytes: 349_634_560 + 16 * 2_301_952 + 64 * MIB,
     }
+}
+
+/// The author's machine: 32 GB of RAM (33,412,775,936 B physical) with `ram_available` free.
+fn author_hw(ram_available: u64) -> HardwareProfile {
+    let mut h = hw(8_600_000_000, None, ram_available);
+    h.ram.total_bytes = 33_412_775_936;
+    h
 }
 
 fn total_experts(l: &ModelLayout) -> u64 {
@@ -89,22 +101,21 @@ fn ram_bytes_of(l: &ModelLayout, tiers: &[u8]) -> u64 {
 fn author_machine_q4() {
     let l = q4_layout();
     // 8.6 GB card, 20.3 GB of RAM available; the engine needs 4.0 GB at context 32768.
-    let p = plan(
-        &hw(8_600_000_000, None, 20_300_000_000),
-        &l,
-        4 * GB,
-        &req(32768),
-    )
-    .unwrap();
+    let p = plan(&author_hw(20_300_000_000), &l, 4 * GB, &req(32768)).unwrap();
     assert_eq!(p.ctx, 32768);
     assert!(p.vram_expert_bytes >= l.expert_bytes[39], "{p:?}");
     assert_eq!(p.vram_expert_bytes, 8_600_000_000 - 4 * GB - 256 * MIB);
-    // RAM tier: the 18.3 GB budget, to within one expert per layer.
+    // RAM tier: 20.3 - 2 = 18.3 GB are free, but Windows pins at most 45% of 33.4 GB (15.04 GB),
+    // less the engine's 453.6 MB of other pinned memory: 14.58 GB, to within one expert per layer.
+    let budget = 33_412_775_936 * 45 / 100 - l.host_pinned_bytes;
+    assert_eq!(budget, 14_582_174_515);
     let ram = ram_bytes_of(&l, &p.expert_tier);
     assert_eq!(ram, p.ram_expert_bytes);
+    assert!(ram <= budget && ram > budget - 40 * 2_301_952, "{ram}");
     assert!(
-        ram <= 18_300_000_000 && ram > 18_300_000_000 - 40 * 2_301_952,
-        "{ram}"
+        p.notes.iter().any(|n| n.contains("45% of physical RAM")),
+        "{:?}",
+        p.notes
     );
     assert!(count(&p.expert_tier, TIER_FILE) > 0);
     assert_eq!(count(&p.expert_tier, TIER_VRAM), 0);
@@ -325,6 +336,11 @@ fn layout_from_gguf_skips_the_mtp_layer() {
     // One full-attention trunk layer: K and V of 2 heads x 32 x 2 B each, plus the indexer's
     // 2 x 32 halves of 2 B.
     assert_eq!(l.kv_bytes_per_token, 2 * (32 + 32) * 2 + 2 * 32 * 2);
+    // Pinned besides the RAM tier: token_embd, 16 staging slots of one expert, the host buffers.
+    assert_eq!(
+        l.host_pinned_bytes,
+        10 * 34 + 16 * (one / 8) + torsion_plan::HOST_BUFFER_BYTES
+    );
 }
 
 #[test]
@@ -340,11 +356,50 @@ fn a_dense_model_has_no_layout() {
 }
 
 #[test]
+fn pinned_memory_is_capped_by_os() {
+    let l = q4_layout();
+    // Windows, 32 GB with 30 GB free: 45% is 14.4 GB.
+    let mut h = hw(8_600_000_000, None, 30 * GB);
+    h.ram.total_bytes = 32 * GB;
+    assert_eq!(pinned_ram_cap(&h), 14_400_000_000);
+    let p = plan(&h, &l, 4 * GB, &req(32768)).unwrap();
+    let budget = 14_400_000_000 - l.host_pinned_bytes;
+    assert!(p.ram_expert_bytes <= budget && p.ram_expert_bytes > budget - 40 * 2_301_952);
+    // Linux keeps 70%: 22.4 GB, more than the 20.15 GB of experts, so every expert is in RAM.
+    h.os = "linux".into();
+    assert_eq!(pinned_ram_cap(&h), 22_400_000_000);
+    let p = plan(&h, &l, 4 * GB, &req(32768)).unwrap();
+    assert_eq!(p.ram_expert_bytes, total_experts(&l));
+    assert!(
+        !p.notes.iter().any(|n| n.contains("physical RAM")),
+        "{:?}",
+        p.notes
+    );
+    // ...unless less is free: then "available minus the safety margin" is the bound.
+    h.ram.available_bytes = 12 * GB;
+    let p = plan(&h, &l, 4 * GB, &req(32768)).unwrap();
+    assert!(p.ram_expert_bytes <= 10 * GB && p.ram_expert_bytes > 10 * GB - 40 * 2_301_952);
+    // An explicit budget above the cap is taken, with a note (the engine demotes what the driver
+    // refuses to pin).
+    let mut r = req(32768);
+    r.ram_budget = Some(19 * GB);
+    let p = plan(&author_hw(20 * GB), &l, 4 * GB, &r).unwrap();
+    assert!(p.ram_expert_bytes > 19 * GB - 40 * 2_301_952);
+    assert!(
+        p.notes.iter().any(|n| n.contains("pinned-memory limit")),
+        "{:?}",
+        p.notes
+    );
+}
+
+#[test]
 fn ram_safety_margin_is_configurable() {
     let l = q4_layout();
     let mut r = req(32768);
-    r.ram_safety = 6 * GB; // 20.3 - 6 = 14.3 GB of budget
-    let p = plan(&hw(8_600_000_000, None, 20_300_000_000), &l, 4 * GB, &r).unwrap();
+    r.ram_safety = 6 * GB; // 20.3 - 6 = 14.3 GB of budget, below the 45% cap of 64 GB
+    let mut h = hw(8_600_000_000, None, 20_300_000_000);
+    h.ram.total_bytes = 64 * GB;
+    let p = plan(&h, &l, 4 * GB, &r).unwrap();
     assert!(
         p.ram_expert_bytes <= 14_300_000_000
             && p.ram_expert_bytes > 14_300_000_000 - 40 * 2_301_952

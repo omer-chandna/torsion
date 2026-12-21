@@ -7,7 +7,11 @@
 //!    reports it) plus a reserve; what is left is the expert cache. The cache must hold at least
 //!    one layer's experts, else the model does not fit.
 //! 2. The RAM tier gets the RAM available at load minus a safety margin (`ram_safety`, 2 GB by
-//!    default, from `memory.ram_safety_gb`), or the `ram_budget` override.
+//!    default, from `memory.ram_safety_gb`), or the `ram_budget` override. Without the override
+//!    it is also bounded by [`pinned_ram_cap`] (the tier is pinned memory, which the OS cannot page
+//!    out and drivers limit), less what the engine pins besides the tier
+//!    ([`ModelLayout::host_pinned_bytes`]). If the driver still refuses part of the tier, the
+//!    engine demotes those experts to the file tier.
 //! 3. Starting tiers (the reading of M3-R5 taken): in each layer the lowest expert ids go to RAM,
 //!    the rest to the file tier. The RAM budget is shared by the layers in proportion to their
 //!    expert bytes, not spent layer 0 first, because every token touches every layer: filling
@@ -34,6 +38,26 @@ pub const RAM_SAFETY_BYTES: u64 = 2_000_000_000;
 pub const MIN_CTX: u32 = 32768;
 /// VRAM kept back from the cache by default (driver and desktop slack on top of the engine).
 pub const DEFAULT_VRAM_RESERVE: u64 = 256 << 20;
+/// Pinned host memory an engine with experts allocates besides `token_embd`, the file-tier staging
+/// and the RAM tier: its small host buffers (embedding and n-gram rows, router ids, the expert
+/// pointer table). A round figure above qwen4exp's (about 20 MiB at `pf_cols` 2048).
+pub const HOST_BUFFER_BYTES: u64 = 64 << 20;
+/// File-tier staging buffers an engine pins, one expert each (qwen4exp's `kFileStage`).
+pub const FILE_STAGE_SLOTS: u64 = 16;
+
+/// The most pinned host memory the planner gives an engine by default, from the OS and its
+/// physical RAM. Pinned memory cannot be paged out, so it is never all of RAM:
+/// - Windows: 45% of physical RAM. The WDDM driver refuses CUDA pinned allocations past about half
+///   of physical RAM (on a 32 GB machine it refused at 15.0 GiB, 48%); 45% stays below that.
+/// - Other systems: 70% of physical RAM, so the rest of the system keeps room and never swaps.
+pub fn pinned_ram_cap(hw: &HardwareProfile) -> u64 {
+    (u128::from(hw.ram.total_bytes) * u128::from(pinned_ram_percent(hw)) / 100) as u64
+}
+
+/// The share of physical RAM in [`pinned_ram_cap`], in percent.
+pub fn pinned_ram_percent(hw: &HardwareProfile) -> u64 {
+    if hw.os == "windows" { 45 } else { 70 }
+}
 
 /// What the planner needs to know about a model with routed experts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +74,9 @@ pub struct ModelLayout {
     pub table_bytes: u64,
     /// KV cache bytes (fp16) per token, indexer rows included.
     pub kv_bytes_per_token: u64,
+    /// Pinned host memory the engine needs besides the RAM tier: `token_embd` (kept in pinned RAM),
+    /// [`FILE_STAGE_SLOTS`] staging buffers of the largest expert, and [`HOST_BUFFER_BYTES`].
+    pub host_pinned_bytes: u64,
 }
 
 impl ModelLayout {
@@ -112,11 +139,15 @@ impl ModelLayout {
         let (mut dense, mut table) = (0u64, 0u64);
         let mut attn_layers = 0u64;
         let mut indexer_layers = 0u64;
+        let mut token_embd = 0u64;
         for t in &model.tensors {
             let name = t.info.name.as_str();
             let bytes = nbytes(t)?;
             if matches!(name, "token_embd.weight" | "per_layer_token_embd.weight") {
                 table += bytes;
+                if name == "token_embd.weight" {
+                    token_embd = bytes;
+                }
                 continue;
             }
             match layer_of(name) {
@@ -173,6 +204,7 @@ impl ModelLayout {
                 .ok_or_else(|| bad(format!("{arch}.attention.indexer.key_length is missing")))?;
             kv += indexer_layers * 2 * len * 2;
         }
+        let largest_expert = expert_bytes.iter().max().copied().unwrap_or(0) / n_experts;
         Ok(Some(Self {
             dense_vram_bytes: dense,
             n_moe_layers: trunk,
@@ -180,6 +212,7 @@ impl ModelLayout {
             expert_bytes,
             table_bytes: table,
             kv_bytes_per_token: kv,
+            host_pinned_bytes: token_embd + FILE_STAGE_SLOTS * largest_expert + HOST_BUFFER_BYTES,
         }))
     }
 
@@ -202,7 +235,8 @@ fn layer_of(name: &str) -> Option<u32> {
 pub struct PlanRequest {
     /// The context the user asked for.
     pub ctx: u32,
-    /// RAM for the RAM tier; `None` = available RAM minus `ram_safety`.
+    /// RAM for the RAM tier; `None` = available RAM minus `ram_safety`, bounded by
+    /// [`pinned_ram_cap`] less the engine's other pinned memory.
     pub ram_budget: Option<u64>,
     /// RAM kept free of model data when `ram_budget` is `None` (`memory.ram_safety_gb`).
     pub ram_safety: u64,
@@ -368,6 +402,7 @@ pub fn plan(
     }
 
     let available_ram = hw.ram.available_bytes;
+    let cap = pinned_ram_cap(hw);
     let budget = match req.ram_budget {
         Some(b) => {
             if b > available_ram {
@@ -375,9 +410,30 @@ pub fn plan(
                     "RAM budget {b} B is more than the {available_ram} B available now"
                 ));
             }
+            if b.saturating_add(layout.host_pinned_bytes) > cap {
+                notes.push(format!(
+                    "RAM budget {b} B plus {} B of other pinned memory is above the pinned-memory \
+                     limit of {cap} B; experts the driver refuses to pin are read from the files",
+                    layout.host_pinned_bytes
+                ));
+            }
             b
         }
-        None => available_ram.saturating_sub(req.ram_safety),
+        None => {
+            let free = available_ram.saturating_sub(req.ram_safety);
+            let capped = cap.saturating_sub(layout.host_pinned_bytes);
+            if capped < free && capped < total {
+                notes.push(format!(
+                    "RAM tier limited to {} MiB: pinned memory is kept to {} MiB ({}% of physical RAM \
+                     on this OS), less {} MiB the engine pins for token_embd and staging",
+                    capped >> 20,
+                    cap >> 20,
+                    pinned_ram_percent(hw),
+                    layout.host_pinned_bytes >> 20
+                ));
+            }
+            free.min(capped)
+        }
     };
     let budget = budget.min(total);
 

@@ -21,7 +21,7 @@ use tokio_stream::Stream;
 
 use crate::anthropic::AnthropicError;
 use crate::model::ServeError;
-use crate::openai::now;
+use crate::openai::{ApiError, now};
 use crate::usage::{Agent, Record, Served, UsageLog};
 
 /// Headers that describe one connection, not the message: never passed on, in either direction.
@@ -36,19 +36,27 @@ const HOP_BY_HOP: [HeaderName; 8] = [
     header::UPGRADE,
 ];
 
-/// Largest single SSE line buffered while scanning for `message_start` / `message_delta`.
+/// Largest single SSE line buffered while scanning for usage events.
 const MAX_SSE_LINE: usize = 1 << 20;
 /// Largest non-streaming JSON response buffered for usage extraction.
 const MAX_JSON_BODY: usize = 8 << 20;
 
-/// Metadata attached to a forwarded `/v1/messages` request so its response can be metered.
+/// Wire format of a forwarded upstream API, for usage tapping and 502 error formatting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TapFormat {
+    Anthropic,
+    Responses,
+}
+
+/// Metadata attached to a forwarded request so its response can be metered.
 pub(crate) struct Meter {
     pub agent: Agent,
     pub model: String,
+    pub format: TapFormat,
     pub log: UsageLog,
 }
 
-/// Token counts read from a forwarded Anthropic Messages response.
+/// Token counts read from a forwarded frontier response.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Counts {
     pub input: u64,
@@ -62,11 +70,12 @@ pub(crate) struct Upstream {
     base: String,
     /// `host[:port]` of `base`, for error messages.
     host: String,
+    format: TapFormat,
     client: reqwest::Client,
 }
 
 impl Upstream {
-    pub(crate) fn new(base: &str) -> Result<Self, ServeError> {
+    pub(crate) fn new(base: &str, format: TapFormat) -> Result<Self, ServeError> {
         let base = base.trim_end_matches('/').to_string();
         let url = reqwest::Url::parse(&base)
             .map_err(|e| ServeError::Bind(format!("bad upstream URL `{base}`: {e}")))?;
@@ -84,7 +93,12 @@ impl Upstream {
             .connect_timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| ServeError::Bind(format!("cannot set up forwarding to {host}: {e}")))?;
-        Ok(Self { base, host, client })
+        Ok(Self {
+            base,
+            host,
+            format,
+            client,
+        })
     }
 
     pub(crate) fn base(&self) -> &str {
@@ -158,12 +172,22 @@ impl Upstream {
         } else {
             cause.to_string()
         };
-        let mut r = AnthropicError {
-            status: StatusCode::BAD_GATEWAY,
-            kind: "api_error",
-            message: format!("cannot reach the Anthropic API at {}: {what}", self.host),
-        }
-        .into_response();
+        let mut r = match self.format {
+            TapFormat::Anthropic => AnthropicError {
+                status: StatusCode::BAD_GATEWAY,
+                kind: "api_error",
+                message: format!("cannot reach the Anthropic API at {}: {what}", self.host),
+            }
+            .into_response(),
+            TapFormat::Responses => ApiError {
+                status: StatusCode::BAD_GATEWAY,
+                kind: "server_error",
+                param: None,
+                code: Some("upstream_unreachable"),
+                message: format!("cannot reach the Codex upstream at {}: {what}", self.host),
+            }
+            .into_response(),
+        };
         r.headers_mut()
             .insert("x-should-retry", HeaderValue::from_static("true"));
         r
@@ -190,9 +214,10 @@ fn copy_headers(from: &HeaderMap, to: &mut HeaderMap) {
 
 // ----------------------------------------------------------------------------- response metering
 
-/// Extracts Anthropic `usage` counts from either an SSE stream or a JSON body without buffering or
-/// altering the client's copy.
+/// Extracts `usage` counts from either an SSE stream or a JSON body without buffering or altering
+/// the client's copy.
 pub(crate) struct UsageTap {
+    format: TapFormat,
     kind: TapKind,
 }
 
@@ -200,7 +225,7 @@ enum TapKind {
     Sse {
         pending: Vec<u8>,
         skip_line: bool,
-        seen_start: bool,
+        seen: bool,
         counts: Counts,
     },
     Json {
@@ -210,19 +235,21 @@ enum TapKind {
 }
 
 impl UsageTap {
-    pub(crate) fn sse() -> Self {
+    pub(crate) fn sse(format: TapFormat) -> Self {
         Self {
+            format,
             kind: TapKind::Sse {
                 pending: Vec::new(),
                 skip_line: false,
-                seen_start: false,
+                seen: false,
                 counts: Counts::default(),
             },
         }
     }
 
-    pub(crate) fn json() -> Self {
+    pub(crate) fn json(format: TapFormat) -> Self {
         Self {
+            format,
             kind: TapKind::Json {
                 buf: Vec::new(),
                 over_limit: false,
@@ -231,11 +258,12 @@ impl UsageTap {
     }
 
     pub(crate) fn feed(&mut self, bytes: &[u8]) {
+        let format = self.format;
         match &mut self.kind {
             TapKind::Sse {
                 pending,
                 skip_line,
-                seen_start,
+                seen,
                 counts,
             } => {
                 let mut rest = bytes;
@@ -249,7 +277,7 @@ impl UsageTap {
                     }
                     if pending.len() + part.len() <= MAX_SSE_LINE {
                         pending.extend_from_slice(part);
-                        parse_sse_line(pending, seen_start, counts);
+                        parse_sse_line(format, pending, seen, counts);
                     }
                     pending.clear();
                 }
@@ -277,24 +305,25 @@ impl UsageTap {
     }
 
     pub(crate) fn finish(self, complete: bool) -> Option<Counts> {
+        let format = self.format;
         match self.kind {
             TapKind::Sse {
                 pending,
                 skip_line,
-                mut seen_start,
+                mut seen,
                 mut counts,
             } => {
                 if complete && !skip_line && !pending.is_empty() {
-                    parse_sse_line(&pending, &mut seen_start, &mut counts);
+                    parse_sse_line(format, &pending, &mut seen, &mut counts);
                 }
-                seen_start.then_some(counts)
+                seen.then_some(counts)
             }
             TapKind::Json { buf, over_limit } => {
                 if !complete || over_limit {
                     return None;
                 }
                 let v: Value = serde_json::from_slice(&buf).ok()?;
-                parse_json_usage(&v)
+                parse_json_usage(format, &v)
             }
         }
     }
@@ -311,7 +340,7 @@ impl Write for UsageTap {
     }
 }
 
-fn parse_sse_line(line: &[u8], seen_start: &mut bool, counts: &mut Counts) {
+fn parse_sse_line(format: TapFormat, line: &[u8], seen: &mut bool, counts: &mut Counts) {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     let Ok(s) = std::str::from_utf8(line) else {
         return;
@@ -320,25 +349,47 @@ fn parse_sse_line(line: &[u8], seen_start: &mut bool, counts: &mut Counts) {
         return;
     };
     let payload = payload.trim_start();
-    if !payload.contains("\"message_start\"") && !payload.contains("\"message_delta\"") {
-        return;
-    }
-    let Ok(v) = serde_json::from_str::<Value>(payload) else {
-        return;
-    };
-    match v["type"].as_str() {
-        Some("message_start") => {
-            *seen_start = true;
-            apply_usage(&v["message"]["usage"], counts);
+    match format {
+        TapFormat::Anthropic => {
+            if !payload.contains("\"message_start\"") && !payload.contains("\"message_delta\"") {
+                return;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(payload) else {
+                return;
+            };
+            match v["type"].as_str() {
+                Some("message_start") => {
+                    *seen = true;
+                    apply_anthropic_usage(&v["message"]["usage"], counts);
+                }
+                Some("message_delta") => {
+                    apply_anthropic_usage(&v["usage"], counts);
+                }
+                _ => {}
+            }
         }
-        Some("message_delta") => {
-            apply_usage(&v["usage"], counts);
+        TapFormat::Responses => {
+            if !payload.contains("\"response.completed\"")
+                && !payload.contains("\"response.incomplete\"")
+            {
+                return;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(payload) else {
+                return;
+            };
+            if matches!(
+                v["type"].as_str(),
+                Some("response.completed" | "response.incomplete")
+            ) && let Some(c) = extract_responses_usage(&v["response"]["usage"])
+            {
+                *seen = true;
+                *counts = c;
+            }
         }
-        _ => {}
     }
 }
 
-fn apply_usage(u: &Value, counts: &mut Counts) {
+fn apply_anthropic_usage(u: &Value, counts: &mut Counts) {
     if let Some(n) = u["input_tokens"].as_u64() {
         counts.input = n;
     }
@@ -353,21 +404,47 @@ fn apply_usage(u: &Value, counts: &mut Counts) {
     }
 }
 
-fn parse_json_usage(v: &Value) -> Option<Counts> {
-    let u = v.get("usage")?;
+/// OpenAI Responses usage: `input_tokens` includes `input_tokens_details.cached_tokens`, so we
+/// store non-overlapping `input = input_tokens - cached` and `cache_read = cached`.
+fn extract_responses_usage(u: &Value) -> Option<Counts> {
     if !u.is_object() {
         return None;
     }
-    let has_any = u["input_tokens"].as_u64().is_some()
-        || u["output_tokens"].as_u64().is_some()
-        || u["cache_read_input_tokens"].as_u64().is_some()
-        || u["cache_creation_input_tokens"].as_u64().is_some();
-    if !has_any {
+    let input_total = u["input_tokens"].as_u64();
+    let output = u["output_tokens"].as_u64();
+    let cached = u["input_tokens_details"]["cached_tokens"].as_u64();
+    if input_total.is_none() && output.is_none() && cached.is_none() {
         return None;
     }
-    let mut counts = Counts::default();
-    apply_usage(u, &mut counts);
-    Some(counts)
+    let cached = cached.unwrap_or(0);
+    Some(Counts {
+        input: input_total.unwrap_or(0).saturating_sub(cached),
+        cache_read: cached,
+        cache_write: 0,
+        output: output.unwrap_or(0),
+    })
+}
+
+fn parse_json_usage(format: TapFormat, v: &Value) -> Option<Counts> {
+    let u = v.get("usage")?;
+    match format {
+        TapFormat::Anthropic => {
+            if !u.is_object() {
+                return None;
+            }
+            let has_any = u["input_tokens"].as_u64().is_some()
+                || u["output_tokens"].as_u64().is_some()
+                || u["cache_read_input_tokens"].as_u64().is_some()
+                || u["cache_creation_input_tokens"].as_u64().is_some();
+            if !has_any {
+                return None;
+            }
+            let mut counts = Counts::default();
+            apply_anthropic_usage(u, &mut counts);
+            Some(counts)
+        }
+        TapFormat::Responses => extract_responses_usage(u),
+    }
 }
 
 enum Decoder {
@@ -431,7 +508,8 @@ impl Decoder {
                     d.finish().ok()?.finish(true)
                 } else {
                     let _ = d.flush();
-                    std::mem::replace(d.get_mut(), UsageTap::sse()).finish(false)
+                    std::mem::replace(d.get_mut(), UsageTap::sse(TapFormat::Anthropic))
+                        .finish(false)
                 }
             }
             Self::Deflate(mut d) => {
@@ -439,7 +517,8 @@ impl Decoder {
                     d.finish().ok()?.finish(true)
                 } else {
                     let _ = d.flush();
-                    std::mem::replace(d.get_mut(), UsageTap::sse()).finish(false)
+                    std::mem::replace(d.get_mut(), UsageTap::sse(TapFormat::Anthropic))
+                        .finish(false)
                 }
             }
             Self::Brotli(mut d) => {
@@ -491,9 +570,9 @@ fn start_tap(status: StatusCode, headers: &HeaderMap, meter: Meter) -> Option<Ta
         .next()?
         .trim();
     let tap = if ct.eq_ignore_ascii_case("text/event-stream") {
-        UsageTap::sse()
+        UsageTap::sse(meter.format)
     } else if ct.eq_ignore_ascii_case("application/json") {
-        UsageTap::json()
+        UsageTap::json(meter.format)
     } else {
         return None;
     };
@@ -631,7 +710,7 @@ mod tests {
 
     #[test]
     fn sse_usage_is_read_from_start_and_delta() {
-        let mut tap = UsageTap::sse();
+        let mut tap = UsageTap::sse(TapFormat::Anthropic);
         tap.feed(SAMPLE_SSE.as_bytes());
         assert_eq!(tap.finish(true), Some(EXPECTED));
     }
@@ -641,14 +720,14 @@ mod tests {
         let crlf = SAMPLE_SSE.replace('\n', "\r\n");
         let bytes = crlf.as_bytes();
         // Fed one byte at a time.
-        let mut one = UsageTap::sse();
+        let mut one = UsageTap::sse(TapFormat::Anthropic);
         for b in bytes {
             one.feed(std::slice::from_ref(b));
         }
         assert_eq!(one.finish(true), Some(EXPECTED));
         // Cut right inside the message_start JSON payload.
         let cut = crlf.find("\"cache_read_input_tokens\"").unwrap() + 5;
-        let mut two = UsageTap::sse();
+        let mut two = UsageTap::sse(TapFormat::Anthropic);
         two.feed(&bytes[..cut]);
         two.feed(&bytes[cut..]);
         assert_eq!(two.finish(true), Some(EXPECTED));
@@ -657,11 +736,11 @@ mod tests {
     #[test]
     fn json_usage_is_read_from_the_whole_body() {
         let body = br#"{"id":"msg_1","type":"message","usage":{"input_tokens":10,"cache_read_input_tokens":20,"cache_creation_input_tokens":5,"output_tokens":42}}"#;
-        let mut complete = UsageTap::json();
+        let mut complete = UsageTap::json(TapFormat::Anthropic);
         complete.feed(body);
         assert_eq!(complete.finish(true), Some(EXPECTED));
 
-        let mut incomplete = UsageTap::json();
+        let mut incomplete = UsageTap::json(TapFormat::Anthropic);
         incomplete.feed(body);
         assert_eq!(incomplete.finish(false), None);
     }
@@ -683,7 +762,8 @@ mod tests {
         }
 
         for (enc, data) in [("gzip", gz_bytes), ("deflate", zl_bytes), ("br", br_bytes)] {
-            let mut dec = Decoder::for_encoding(Some(enc), UsageTap::sse()).unwrap();
+            let mut dec =
+                Decoder::for_encoding(Some(enc), UsageTap::sse(TapFormat::Anthropic)).unwrap();
             for chunk in data.chunks(7) {
                 dec.feed(chunk);
             }
@@ -694,12 +774,12 @@ mod tests {
     #[test]
     fn unreadable_responses_record_nothing() {
         // SSE stream with no message_start.
-        let mut no_start = UsageTap::sse();
+        let mut no_start = UsageTap::sse(TapFormat::Anthropic);
         no_start.feed(b"event: ping\ndata: {\"type\":\"ping\"}\n\n");
         assert_eq!(no_start.finish(true), None);
 
         // Non-JSON garbage.
-        let mut garbage = UsageTap::json();
+        let mut garbage = UsageTap::json(TapFormat::Anthropic);
         garbage.feed(b"not json at all");
         assert_eq!(garbage.finish(true), None);
 
@@ -711,8 +791,65 @@ mod tests {
         for b in bad.iter_mut().skip(12) {
             *b ^= 0xFF;
         }
-        let mut dec = Decoder::for_encoding(Some("gzip"), UsageTap::sse()).unwrap();
+        let mut dec =
+            Decoder::for_encoding(Some("gzip"), UsageTap::sse(TapFormat::Anthropic)).unwrap();
         dec.feed(&bad);
         assert_eq!(dec.finish(true), None);
+    }
+
+    #[test]
+    fn responses_tap_subtracts_cached_tokens_from_input() {
+        let sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_1\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"sequence_number\":1,\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":1000,\"input_tokens_details\":{\"cached_tokens\":600},\"output_tokens\":80,\"total_tokens\":1080}}}\n\n",
+        );
+        let mut tap = UsageTap::sse(TapFormat::Responses);
+        tap.feed(sse.as_bytes());
+        assert_eq!(
+            tap.finish(true),
+            Some(Counts {
+                input: 400,
+                cache_read: 600,
+                cache_write: 0,
+                output: 80,
+            })
+        );
+
+        let incomplete_sse = concat!(
+            "event: response.incomplete\n",
+            "data: {\"type\":\"response.incomplete\",\"sequence_number\":2,\"response\":{\"id\":\"resp_2\",\"usage\":{\"input_tokens\":500,\"input_tokens_details\":{\"cached_tokens\":100},\"output_tokens\":20}}}\n\n",
+        );
+        let mut tap = UsageTap::sse(TapFormat::Responses);
+        tap.feed(incomplete_sse.as_bytes());
+        assert_eq!(
+            tap.finish(true),
+            Some(Counts {
+                input: 400,
+                cache_read: 100,
+                cache_write: 0,
+                output: 20,
+            })
+        );
+
+        // Without completed/incomplete, SSE records nothing.
+        let mut dropped = UsageTap::sse(TapFormat::Responses);
+        dropped.feed(b"event: response.created\ndata: {\"type\":\"response.created\"}\n\n");
+        assert_eq!(dropped.finish(false), None);
+
+        // JSON response body.
+        let body = br#"{"id":"resp_3","object":"response","usage":{"input_tokens":300,"input_tokens_details":{"cached_tokens":120},"output_tokens":45}}"#;
+        let mut jtap = UsageTap::json(TapFormat::Responses);
+        jtap.feed(body);
+        assert_eq!(
+            jtap.finish(true),
+            Some(Counts {
+                input: 180,
+                cache_read: 120,
+                cache_write: 0,
+                output: 45,
+            })
+        );
     }
 }

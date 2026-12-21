@@ -1,7 +1,7 @@
 use crate::commands;
 use crate::config::Config;
 use crate::connect::store::Store;
-use crate::connect::{self, Meta, claude_code};
+use crate::connect::{self, Meta, claude_code, codex};
 use crate::model_source::CliModelSource;
 use crate::paths;
 use anyhow::{Context, Result};
@@ -43,7 +43,7 @@ fn host_warning(host: &str) -> Option<String> {
 /// Anthropic's API, where Claude Code's own traffic goes unless `connect.anthropic_upstream` says otherwise.
 const ANTHROPIC_API: &str = "https://api.anthropic.com";
 
-/// Where to forward models this server does not run: only while Claude Code is connected (at any scope).
+/// Where to forward Anthropic models this server does not run: only while Claude Code is connected (at any scope).
 pub fn upstream_for(cfg: &Config, connections: &[(String, Meta)]) -> Option<String> {
     connections
         .iter()
@@ -54,6 +54,27 @@ pub fn upstream_for(cfg: &Config, connections: &[(String, Meta)]) -> Option<Stri
                 .clone()
                 .unwrap_or_else(|| ANTHROPIC_API.to_string())
         })
+}
+
+/// Where to forward Codex models this server does not run: only while Codex is connected (at any scope).
+pub fn codex_upstream_for(cfg: &Config, connections: &[(String, Meta)]) -> Option<String> {
+    let conn = connections
+        .iter()
+        .find(|(key, _)| key == codex::ID)
+        .or_else(|| {
+            connections
+                .iter()
+                .find(|(key, _)| connect::agent_of(key) == codex::ID)
+        })?;
+    if let Some(u) = &cfg.connect.codex_upstream {
+        return Some(u.clone());
+    }
+    Some(
+        conn.1
+            .upstream
+            .clone()
+            .unwrap_or_else(|| codex::CHATGPT_UPSTREAM.to_string()),
+    )
 }
 
 /// Accepts what `serve.ctx` accepts: a number, `80K` or `1M`.
@@ -77,10 +98,19 @@ pub fn run(args: Args) -> Result<()> {
         Some(kv) => kv,
         None => cfg.serve_kv().parse().map_err(anyhow::Error::msg)?,
     };
-    let upstream = upstream_for(&cfg, &Store::new(paths::connect_dir()).list());
+    let connections = Store::new(paths::connect_dir()).list();
+    let upstream = upstream_for(&cfg, &connections);
+    let codex_upstream = codex_upstream_for(&cfg, &connections);
     if upstream.is_some() && !torsion_server::is_loopback_host(&args.host) {
         eprintln!(
             "warning: Claude Code is connected, but its own requests are not forwarded to Anthropic while --host \
+             {} is not a loopback address",
+            args.host
+        );
+    }
+    if codex_upstream.is_some() && !torsion_server::is_loopback_host(&args.host) {
+        eprintln!(
+            "warning: Codex is connected, but its own requests are not forwarded upstream while --host \
              {} is not a loopback address",
             args.host
         );
@@ -95,6 +125,7 @@ pub fn run(args: Args) -> Result<()> {
         ctx,
         kv,
         upstream,
+        codex_upstream,
         usage_log: Some(paths::usage_path()),
         ..ServerConfig::default()
     };
@@ -110,14 +141,19 @@ pub fn run(args: Args) -> Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn upstream_only_while_claude_code_is_connected() {
-        let meta = Meta {
+    fn test_meta(upstream: Option<&str>) -> Meta {
+        Meta {
             model: "m".into(),
             port: 8090,
             ctx: 32768,
             scope: "/h".into(),
-        };
+            upstream: upstream.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn upstream_only_while_claude_code_is_connected() {
+        let meta = test_meta(None);
         let mut cfg = Config::default();
         let conn = |keys: &[&str]| -> Vec<(String, Meta)> {
             keys.iter().map(|k| (k.to_string(), meta.clone())).collect()
@@ -139,6 +175,44 @@ mod tests {
             Some("https://llm.corp.example")
         );
         assert_eq!(upstream_for(&cfg, &conn(&["opencode"])), None);
+    }
+
+    #[test]
+    fn codex_upstream_respects_mode_and_config_override() {
+        let mut cfg = Config::default();
+        assert_eq!(codex_upstream_for(&cfg, &[]), None);
+        assert_eq!(
+            codex_upstream_for(&cfg, &[("claude-code".into(), test_meta(None))]),
+            None
+        );
+        // Default ChatGPT subscription mode.
+        assert_eq!(
+            codex_upstream_for(&cfg, &[("codex".into(), test_meta(None))]).as_deref(),
+            Some("https://chatgpt.com/backend-api/codex")
+        );
+        // Connected with --api-key.
+        assert_eq!(
+            codex_upstream_for(
+                &cfg,
+                &[(
+                    "codex@0123456789ab".into(),
+                    test_meta(Some("https://api.openai.com/v1"))
+                )]
+            )
+            .as_deref(),
+            Some("https://api.openai.com/v1")
+        );
+        // Explicit config override wins over connection mode.
+        cfg.set("connect.codex_upstream", "https://gw.corp.example/codex")
+            .unwrap();
+        assert_eq!(
+            codex_upstream_for(
+                &cfg,
+                &[("codex".into(), test_meta(Some("https://api.openai.com/v1")))]
+            )
+            .as_deref(),
+            Some("https://gw.corp.example/codex")
+        );
     }
 
     #[test]

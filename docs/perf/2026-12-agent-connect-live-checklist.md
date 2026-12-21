@@ -29,6 +29,8 @@ between runs):
 | OpenCode, baseline (`--undo`) | — | — | — | — | | | | | |
 | Claude Code, coder connected | | | | | | | | | |
 | Claude Code, baseline (`--undo`) | — | — | — | — | | | | | |
+| Codex, coder connected | | | | | | | | | |
+| Codex, baseline (`--undo`) | — | — | — | — | | | | | |
 
 Pass (spec section 2): frontier output tokens with the coder connected ≤ half of the baseline's, the frontier model
 delegated and reviewed, and the tests pass.
@@ -66,6 +68,24 @@ delegated and reviewed, and the tests pass.
 2. Confirm the coder's work shows under `LOCAL OUT` / `LOCAL IN` / `LOCAL CACHED` for `claude-code`: ______
 3. Run `torsion connect opencode` (to write `X-Torsion-Agent: opencode`), run a quick OpenCode coder turn, and
    confirm `torsion usage --since 1h` attributes it to `opencode` (not `other`) with `-` in the frontier columns:
+   ______
+
+## C4: OpenAI Codex CLI
+
+1. **C4.0 protocol spike:** capture a real `torsion-coder` request payload (ChatGPT subscription login + `--api-key`
+   mode), replace synthetic `crates/torsion-server/tests/fixtures/codex_coder.json`, confirm tool schemas (`function`
+   vs `custom` `apply_patch`), `GET /codex/models` shape, compaction error wording, and any features disabled by
+   `supports_websockets = false`; record findings in `docs/specs/2026-12-16-agent-connect-design.md` §10: ______
+2. Run `torsion connect codex` with existing ChatGPT subscription login and restart `torsion serve`; confirm parent
+   frontier turns forward transparently (`Authorization` + `ChatGPT-Account-ID` intact, zero buffering): ______
+3. Run the multi-file task in Codex: confirm Codex spawns native `torsion-coder`, `torsion-coder` edits files and
+   runs tests using Codex's tools/sandbox, and parent reviews the diff: ______
+4. Confirm `/subagents` shows the running `torsion-coder` thread and mid-turn steering works natively: ______
+5. Compare frontier output tokens against a baseline run with `torsion connect codex --undo`: confirm ≥ 50%
+   frontier output reduction in `torsion usage --since 1h --models` and agreement with Codex's usage display: ______
+6. Confirm `torsion connect codex --undo` restores `~/.codex/config.toml` and `~/.codex/AGENTS.md` byte-identically
+   and removes `~/.codex/agents/torsion-coder.toml`: ______
+7. Confirm connecting both `claude-code` and `codex` to one `torsion serve` works simultaneously without interference:
    ______
 
 ## Anything that broke

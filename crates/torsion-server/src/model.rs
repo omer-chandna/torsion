@@ -102,6 +102,10 @@ pub struct ServerConfig {
     /// are forwarded unchanged: a base URL such as `https://api.anthropic.com`, with no trailing
     /// slash. `None` turns forwarding off; so does a bind that is not a loopback address.
     pub upstream: Option<String>,
+    /// Where Codex `/codex/*` requests for models this server does not run are forwarded unchanged:
+    /// a base URL such as `https://chatgpt.com/backend-api/codex` or `https://api.openai.com/v1`,
+    /// with no trailing slash. `None` turns Codex forwarding off; so does a non-loopback bind.
+    pub codex_upstream: Option<String>,
     /// Where per-request token counts are appended as JSONL. `None` disables usage logging.
     pub usage_log: Option<PathBuf>,
 }
@@ -117,6 +121,7 @@ impl Default for ServerConfig {
             ping_every: Duration::from_secs(10),
             models_timeout: Duration::from_secs(5),
             upstream: None,
+            codex_upstream: None,
             usage_log: None,
         }
     }

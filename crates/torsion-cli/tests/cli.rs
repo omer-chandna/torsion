@@ -850,6 +850,7 @@ fn connect(e: &Env, home: &Path, args: &[&str]) -> assert_cmd::assert::Assert {
         .env("TORSION_AGENT_HOME", home)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
         .arg("connect")
         .args(args)
         .assert()
@@ -1422,4 +1423,281 @@ fn usage_rejects_a_bad_since() {
         .failure()
         .code(2)
         .stderr(predicate::str::contains("s, m, h, d or w"));
+}
+
+#[test]
+fn connect_codex_writes_provider_agent_and_block_preserving_comments() {
+    let (e, home) = connect_env();
+    let codex = home.join(".codex");
+    fs::create_dir_all(&codex).unwrap();
+    let mine = "# Personal Codex config\nmodel = \"gpt-5.2-codex\" # keep this comment\n\n[features]\nmulti_agent = true\n\n[mcp_servers.docs]\ncommand = \"npx\"\n";
+    fs::write(codex.join("config.toml"), mine).unwrap();
+    fs::write(codex.join("AGENTS.md"), "# Mine\nKeep diffs small.\n").unwrap();
+
+    let a = connect(&e, &home, &["codex", "--model", "qwen35-9b:q4_k_m"]).success();
+    let out = stdout(&a);
+    assert_eq!(out.matches('✓').count(), 3, "{out}");
+    assert!(out.contains("torsion connect codex --undo"), "{out}");
+    assert!(
+        out.contains("https://chatgpt.com/backend-api/codex"),
+        "{out}"
+    );
+
+    let cfg_text = fs::read_to_string(codex.join("config.toml")).unwrap();
+    assert!(cfg_text.contains("# Personal Codex config"), "{cfg_text}");
+    assert!(cfg_text.contains("# keep this comment"), "{cfg_text}");
+    let parsed: toml::Value = toml::from_str(&cfg_text).unwrap();
+    assert_eq!(parsed["model"].as_str(), Some("gpt-5.2-codex"));
+    assert_eq!(parsed["model_provider"].as_str(), Some("torsion"));
+    assert_eq!(parsed["features"]["multi_agent"].as_bool(), Some(true));
+    assert_eq!(
+        parsed["mcp_servers"]["docs"]["command"].as_str(),
+        Some("npx")
+    );
+    let prov = &parsed["model_providers"]["torsion"];
+    assert_eq!(prov["name"].as_str(), Some("Torsion"));
+    assert_eq!(
+        prov["base_url"].as_str(),
+        Some("http://127.0.0.1:8090/codex")
+    );
+    assert_eq!(prov["wire_api"].as_str(), Some("responses"));
+    assert_eq!(prov["requires_openai_auth"].as_bool(), Some(true));
+    assert_eq!(prov["supports_websockets"].as_bool(), Some(false));
+
+    let agent_text = fs::read_to_string(codex.join("agents/torsion-coder.toml")).unwrap();
+    let agent: toml::Value = toml::from_str(&agent_text).unwrap();
+    assert_eq!(agent["name"].as_str(), Some("torsion-coder"));
+    assert_eq!(agent["model"].as_str(), Some("qwen35-9b:q4_k_m"));
+    assert!(
+        agent["developer_instructions"]
+            .as_str()
+            .unwrap()
+            .contains("torsion-coder")
+    );
+
+    let agents_md = fs::read_to_string(codex.join("AGENTS.md")).unwrap();
+    assert!(
+        agents_md.contains("# Mine\nKeep diffs small."),
+        "{agents_md}"
+    );
+    assert!(
+        agents_md.contains("<!-- torsion-connect:begin codex -->")
+            && agents_md.contains("<!-- torsion-connect:end codex -->"),
+        "{agents_md}"
+    );
+}
+
+#[test]
+fn connect_codex_undo_is_byte_identical() {
+    // 1. Pre-existing config.toml (with CRLF and comments) + AGENTS.md.
+    let (e, home) = connect_env();
+    let codex = home.join(".codex");
+    fs::create_dir_all(&codex).unwrap();
+    let orig_cfg = b"# Mine\r\nmodel_provider = \"openai\"\r\n\r\n[features]\r\nx = 1\r\n";
+    let orig_md = b"# Notes\r\nBe careful.";
+    fs::write(codex.join("config.toml"), orig_cfg).unwrap();
+    fs::write(codex.join("AGENTS.md"), orig_md).unwrap();
+
+    connect(&e, &home, &["codex", "--model", "m"]).success();
+    connect(&e, &home, &["codex", "--undo"]).success();
+    assert_eq!(fs::read(codex.join("config.toml")).unwrap(), orig_cfg);
+    assert_eq!(fs::read(codex.join("AGENTS.md")).unwrap(), orig_md);
+    assert!(!codex.join("agents/torsion-coder.toml").exists());
+
+    // 2. Clean home where no files existed before connect.
+    let (e2, home2) = connect_env();
+    let codex2 = home2.join(".codex");
+    connect(&e2, &home2, &["codex", "--model", "m"]).success();
+    assert!(codex2.join("config.toml").is_file());
+    assert!(codex2.join("agents/torsion-coder.toml").is_file());
+    assert!(codex2.join("AGENTS.md").is_file());
+    connect(&e2, &home2, &["codex", "--undo"]).success();
+    assert!(!codex2.join("config.toml").exists());
+    assert!(!codex2.join("agents/torsion-coder.toml").exists());
+    assert!(!codex2.join("AGENTS.md").exists());
+}
+
+#[test]
+fn connect_codex_refuses_foreign_model_provider_naming_codex_upstream() {
+    let (e, home) = connect_env();
+    let codex = home.join(".codex");
+    fs::create_dir_all(&codex).unwrap();
+    let mine = "model_provider = \"corp-gateway\"\n\n[model_providers.corp-gateway]\nbase_url = \"https://llm.corp.example/v1\"\n";
+    fs::write(codex.join("config.toml"), mine).unwrap();
+
+    connect(&e, &home, &["codex", "--model", "m"])
+        .failure()
+        .code(1)
+        .stderr(
+            predicate::str::contains("--force")
+                .and(predicate::str::contains("connect.codex_upstream"))
+                .and(predicate::str::contains("model_provider")),
+        );
+    assert_eq!(fs::read_to_string(codex.join("config.toml")).unwrap(), mine);
+    assert!(!codex.join("agents").exists());
+
+    // --force overwrites, and --undo restores byte-identically.
+    connect(&e, &home, &["codex", "--model", "m", "--force"]).success();
+    let after: toml::Value =
+        toml::from_str(&fs::read_to_string(codex.join("config.toml")).unwrap()).unwrap();
+    assert_eq!(after["model_provider"].as_str(), Some("torsion"));
+    connect(&e, &home, &["codex", "--undo"]).success();
+    assert_eq!(fs::read_to_string(codex.join("config.toml")).unwrap(), mine);
+}
+
+#[test]
+fn connect_codex_api_key_flag_selects_openai_api_upstream() {
+    let (e, home) = connect_env();
+    let a = connect(&e, &home, &["codex", "--model", "m", "--api-key"]).success();
+    let out = stdout(&a);
+    assert!(out.contains("https://api.openai.com/v1"), "{out}");
+
+    // Manifest records the OpenAI API upstream so `torsion serve` selects it automatically.
+    let manifest: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(e.home.join("connect/codex/manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        manifest["meta"]["upstream"].as_str(),
+        Some("https://api.openai.com/v1")
+    );
+
+    // CODEX_HOME override is also respected.
+    let (e2, home2) = connect_env();
+    let custom = e2.empty_dir("codex cfg");
+    e2.cmd()
+        .env("TORSION_AGENT_HOME", &home2)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("CODEX_HOME", &custom)
+        .args(["connect", "codex", "--model", "m", "--api-key"])
+        .assert()
+        .success();
+    assert!(custom.join("config.toml").is_file());
+    assert!(custom.join("agents/torsion-coder.toml").is_file());
+    assert!(custom.join("AGENTS.md").is_file());
+    assert!(!home2.join(".codex").exists());
+}
+
+#[test]
+fn connect_codex_project_writes_project_agent_and_agents_md() {
+    let (e, home) = connect_env();
+    let proj = e.empty_dir("my repo");
+    e.cmd()
+        .current_dir(&proj)
+        .env("TORSION_AGENT_HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .args(["connect", "codex", "--model", "m", "--project"])
+        .assert()
+        .success();
+
+    // User-level config.toml holds model_providers.torsion (Codex ignores model_provider in project config).
+    assert!(home.join(".codex/config.toml").is_file());
+    assert!(!proj.join(".codex/config.toml").exists());
+    // Agent and AGENTS.md are project-local.
+    assert!(proj.join(".codex/agents/torsion-coder.toml").is_file());
+    assert!(proj.join("AGENTS.md").is_file());
+    assert!(!home.join(".codex/agents/torsion-coder.toml").exists());
+    assert!(!home.join(".codex/AGENTS.md").exists());
+
+    // Undo restores everything cleanly.
+    e.cmd()
+        .current_dir(&proj)
+        .env("TORSION_AGENT_HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .args(["connect", "codex", "--project", "--undo"])
+        .assert()
+        .success();
+    assert!(!home.join(".codex/config.toml").exists());
+    assert!(!proj.join(".codex/agents/torsion-coder.toml").exists());
+    assert!(!proj.join("AGENTS.md").exists());
+}
+
+#[test]
+fn connect_status_lists_codex_alongside_claude_code_and_opencode() {
+    let (e, home) = connect_env();
+    let before = stdout(&connect(&e, &home, &["--status"]).success());
+    for agent in ["opencode", "claude-code", "codex"] {
+        let row = before
+            .lines()
+            .find(|l| l.starts_with(agent))
+            .unwrap_or_else(|| panic!("{before}"));
+        assert!(row.contains("not connected"), "{row}");
+    }
+    connect(&e, &home, &["codex", "--model", "m", "--port", "1"]).success();
+    let after = stdout(&connect(&e, &home, &["--status"]).success());
+    let row = after
+        .lines()
+        .find(|l| l.starts_with("codex"))
+        .unwrap_or_else(|| panic!("{after}"));
+    assert!(row.contains("user") && row.contains(" m "), "{row}");
+    assert!(
+        after
+            .lines()
+            .any(|l| l.starts_with("claude-code") && l.contains("not connected")),
+        "{after}"
+    );
+    assert!(
+        after
+            .lines()
+            .any(|l| l.starts_with("opencode") && l.contains("not connected")),
+        "{after}"
+    );
+}
+
+#[test]
+fn usage_reports_codex_local_and_frontier_rows() {
+    let e = Env::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let lines = [
+        serde_json::json!({
+            "ts": now - 60, "agent": "codex", "model": "gpt-5.2-codex",
+            "served": "upstream", "input": 350, "cache_read": 650, "cache_write": 0, "output": 90
+        }),
+        serde_json::json!({
+            "ts": now - 30, "agent": "codex", "model": "qwen35-9b:q4_k_m",
+            "served": "local", "input": 400, "cache_read": 1200, "cache_write": 0, "output": 500
+        }),
+    ];
+    let log: String = lines.iter().map(|v| format!("{v}\n")).collect();
+    fs::create_dir_all(&e.home).unwrap();
+    fs::write(e.home.join("usage.jsonl"), log).unwrap();
+
+    let table = stdout(&e.cmd().args(["usage", "--since", "1h"]).assert().success());
+    let row = table
+        .lines()
+        .find(|l| l.starts_with("codex"))
+        .unwrap_or_else(|| panic!("{table}"));
+    assert!(row.contains("500") && row.contains("90"), "{row}");
+
+    let json_out = stdout(
+        &e.cmd()
+            .args(["usage", "--since", "1h", "--models", "--json"])
+            .assert()
+            .success(),
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    let arr = parsed.as_array().unwrap();
+    assert_eq!(arr.len(), 2, "{parsed}");
+    assert!(
+        arr.iter().any(|r| r["agent"] == "codex"
+            && r["model"] == "gpt-5.2-codex"
+            && r["frontier"]["output"] == 90
+            && r["frontier"]["input"] == 350
+            && r["frontier"]["cache_read"] == 650),
+        "{parsed}"
+    );
+    assert!(
+        arr.iter().any(|r| r["agent"] == "codex"
+            && r["model"] == "qwen35-9b:q4_k_m"
+            && r["local"]["output"] == 500),
+        "{parsed}"
+    );
 }

@@ -29,7 +29,7 @@
 
 ## 2. Current Status Snapshot (2026-12-21)
 
-- **State:** **WAITING FOR PC REMOTE SESSION (RTX 4060)** — All cloud/CPU-only work for Agent Connect (C0–C3) and Engine M3 (`feat/m3-qwen4exp-engine`) is complete and CI-green. Resume on the author's RTX 4060 PC to run the M3 GPU parity/gate tests and C1–C3 live gates.
+- **State:** **WAITING FOR PC REMOTE SESSION (RTX 4060)** — All cloud/CPU-only work for Agent Connect (C0–C4) and Engine M3 (`feat/m3-qwen4exp-engine`) is complete and CI-green. Resume on the author's RTX 4060 PC to run the M3 GPU parity/gate tests, C4.0 Codex protocol spike, and C1–C4 live gates.
 - **Open PRs:** none (keep empty when handing off).
 - **Active unmerged branches on `origin`:**
   - `feat/m3-qwen4exp-engine` (HEAD `15f4b57`, CI green including `cuda-compile` on CUDA 12.8.1) — Engine Milestone M3 Tasks 1–9 + Task 10 catalog/tests are implemented and CUDA-compiled; waiting for RTX 4060 PC session for GPU parity (`check_ops.cu`), `qwen4exp_gpu`, 6/6 `llama.cpp` greedy gate, and perf logging (Task 10).
@@ -45,7 +45,7 @@
 | **C1** | `torsion connect opencode`, backup/undo, `--status`, `torsion-coder` assets | Code Done; Live Gate Open | PR #4 (`main`) | Live checklist in `docs/perf/2026-12-agent-connect-live-checklist.md`. |
 | **C2** | Anthropic Messages front door, SSE streaming, pass-through proxy, `torsion connect claude-code` | Code Done + Deferred Polish Merged; Live Gate Open | PR #5, PR #6 (`main`) | See deferred triage below & live checklist. |
 | **C3** | Usage accounting (`usage.jsonl`, streaming frontier meter, `torsion usage`) | Code Done; Live Gate Open | PR #7 (`main`) | Tasks 1–3 merged; Task 4 live gate on author's machine. |
-| **C4** | OpenAI Codex CLI (`responses.rs`, `/codex/*` pass-through + usage tap, `torsion connect codex`) | Planned (awaiting C4.0 PC spike) | `main` (plan) | Plan in `docs/plans/2026-12-21-c4-connect-codex.md`; starts with C4.0 protocol spike on PC. |
+| **C4** | OpenAI Codex CLI (`responses.rs`, `/codex/*` pass-through + usage tap, `torsion connect codex`) | Code Done (Tasks 1–4); Awaiting C4.0 PC Spike & Live Gate | `feat/c4-connect-codex` → `main` | Uses synthetic `tests/fixtures/codex_coder.json` until C4.0 spike captures real Codex traffic on PC. |
 
 ### C2 Deferred Review Items (from PR #5)
 
@@ -69,6 +69,9 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 1. **C1 (OpenCode):** run the multi-file task with coder connected vs. baseline (`--undo`), confirm frontier output drops ≥ 50% and undo is byte-identical.
 2. **C2 (Claude Code):** run on a subscription login; verify `Authorization` pass-through, `disallowedTools: Agent`, `/context` unaffected by `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, compaction behavior, and ≥ 50% frontier output drop.
 3. **C3 (`torsion usage`):** compare `torsion usage --since 1h --models` against Claude Code's `/cost` (must match within 1% per model) and verify OpenCode coder attribution (`X-Torsion-Agent: opencode`).
+4. **C4 (OpenAI Codex CLI — C4.0 spike + live gate):**
+   - Run C4.0 protocol capture against real Codex CLI (ChatGPT subscription login + `--api-key`), replace synthetic `crates/torsion-server/tests/fixtures/codex_coder.json`, verify `apply_patch` (`custom` vs `function`) tool format, `/codex/models` shape, compaction error wording, and any `supports_websockets = false` feature loss; append findings to `docs/specs/2026-12-16-agent-connect-design.md` §10.
+   - Run `torsion connect codex` (ChatGPT login) and restart `torsion serve`; verify transparent pass-through (`Authorization` + `ChatGPT-Account-ID`), native `torsion-coder` subagent delegation + `/subagents` steering, ≥ 50% frontier output drop in `torsion usage --since 1h --models`, byte-identical `--undo`, and simultaneous coexistence with `claude-code`.
 
 ---
 
@@ -125,4 +128,5 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
   - Merged PR #6 (`fix/c2-deferred-polish`): resolved high-value C2 deferred review items and added `AGENT_MEMORY.md`.
   - Merged PR #7 (`feat/c3-usage`): implemented Agent Connect C3 (`usage.rs`, frontier streaming meter, `torsion usage`).
   - Built M3 `qwen4exp/cuda` online on `feat/m3-qwen4exp-engine` (`c2de069`..`15f4b57`): CPU scalar reference + Python PLE hash check, full CUDA engine + plugin wiring, `check_ops.cu`, `qwen4exp_gpu.rs`, and catalog KV bytes fix; verified all 4 CI jobs green including CUDA 12.8.1 compile (`cuda-compile`). Left unmerged (no open PR) pending RTX 4060 GPU test run.
-  - Next up on PC remote session: run `check_ops`, `qwen4exp_gpu`, `llama_match.py`, and M3 Task 10 perf logging, plus manual live gates for Agent Connect C1–C3.
+  - Built Agent Connect C4 (OpenAI Codex CLI) Tasks 1–4 on `feat/c4-connect-codex`: OpenAI Responses API front door (non-streaming + streaming SSE with keepalives), `/codex/*` pass-through proxy + model merge + Responses `UsageTap` (`Agent::Codex`), `torsion connect codex` with comment-preserving `toml_edit`, backup/undo, `--api-key`, `--project`, `connect.codex_upstream`, and `torsion serve`/`usage` wiring. Synthetic fixture `tests/fixtures/codex_coder.json` in place pending C4.0 protocol spike on PC.
+  - Next up on PC remote session: run M3 GPU tests (`check_ops`, `qwen4exp_gpu`, `llama_match.py`, perf logging), C4.0 Codex protocol spike, and manual live gates for Agent Connect C1–C4.

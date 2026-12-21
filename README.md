@@ -121,17 +121,37 @@ Every request goes to `torsion serve`. The coder's run on the local model; every
 
 Behind a gateway, Claude Code turns off a few account features that Torsion cannot turn back on. Today that is settings sync: your Claude Code settings do not sync to your other devices while connected. Connect lists them and asks whether to go on: `y`es, `n`o (the default; nothing changes), or `a`lways (go on, and stop asking: it sets `connect.accept_feature_loss`). Without a terminal, pass `--yes`. `--undo` puts the three files back as they were, as for OpenCode.
 
+### Connect Codex
+
+`torsion connect codex` does the same for OpenAI Codex CLI: your frontier model (on a ChatGPT Plus/Pro/Team subscription login or OpenAI API key) keeps the conversation, plans and reviews, and delegates substantial coding to a native `torsion-coder` subagent running locally over the OpenAI Responses API (`/codex/responses` and local-only `/v1/responses`).
+
+```
+torsion connect codex                          # ChatGPT subscription login (default)
+torsion connect codex --api-key                # OpenAI API key login (https://api.openai.com/v1)
+torsion connect codex --model qwen35-9b:q4_k_m --ctx 80K
+torsion connect codex --project                # project-local agent + AGENTS.md (provider stays user-level)
+torsion connect codex --undo
+```
+
+It writes three things (keeping existing comments, `[profiles.*]`, `[mcp_servers.*]` and `[features]` untouched):
+
+- `model_provider = "torsion"` and `[model_providers.torsion]` (`base_url = "http://127.0.0.1:<port>/codex"`, `wire_api = "responses"`, `requires_openai_auth = true`, `supports_websockets = false`) in `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`);
+- the subagent, `~/.codex/agents/torsion-coder.toml` (or `./.codex/agents/torsion-coder.toml` with `--project`);
+- a marked delegation block in `~/.codex/AGENTS.md` (or `./AGENTS.md` with `--project`).
+
+Local models run on `torsion serve`; everything else forwards byte-for-byte to `https://chatgpt.com/backend-api/codex` (or `https://api.openai.com/v1` with `--api-key`, or `connect.codex_upstream` if set) on loopback only, with `Authorization` and `ChatGPT-Account-ID` untouched. **Restart `torsion serve` after connect** (and after undo), and keep it running while you use Codex. Because Codex mounts under `/codex`, `claude-code`, `opencode`, and `codex` can all stay connected to one `torsion serve` at the same time. If `config.toml` already points `model_provider` at a custom gateway, connect refuses and names `torsion config set connect.codex_upstream <url>`.
+
 ### Usage
 
 `torsion serve` appends one JSON line per completed request to `usage.jsonl` in the data directory (beside `connect/`). Each line stores only timestamp, agent, model, local/upstream and token counts — never prompts, completions, headers or credentials.
 
 ```bash
 torsion usage --since 7d          # summary per agent (units: s, m, h, d, w)
-torsion usage --since 1h --models # split by model to compare with Claude Code's /cost
+torsion usage --since 1h --models # split by model to compare with Claude Code's /cost or Codex usage
 torsion usage --json              # raw counts (input, cache_read, cache_write, output)
 ```
 
-`LOCAL IN` / `FRONTIER IN` show non-cached input tokens (for frontier models, `input_tokens + cache_creation_input_tokens`); `LOCAL CACHED` / `FRONTIER CACHED` show cache reads (`cache_read_input_tokens`). OpenCode talks to its frontier provider directly, so its frontier columns stay `-`. If you connected OpenCode before `torsion usage` landed, run `torsion connect opencode` once more so OpenCode sends `X-Torsion-Agent: opencode` (otherwise its requests count under `other`, unless its `User-Agent` names OpenCode).
+`LOCAL IN` / `FRONTIER IN` show non-cached input tokens (for Anthropic frontier models, `input_tokens + cache_creation_input_tokens`; for OpenAI Responses / Codex, `input_tokens - cached_tokens`); `LOCAL CACHED` / `FRONTIER CACHED` show cache reads (`cache_read_input_tokens` / `cached_tokens`). OpenCode talks to its frontier provider directly, so its frontier columns stay `-`. If you connected OpenCode before `torsion usage` landed, run `torsion connect opencode` once more so OpenCode sends `X-Torsion-Agent: opencode` (otherwise its requests count under `other`, unless its `User-Agent` names OpenCode).
 
 `torsion bench` runs six coding prompts (warm-up, then the best of `--reps` runs of 256 tokens each), prints decode and prompt tokens per second per task and their geometric mean, and with `--output` saves those numbers and the generated tokens as JSON.
 

@@ -45,6 +45,7 @@
 | **C1** | `torsion connect opencode`, backup/undo, `--status`, `torsion-coder` assets | Code Done; Live Gate Open | PR #4 (`main`) | Live checklist in `docs/perf/2026-12-agent-connect-live-checklist.md`. |
 | **C2** | Anthropic Messages front door, SSE streaming, pass-through proxy, `torsion connect claude-code` | Code Done + Deferred Polish Merged; Live Gate Open | PR #5, PR #6 (`main`) | See deferred triage below & live checklist. |
 | **C3** | Usage accounting (`usage.jsonl`, streaming frontier meter, `torsion usage`) | Code Done; Live Gate Open | PR #7 (`main`) | Tasks 1–3 merged; Task 4 live gate on author's machine. |
+| **C4** | OpenAI Codex CLI (`responses.rs`, `/codex/*` pass-through + usage tap, `torsion connect codex`) | Planned (awaiting C4.0 PC spike) | `main` (plan) | Plan in `docs/plans/2026-12-21-c4-connect-codex.md`; starts with C4.0 protocol spike on PC. |
 
 ### C2 Deferred Review Items (from PR #5)
 

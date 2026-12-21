@@ -42,6 +42,7 @@ mod openai;
 pub mod parse;
 mod proxy;
 mod render;
+mod responses;
 mod usage;
 
 pub use app::{AppState, bind, is_loopback_host, router, serve, serve_listener, serve_until};

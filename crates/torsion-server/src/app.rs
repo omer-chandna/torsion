@@ -28,6 +28,7 @@ use crate::model::{Event, Hook, Job, ModelSource, Msg, Route, ServeError, Server
 use crate::openai::{ApiError, ChatRequest, openai_render};
 use crate::proxy::{Meter, Upstream};
 use crate::render::MsgStream;
+use crate::responses::{self, ResponsesError};
 use crate::usage::{Agent, UsageLog};
 
 /// Largest request body served here (forwarded bodies have no limit). It bounds the length of one word, not the work: merging a word is
@@ -111,6 +112,8 @@ pub fn router(state: AppState) -> Router {
         .route("/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .route("/chat/completions", post(chat))
+        .route("/v1/responses", post(responses_local))
+        .route("/responses", post(responses_local))
         // Forwarded bodies have no size limit; `routed` applies it to the ones served here.
         .route(
             "/v1/messages",
@@ -706,6 +709,65 @@ async fn count_tokens(
             Some(_) => {}
             None => {
                 return AnthropicError::from(ApiError::server("the request was dropped"))
+                    .into_response();
+            }
+        }
+    }
+}
+
+fn responses_agent(headers: &HeaderMap) -> Agent {
+    let explicit = headers.get_all("x-torsion-agent").iter().any(|v| {
+        v.to_str()
+            .is_ok_and(|s| s.trim().eq_ignore_ascii_case("codex"))
+    });
+    if explicit {
+        return Agent::Codex;
+    }
+    let ua = headers.get_all(header::USER_AGENT).iter().any(|v| {
+        v.to_str()
+            .is_ok_and(|s| s.to_ascii_lowercase().contains("codex"))
+    });
+    if ua { Agent::Codex } else { Agent::Other }
+}
+
+async fn responses_local(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let body = match body {
+        Ok(b) => b,
+        Err(e) if e.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE => {
+            return ResponsesError::from(ApiError::too_large(format!(
+                "the request body is over the {BODY_LIMIT_TEXT} limit"
+            )))
+            .into_response();
+        }
+        Err(e) => return ResponsesError::invalid(e.body_text()).into_response(),
+    };
+    serve_responses_local(&s, &body, responses_agent(&headers)).await
+}
+
+async fn serve_responses_local(s: &AppState, body: &[u8], agent: Agent) -> Response {
+    let (req, stream) = match responses::to_chat(body, agent) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    if stream {
+        return ResponsesError::invalid("streaming is not yet enabled on this endpoint")
+            .into_response();
+    }
+    let mut rx = match enqueue(s, req) {
+        Ok(rx) => rx,
+        Err(e) => return ResponsesError::from(e).into_response(),
+    };
+    loop {
+        match rx.recv().await {
+            Some(Msg::Done(c)) => return axum::Json(responses::response_json(&c)).into_response(),
+            Some(Msg::Fail(e)) => return ResponsesError::from(e).into_response(),
+            Some(_) => {}
+            None => {
+                return ResponsesError::from(ApiError::server("the request was dropped"))
                     .into_response();
             }
         }

@@ -95,7 +95,8 @@ fn agent_rank(a: Agent) -> u8 {
     match a {
         Agent::ClaudeCode => 0,
         Agent::Opencode => 1,
-        Agent::Other => 2,
+        Agent::Codex => 2,
+        Agent::Other => 3,
     }
 }
 
@@ -103,6 +104,7 @@ fn agent_label(a: Agent) -> &'static str {
     match a {
         Agent::ClaudeCode => "claude-code",
         Agent::Opencode => "opencode",
+        Agent::Codex => "codex",
         Agent::Other => "other",
     }
 }

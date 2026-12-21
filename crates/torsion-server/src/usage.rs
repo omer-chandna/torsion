@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 pub enum Agent {
     ClaudeCode,
     Opencode,
+    Codex,
     #[default]
     Other,
 }

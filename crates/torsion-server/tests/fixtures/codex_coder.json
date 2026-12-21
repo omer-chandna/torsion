@@ -1,0 +1,115 @@
+{
+  "model": "toy-a",
+  "instructions": "You are torsion-coder, a focused coding subagent. Implement exactly the task given.",
+  "max_output_tokens": 32000,
+  "stream": false,
+  "store": false,
+  "parallel_tool_calls": true,
+  "truncation": "auto",
+  "reasoning": {"effort": "medium", "summary": "auto"},
+  "include": ["reasoning.encrypted_content"],
+  "prompt_cache_key": "codex-session-synthetic-01",
+  "tools": [
+    {
+      "type": "function",
+      "name": "shell_command",
+      "description": "Runs a shell command in the workspace.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "command": {"type": "string"},
+          "workdir": {"type": "string"}
+        },
+        "required": ["command"]
+      }
+    },
+    {
+      "type": "function",
+      "name": "read_file",
+      "description": "Reads a file from disk.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string"}
+        },
+        "required": ["path"]
+      }
+    },
+    {
+      "type": "custom",
+      "name": "apply_patch",
+      "description": "Applies a unified patch to files in the workspace."
+    },
+    {
+      "type": "web_search"
+    }
+  ],
+  "input": [
+    {
+      "type": "message",
+      "role": "user",
+      "content": [
+        {"type": "input_text", "text": "Add a test for parse_ctx."}
+      ]
+    },
+    {
+      "type": "reasoning",
+      "id": "rs_01",
+      "summary": [{"type": "summary_text", "text": "I should inspect config.rs first."}],
+      "encrypted_content": "ZW5jcnlwdGVk"
+    },
+    {
+      "type": "message",
+      "role": "assistant",
+      "content": [
+        {"type": "output_text", "text": "Reading the file."}
+      ]
+    },
+    {
+      "type": "function_call",
+      "id": "fc_01",
+      "call_id": "call_01",
+      "name": "read_file",
+      "arguments": "{\"path\":\"src/config.rs\"}"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "call_01",
+      "output": "pub fn parse_ctx(s: &str) {}"
+    },
+    {
+      "type": "custom_tool_call",
+      "id": "ctc_01",
+      "call_id": "call_02",
+      "name": "apply_patch",
+      "input": "*** Begin Patch\n*** End Patch"
+    },
+    {
+      "type": "custom_tool_call_output",
+      "call_id": "call_02",
+      "output": "Success. Updated 1 file."
+    },
+    {
+      "type": "function_call",
+      "id": "fc_02",
+      "call_id": "call_03",
+      "name": "shell_command",
+      "arguments": "{\"command\":\"cargo test\"}"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "call_03",
+      "output": [
+        {"type": "input_text", "text": "test result: ok"},
+        {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
+      ]
+    },
+    {
+      "type": "message",
+      "role": "user",
+      "content": [
+        {"type": "input_text", "text": "Keep going."}
+      ]
+    }
+  ]
+}

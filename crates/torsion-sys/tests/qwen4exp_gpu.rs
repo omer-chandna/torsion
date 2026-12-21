@@ -14,6 +14,8 @@ use std::process::{Command, Stdio};
 #[cfg(feature = "cuda")]
 use std::path::PathBuf;
 #[cfg(feature = "cuda")]
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+#[cfg(feature = "cuda")]
 use std::sync::{Arc, Mutex, MutexGuard};
 
 #[cfg(feature = "cuda")]
@@ -21,7 +23,7 @@ use sha2::{Digest, Sha256};
 #[cfg(feature = "cuda")]
 use torsion_sys::engine::{Engine, EngineDesc, NativeEngine, Status};
 #[cfg(feature = "cuda")]
-use torsion_sys::io::{Placement, ShardIo, TIER_FILE, TIER_RAM};
+use torsion_sys::io::{HostIo, Placement, ShardIo, TIER_FILE, TIER_RAM};
 #[cfg(feature = "cuda")]
 use torsion_sys::plugin::CudaPlugin;
 
@@ -173,6 +175,20 @@ struct RefTask {
 struct RefFile {
     logits_sha256: Option<String>,
     tasks: Vec<RefTask>,
+    llama_configs: Vec<LlamaConfig>,
+}
+
+/// One entry of the reference's `llama_configs`: libllama b13259's greedy tokens under one
+/// configuration (`bench/llama_configs.py`).
+#[cfg(feature = "cuda")]
+struct LlamaConfig {
+    name: String,
+    /// Expert products on the GPU with q8_1 activations, as Torsion computes them.
+    gpu_experts: bool,
+    /// Run through a debug path (an eval callback); never used for a floor.
+    debug: bool,
+    /// Per task: the greedy tokens.
+    greedy_tokens: std::collections::BTreeMap<String, Vec<i32>>,
 }
 
 fn ids(v: &serde_json::Value) -> Vec<i32> {
@@ -215,12 +231,141 @@ fn load_reference_file() -> RefFile {
     let text =
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let v: serde_json::Value = serde_json::from_str(&text).expect("reference is JSON");
+    let llama_configs = v["llama_configs"]
+        .as_object()
+        .expect(
+            "llama_configs in bench/data/qwen4_35b_reference.json (bench/llama_configs.py --merge)",
+        )
+        .iter()
+        .map(|(name, c)| LlamaConfig {
+            name: name.clone(),
+            gpu_experts: c["gpu_experts"].as_bool().expect("gpu_experts"),
+            debug: c["debug"].as_bool().expect("debug"),
+            greedy_tokens: c["greedy_tokens"]
+                .as_object()
+                .expect("greedy_tokens")
+                .iter()
+                .map(|(t, ids_v)| (t.clone(), ids(ids_v)))
+                .collect(),
+        })
+        .collect();
     RefFile {
         logits_sha256: v
             .get("logits_sha256")
             .and_then(|s| s.as_str())
             .map(str::to_string),
         tasks: load_reference(),
+        llama_configs,
+    }
+}
+
+/// Length of the common prefix of two token lists.
+#[cfg(feature = "cuda")]
+fn agreed(a: &[i32], b: &[i32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// The floor for `task`: the shortest agreement with the frozen reference (config C) among the
+/// recorded llama.cpp configurations closest to Torsion's arithmetic, those that multiply the
+/// experts on the GPU with q8_1 activations (`gpu_experts`, not `debug`). Returns the agreement
+/// and every configuration that diverges there, with its token at the divergence.
+#[cfg(feature = "cuda")]
+fn llama_floor(rf: &RefFile, task: &RefTask) -> (usize, Vec<(String, i32)>) {
+    let close: Vec<&LlamaConfig> = rf
+        .llama_configs
+        .iter()
+        .filter(|c| c.gpu_experts && !c.debug)
+        .collect();
+    assert!(
+        !close.is_empty(),
+        "no GPU-expert llama.cpp configuration recorded"
+    );
+    let agree = |c: &LlamaConfig| {
+        let toks = c
+            .greedy_tokens
+            .get(&task.name)
+            .unwrap_or_else(|| panic!("{} has no tokens for {}", c.name, task.name));
+        agreed(toks, &task.greedy_tokens)
+    };
+    let floor = close.iter().map(|c| agree(c)).min().unwrap();
+    let at = close
+        .iter()
+        .filter(|c| agree(c) == floor && floor < task.greedy_tokens.len())
+        .map(|c| (c.name.clone(), c.greedy_tokens[&task.name][floor]))
+        .collect();
+    (floor, at)
+}
+
+/// Greedy decode: the prefill's argmax, then one token per forward, `n` tokens in all.
+#[cfg(feature = "cuda")]
+fn greedy(e: &mut NativeEngine, prompt: &[i32], n: usize) -> Vec<i32> {
+    let pf = e.prefill(prompt, 0, &[], false).expect("prefill");
+    let mut got = vec![pf.first];
+    let mut pos = prompt.len();
+    while got.len() < n {
+        let next = e.forward(&[*got.last().unwrap()], pos).expect("forward");
+        got.push(next[0]);
+        pos += 1;
+    }
+    got
+}
+
+/// Teacher-forced next-token agreement along `want`: after the prompt and each of `want[..k]`,
+/// does the argmax equal `want[k]`? Counts the matches over all `want.len()` positions.
+#[cfg(feature = "cuda")]
+fn teacher_forced(e: &mut NativeEngine, prompt: &[i32], want: &[i32]) -> usize {
+    let pf = e.prefill(prompt, 0, &[], false).expect("prefill");
+    let mut hits = usize::from(pf.first == want[0]);
+    for k in 0..want.len() - 1 {
+        let next = e
+            .forward(&[want[k]], prompt.len() + k)
+            .expect("teacher-forced forward");
+        hits += usize::from(next[0] == want[k + 1]);
+    }
+    hits
+}
+
+/// The pinned `prefill_logits_sha256` of a reference task.
+#[cfg(feature = "cuda")]
+fn pinned_sha(name: &str) -> String {
+    load_reference()
+        .into_iter()
+        .find(|t| t.name == name)
+        .and_then(|t| t.prefill_logits_sha256)
+        .unwrap_or_else(|| panic!("prefill_logits_sha256 of {name} pinned in the reference"))
+}
+
+/// A [`HostIo`] over the shards that fails the Nth expert-sized read (64 KiB or more: an expert
+/// matrix, never a PLE row) once armed.
+#[cfg(feature = "cuda")]
+struct FailingIo {
+    inner: ShardIo,
+    armed: AtomicBool,
+    countdown: AtomicI64,
+}
+
+#[cfg(feature = "cuda")]
+impl FailingIo {
+    fn arm(&self, nth: i64) {
+        self.countdown.store(nth, Ordering::SeqCst);
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    fn disarm(&self) {
+        self.armed.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl HostIo for FailingIo {
+    fn read_at(&self, file: i32, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        if dst.len() >= 64 << 10
+            && self.armed.load(Ordering::SeqCst)
+            && self.countdown.fetch_sub(1, Ordering::SeqCst) == 1
+        {
+            return Err(std::io::Error::other("injected expert read failure"));
+        }
+        self.inner.read_at(file, offset, dst)
     }
 }
 
@@ -373,39 +518,44 @@ fn qwen4exp_placement_does_not_change_bits() {
         .find(|t| t.name == "implement")
         .expect("implement")
         .prompt_tokens;
-
-    // 1. Planner's placement on this machine (capped to 4 GiB RAM so Windows WDDM never swaps,
-    //    or full planner if available; we explicitly test one-layer VRAM cache + 1/3 file tier below).
-    let plan_pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
-    let sha_planned = {
-        let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &plan_pl);
+    let want = pinned_sha("implement");
+    let sha_of = |pl: &Placement, overrides: &[(&str, i32)]| {
+        let mut eng = create_with_placement(&desc, MAX_SEQ, overrides, pl);
         prefill_sha(&mut eng, prompt)
     };
 
-    // 2. VRAM cache of exactly one layer (layers 32-39: 256 * 2,301,952 = 589,299,712 B) + modest RAM tier.
+    // 1. The planner's default placement on this machine (no RAM budget): the largest RAM tier
+    //    the pinned-memory cap allows. Experts the driver still refuses are demoted to the file
+    //    tier by the engine.
+    let plan_pl = planned_placement(&desc, MAX_SEQ, &[], None);
+    let n_ram = plan_pl
+        .expert_tier
+        .iter()
+        .filter(|&&t| t == TIER_RAM)
+        .count();
+    eprintln!(
+        "default placement: VRAM cache {} MiB, RAM tier {} MiB ({n_ram} experts)",
+        plan_pl.vram_expert_bytes >> 20,
+        plan_pl.ram_expert_bytes >> 20
+    );
+    assert_eq!(sha_of(&plan_pl, &[]), want, "default placement");
+
+    // 2. Every expert starts in RAM: more than this machine pins (on Windows the driver refuses
+    //    at about half of physical RAM), so the engine pins what it can and demotes the rest.
+    let mut all_ram = plan_pl.clone();
+    all_ram.expert_tier = vec![TIER_RAM; 40 * 256];
+    all_ram.ram_expert_bytes = 40 * 256 * 2_301_952;
+    assert_eq!(sha_of(&all_ram, &[]), want, "every expert in the RAM tier");
+
+    // 3. A VRAM cache of exactly one layer (layers 32-39: 256 * 2,301,952 = 589,299,712 B).
     let one_layer_bytes = 256u64 * 2_301_952;
     let mut one_layer_pl = plan_pl.clone();
     one_layer_pl.vram_expert_bytes = one_layer_bytes;
-    let sha_one_layer = {
-        let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &one_layer_pl);
-        prefill_sha(&mut eng, prompt)
-    };
-    assert_eq!(
-        sha_planned, sha_one_layer,
-        "one-layer VRAM cache changed prefill logits"
-    );
+    assert_eq!(sha_of(&one_layer_pl, &[]), want, "one-layer VRAM cache");
 
-    // 3. RAM budget forcing ~1/3 of the experts to the file tier (2/3 of 20.15 GB ~= 13.4 GB;
-    //    we test with 67% RAM / 33% file if available, else 2 GiB RAM / rest file, and explicitly
-    //    verify a mix of RAM and FILE tiers).
-    let hw = torsion_hw::detect();
-    let two_thirds = 13_432_957_610u64;
-    let budget = if hw.ram.available_bytes > two_thirds + (4 << 30) {
-        two_thirds
-    } else {
-        (hw.ram.available_bytes / 3).max(2 << 30)
-    };
-    let mut split_pl = planned_placement(&desc, MAX_SEQ, &[], Some(budget));
+    // 4. A RAM budget forcing about a third of the experts to the file tier (2/3 of 20.15 GB),
+    //    with a one-layer cache and lfu_age = 64 (aging never changes bits either).
+    let mut split_pl = planned_placement(&desc, MAX_SEQ, &[], Some(13_432_957_610));
     let n_file = split_pl
         .expert_tier
         .iter()
@@ -420,16 +570,117 @@ fn qwen4exp_placement_does_not_change_bits() {
         n_file > 0 && n_ram > 0,
         "expected both RAM ({n_ram}) and FILE ({n_file}) experts"
     );
-    // Also exercise lfu_age = 64 to confirm aging never changes bits.
     split_pl.vram_expert_bytes = one_layer_bytes;
-    let sha_split = {
-        let mut eng = create_with_placement(&desc, MAX_SEQ, &[("lfu_age", 64)], &split_pl);
-        prefill_sha(&mut eng, prompt)
-    };
     assert_eq!(
-        sha_planned, sha_split,
-        "mixed RAM/file tier placement changed prefill logits"
+        sha_of(&split_pl, &[("lfu_age", 64)]),
+        want,
+        "mixed RAM/file tier placement"
     );
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_pin_refusal_demotes_to_the_file_tier() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tasks = load_reference();
+    let prompt = &tasks
+        .iter()
+        .find(|t| t.name == "implement")
+        .expect("implement")
+        .prompt_tokens;
+    let want = pinned_sha("implement");
+    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let run = |limit_mib: i32| {
+        let mut eng = create_with_placement(&desc, MAX_SEQ, &[("pin_limit_mib", limit_mib)], &pl);
+        let sha = prefill_sha(&mut eng, prompt);
+        (sha, eng.expert_stats().expect("expert_stats"))
+    };
+    // As planned (no limit): RAM-tier hits in the first and the last layer.
+    let (sha, planned) = run(0);
+    assert_eq!(sha, want, "planned placement");
+    assert!(
+        planned.layer_hits[0][1] > 0 && planned.layer_hits[39][1] > 0,
+        "{planned:?}"
+    );
+    // The RAM tier is pinned in layer order, so a 1 GiB ceiling keeps the first layers' RAM-tier
+    // experts and demotes the last layers' to the file tier. Create succeeds, no bit changes.
+    let (sha, part) = run(1024);
+    assert_eq!(sha, want, "1 GiB pinned");
+    assert!(part.layer_hits[0][1] > 0, "{part:?}");
+    assert_eq!(part.layer_hits[39][1], 0, "{part:?}");
+    assert!(part.hits[2] > planned.hits[2], "{part:?} vs {planned:?}");
+    // A ceiling below one expert demotes the whole RAM tier.
+    let (sha, none) = run(1);
+    assert_eq!(sha, want, "nothing pinned");
+    assert_eq!(none.hits[1], 0, "{none:?}");
+    assert!(none.hits[2] > 0, "{none:?}");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_failed_read_keeps_the_expert_cache_consistent() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tasks = load_reference();
+    let task = tasks
+        .iter()
+        .find(|t| t.name == "implement")
+        .expect("implement");
+    let want = pinned_sha("implement");
+    // Every expert in the file tier and a one-layer VRAM cache: every miss is a file read, and the
+    // cache cannot hold the prompt's experts, so a decode step has misses too.
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(0));
+    assert!(pl.expert_tier.iter().all(|&t| t == TIER_FILE));
+    pl.vram_expert_bytes = 256 * 2_301_952;
+    let io = Arc::new(FailingIo {
+        inner: ShardIo::open(&pl.files).expect("open shards"),
+        armed: AtomicBool::new(false),
+        countdown: AtomicI64::new(0),
+    });
+    let mut eng = desc
+        .create_with(
+            &pl.files[0],
+            MAX_SEQ,
+            &tunables(&desc, &[]),
+            Some(&pl),
+            Some(io.clone()),
+        )
+        .expect("create");
+
+    // 1. A read fails in the middle of a prefill (the 100th expert matrix read, a few layers in).
+    io.arm(100);
+    let err = eng
+        .prefill(&task.prompt_tokens, 0, &[], true)
+        .expect_err("the injected read failure fails the prefill");
+    io.disarm();
+    assert_eq!(err.status, Status::Io, "{err:?}");
+    assert!(err.message.contains("reading"), "{}", err.message);
+    // The slot that read was for holds nothing stale: the same prefill gives the pinned logits.
+    assert_eq!(
+        prefill_sha(&mut eng, &task.prompt_tokens),
+        want,
+        "after a failed prefill"
+    );
+
+    // 2. A read fails in a decode step.
+    io.arm(1);
+    let err = eng
+        .forward(&[task.greedy_tokens[0]], task.prompt_tokens.len())
+        .expect_err("the injected read failure fails the forward");
+    io.disarm();
+    assert_eq!(err.status, Status::Io, "{err:?}");
+    assert_eq!(
+        prefill_sha(&mut eng, &task.prompt_tokens),
+        want,
+        "after a failed forward"
+    );
+    let next = eng
+        .forward(&[task.greedy_tokens[0]], task.prompt_tokens.len())
+        .expect("forward after recovery");
+    assert_eq!(next[0], task.greedy_tokens[1]);
 }
 
 #[cfg(feature = "cuda")]
@@ -530,47 +781,31 @@ fn qwen4exp_tiny_ram_budget_fails_cleanly() {
     );
 }
 
+/// Not a 64-token match with the frozen reference: Torsion's greedy prefix on "implement" must be
+/// no shorter than the floor `llama_floor` derives from the recorded llama.cpp configurations.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
-fn qwen4exp_short_prompt_matches_llama() {
+fn qwen4exp_short_prompt_agrees_with_llama_floor() {
     let _g = gpu();
     let desc = qwen4exp();
-    let tasks = load_reference();
-    let task = tasks
+    let rf = load_reference_file();
+    let task = rf
+        .tasks
         .iter()
         .find(|t| t.name == "implement")
         .expect("implement task in reference");
     let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
     let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
-    let pf = eng
-        .prefill(&task.prompt_tokens, 0, &[], false)
-        .expect("prefill implement");
-    let mut got = vec![pf.first];
-    let mut pos = task.prompt_tokens.len();
-    while got.len() < task.greedy_tokens.len() {
-        let last = *got.last().unwrap();
-        let next = eng.forward(&[last], pos).expect("forward");
-        got.push(next[0]);
-        pos += 1;
-    }
-    let matched = got
-        .iter()
-        .zip(&task.greedy_tokens)
-        .take_while(|(a, b)| a == b)
-        .count();
-    // llama.cpp b13259's own configurations (--n-cpu-moe 35, --n-cpu-moe 40, libllama fa=1/0)
-    // diverge from the frozen config C reference at token 26 on "implement" (see
-    // bench/data/qwen4_35b_reference.json self_consistency and docs/perf/2026-12-18-qwen4exp.md).
-    // Verify Torsion agrees at least as long as llama.cpp's own self-consistency floor (26).
-    const LLAMA_SELF_CONSISTENCY_IMPLEMENT: usize = 26;
+    let got = greedy(&mut eng, &task.prompt_tokens, task.greedy_tokens.len());
+    let matched = agreed(&got, &task.greedy_tokens);
+    let (floor, _) = llama_floor(&rf, task);
     assert!(
-        matched >= LLAMA_SELF_CONSISTENCY_IMPLEMENT,
-        "implement agreed for only {matched}/{} tokens (llama.cpp self-consistency floor is {}): got={:?} want={:?}",
+        matched >= floor,
+        "implement agreed for only {matched}/{} tokens (floor {floor}): got={:?} want={:?}",
         task.greedy_tokens.len(),
-        LLAMA_SELF_CONSISTENCY_IMPLEMENT,
-        &got[..matched + 1],
-        &task.greedy_tokens[..matched + 1],
+        &got[..(matched + 1).min(got.len())],
+        &task.greedy_tokens[..(matched + 1).min(got.len())],
     );
 }
 
@@ -607,98 +842,94 @@ fn qwen4exp_long_prefill_is_chunk_independent() {
     }
 }
 
+/// Teacher-forced next-token agreement with the frozen reference (config C) along its 64 tokens, per
+/// prompt in reference order. A regression floor, not a target: the counts measured at the M3 fix
+/// wave (59, 63, 60, 62, 63, 61 of 64; docs/perf/2026-12-18-qwen4exp.md) less a margin of 2.
+#[cfg(feature = "cuda")]
+const TEACHER_FORCED_FLOOR: [usize; 6] = [57, 61, 58, 60, 61, 59];
+
+/// Prompts on which Torsion's greedy agreement with the frozen reference is below the llama floor,
+/// pinned at the measured value so that any change shows. "write tests" diverges at token 2 (16561,
+/// " asks", for C's 6587); every recorded llama.cpp configuration agrees for at least 7 tokens. The
+/// flip does not come from the QSA selection (with dense attention everywhere Torsion picks the same
+/// token) nor from llama.cpp's bf16 rounding of prompt activations into the BF16 products (rounding
+/// them in Torsion changes nothing there); see docs/perf/2026-12-18-qwen4exp.md.
+#[cfg(feature = "cuda")]
+const BELOW_LLAMA_FLOOR: &[(&str, usize)] = &[("write tests", 2)];
+
+/// What this checks (not the plan's 64-token match, which is the author's call):
+/// - greedy: on every prompt, Torsion's agreement with the frozen reference is no shorter than the
+///   floor `llama_floor` derives from the recorded GPU-expert llama.cpp configurations, and where
+///   Torsion diverges exactly at the floor it picks the same token as a configuration that diverges
+///   there (the "same flip"); the prompts in `BELOW_LLAMA_FLOOR` must agree for exactly their
+///   pinned count instead;
+/// - teacher-forced: along the reference's 64 tokens, at least `TEACHER_FORCED_FLOOR` next tokens
+///   match on every prompt.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
-fn qwen4exp_matches_llama_on_all_prompts() {
+fn qwen4exp_greedy_agrees_with_llama_floor() {
     let _g = gpu();
     let desc = qwen4exp();
-    let tasks = load_reference();
+    let rf = load_reference_file();
+    assert_eq!(rf.tasks.len(), TEACHER_FORCED_FLOOR.len());
     let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
     let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
-    // Minimum agreement per task from llama.cpp b13259's own self-consistency across valid GPU
-    // configurations (see docs/perf/2026-12-18-qwen4exp.md):
-    //   write tests: 2 (libllama fa=0 + cb_eval flips to 16561 at token 2; fa=0 without cb_eval: 7),
-    //   refactor: 18 (libllama fa=1 b=512), explain: 17 (libllama fa=1 b=512),
-    //   add comments: 37 (libllama fa=1 b=512), implement: 26 (configs A/B/libllama),
-    //   to python: 35 (configs A/B).
-    let mut results = Vec::new();
-    for task in &tasks {
-        let pf = eng
-            .prefill(&task.prompt_tokens, 0, &[], true)
-            .expect("prefill");
-        let logits = pf.logits.as_ref().expect("logits");
-        let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let sha = hex(&Sha256::digest(&bytes));
-        let mut got = vec![pf.first];
-        let mut pos = task.prompt_tokens.len();
-        while got.len() < task.greedy_tokens.len() {
-            let last = *got.last().unwrap();
-            let next = eng.forward(&[last], pos).expect("forward");
-            got.push(next[0]);
-            pos += 1;
-        }
-        let matched = got
-            .iter()
-            .zip(&task.greedy_tokens)
-            .take_while(|(a, b)| a == b)
-            .count();
-        let div = if matched < task.greedy_tokens.len() {
+    let mut failures = Vec::new();
+    for (task, tf_floor) in rf.tasks.iter().zip(TEACHER_FORCED_FLOOR) {
+        let n = task.greedy_tokens.len();
+        let got = greedy(&mut eng, &task.prompt_tokens, n);
+        let matched = agreed(&got, &task.greedy_tokens);
+        let (floor, at_floor) = llama_floor(&rf, task);
+        let tf = teacher_forced(&mut eng, &task.prompt_tokens, &task.greedy_tokens);
+        let div = if matched < n {
             format!(
-                "div@{matched} (got={} want={})",
+                "diverges at {matched} ({} vs {})",
                 got[matched], task.greedy_tokens[matched]
             )
         } else {
-            "EXACT 64/64".into()
+            "all 64".into()
         };
         eprintln!(
-            "ALL {:13} len={:4} matched={:2}/64 {} prefill_sha={}",
-            task.name,
-            task.prompt_tokens.len(),
-            matched,
-            div,
-            sha
+            "{:13} greedy {matched:2}/{n} ({div}), llama floor {floor} {at_floor:?}, teacher-forced {tf}/{n}",
+            task.name
         );
-        results.push((task.name.clone(), matched));
-    }
-    // Also check teacher-forced next-token agreement past token 2 on write tests (QSA sparse),
-    // verifying the QSA path stays aligned after the 0.5-logit flip between 6587 and 16561.
-    let wt = tasks.iter().find(|t| t.name == "write tests").unwrap();
-    let _ = eng
-        .prefill(&wt.prompt_tokens, 0, &[], false)
-        .expect("wt prefill");
-    let mut tf_hits = 0usize;
-    let tf_n = 16usize;
-    for k in 0..tf_n {
-        let next = eng
-            .forward(&[wt.greedy_tokens[k]], wt.prompt_tokens.len() + k)
-            .expect("wt tf forward");
-        if next[0] == wt.greedy_tokens[k + 1] {
-            tf_hits += 1;
+        if let Some(&(_, pinned)) = BELOW_LLAMA_FLOOR
+            .iter()
+            .find(|(name, _)| *name == task.name)
+        {
+            if matched != pinned {
+                failures.push(format!(
+                    "{}: greedy agreement {matched}, pinned below the floor at {pinned}",
+                    task.name
+                ));
+            }
+        } else if matched < floor {
+            failures.push(format!(
+                "{}: greedy agreement {matched} < floor {floor}",
+                task.name
+            ));
+        } else if matched == floor && floor < n && !at_floor.iter().any(|(_, t)| *t == got[matched])
+        {
+            failures.push(format!(
+                "{}: diverges at the floor {floor} with token {}, not the token of {at_floor:?}",
+                task.name, got[matched]
+            ));
+        }
+        if tf < tf_floor {
+            failures.push(format!(
+                "{}: teacher-forced {tf}/{n} < {tf_floor}",
+                task.name
+            ));
         }
     }
-    eprintln!("write tests teacher-forced: {tf_hits}/{tf_n} exact next-token matches");
-    assert!(
-        tf_hits >= 14,
-        "write tests teacher-forced agreement too low: {tf_hits}/{tf_n}"
-    );
-    for (name, matched) in results {
-        let floor = match name.as_str() {
-            "write tests" => 2,
-            "refactor" => 18,
-            "explain" => 17,
-            "add comments" => 37,
-            "implement" => 26,
-            "to python" => 35,
-            _ => 1,
-        };
-        assert!(
-            matched >= floor,
-            "task {name}: matched only {matched}/64 tokens (floor {floor})"
-        );
-    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// Plan PF1: prefill and token-by-token forward agree on every argmax and on the last logits. They
+/// share `pass()`, whose per-column arithmetic does not depend on how many columns a pass carries,
+/// so the last logits must be bitwise equal: a prefill at `pf_cols` 1 runs exactly the passes a
+/// token-by-token forward runs.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
@@ -712,62 +943,147 @@ fn qwen4exp_prefill_matches_forward() {
         .expect("implement")
         .prompt_tokens;
     let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
-    let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+    let n = prompt.len();
 
-    // 1. Batched prefill over the whole prompt, plus 8 greedy decode steps to verify post-prefill state.
-    let pf_full = eng.prefill(prompt, 0, &[], true).expect("prefill full");
-    let full_logits = pf_full.logits.expect("full logits");
-    assert!(full_logits.iter().all(|x| x.is_finite()));
-    let mut batched_tail = vec![pf_full.first];
-    for step in 0..8 {
-        let last = *batched_tail.last().unwrap();
-        let out = eng.forward(&[last], prompt.len() + step).expect("forward");
-        batched_tail.push(out[0]);
-    }
+    let full_logits = {
+        let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
 
-    // 2. Token-by-token: prefill token 0, then forward tokens 1..len-1, then 8 greedy decode steps.
-    let pf0 = eng.prefill(&prompt[..1], 0, &[], false).expect("prefill 0");
-    let mut step_argmax = vec![pf0.first];
-    for (pos, &tok) in prompt.iter().enumerate().skip(1) {
-        let out = eng.forward(&[tok], pos).expect("forward");
-        step_argmax.push(out[0]);
-    }
-    assert_eq!(
-        *step_argmax.last().unwrap(),
-        pf_full.first,
-        "final argmax differs between prefill and token-by-token forward"
-    );
-    let mut step_tail = vec![*step_argmax.last().unwrap()];
-    for step in 0..8 {
-        let last = *step_tail.last().unwrap();
-        let out = eng.forward(&[last], prompt.len() + step).expect("forward");
-        step_tail.push(out[0]);
-    }
-    assert_eq!(
-        step_tail, batched_tail,
-        "post-prefill decode diverges between batched prefill and token-by-token forward"
-    );
+        // 1. Batched prefill over the whole prompt, plus 8 greedy decode steps.
+        let pf_full = eng.prefill(prompt, 0, &[], true).expect("prefill full");
+        let full_logits = pf_full.logits.expect("full logits");
+        assert!(full_logits.iter().all(|x| x.is_finite()));
+        let mut batched_tail = vec![pf_full.first];
+        for step in 0..8 {
+            let last = *batched_tail.last().unwrap();
+            let out = eng.forward(&[last], n + step).expect("forward");
+            batched_tail.push(out[0]);
+        }
 
-    // 3. Multi-column forward (16 columns at once) matches token-by-token forward at every column.
-    let _ = eng.prefill(&prompt[..1], 0, &[], false).expect("prefill 0");
-    let multi = eng.forward(&prompt[1..17], 1).expect("16-col forward");
-    assert_eq!(
-        multi,
-        step_argmax[1..17],
-        "16-column forward differs from 1-token forward"
-    );
+        // 2. Token-by-token: prefill token 0, then forward tokens 1..n-1 one at a time (the argmax
+        //    after every prompt token), then 8 greedy decode steps.
+        let pf0 = eng.prefill(&prompt[..1], 0, &[], false).expect("prefill 0");
+        let mut step_argmax = vec![pf0.first];
+        for (pos, &tok) in prompt.iter().enumerate().skip(1) {
+            let out = eng.forward(&[tok], pos).expect("forward");
+            step_argmax.push(out[0]);
+        }
+        assert_eq!(step_argmax[n - 1], pf_full.first, "final argmax differs");
+        let mut step_tail = vec![step_argmax[n - 1]];
+        for step in 0..8 {
+            let last = *step_tail.last().unwrap();
+            let out = eng.forward(&[last], n + step).expect("forward");
+            step_tail.push(out[0]);
+        }
+        assert_eq!(step_tail, batched_tail, "post-prefill decode diverges");
 
-    // 4. Intermediate prefix prefills agree with token-by-token forward.
-    for len in [1, 2, 4, 8, 16, 32, 64, prompt.len()] {
-        let pf = eng
-            .prefill(&prompt[..len], 0, &[], false)
-            .expect("prefix prefill");
+        // 3. Every argmax of a batched pass: the prompt in forwards of up to 16 columns.
+        let _ = eng.prefill(&prompt[..1], 0, &[], false).expect("prefill 0");
+        let mut batched_argmax = vec![step_argmax[0]];
+        let mut pos = 1;
+        while pos < n {
+            let end = (pos + 16).min(n);
+            batched_argmax.extend(
+                eng.forward(&prompt[pos..end], pos)
+                    .expect("batched forward"),
+            );
+            pos = end;
+        }
         assert_eq!(
-            pf.first,
-            step_argmax[len - 1],
-            "argmax mismatch at prefix len {len}"
+            batched_argmax, step_argmax,
+            "a batched column's argmax differs"
         );
-    }
+
+        // 4. Prefix prefills agree with token-by-token forward.
+        for len in [1, 2, 4, 8, 16, 32, 64, n] {
+            let pf = eng
+                .prefill(&prompt[..len], 0, &[], false)
+                .expect("prefix prefill");
+            assert_eq!(pf.first, step_argmax[len - 1], "argmax at prefix len {len}");
+        }
+        full_logits
+    };
+
+    // 5. Last logits: the prefill at pf_cols 1 (token-by-token passes) equals the batched one.
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[("pf_cols", 1)], &pl);
+    let step_logits = eng
+        .prefill(prompt, 0, &[], true)
+        .expect("prefill at pf_cols 1")
+        .logits
+        .expect("logits");
+    let max_diff = full_logits
+        .iter()
+        .zip(&step_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        full_logits
+            .iter()
+            .zip(&step_logits)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "last logits differ between prefill and token-by-token passes (max |diff| {max_diff})"
+    );
+}
+
+/// The dense/sparse attention switch (rank 2051) at chunk and decode boundaries: a prefill whose
+/// second chunk starts exactly at rank 2051, one that runs every column alone (`pf_cols` 1, the
+/// token-by-token passes, crossing ranks 2049-2052), and prefill + decode across the switch.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_sparse_switch_boundaries_are_bitwise() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tasks = load_reference();
+    let wt = &tasks
+        .iter()
+        .find(|t| t.name == "write tests")
+        .expect("write tests")
+        .prompt_tokens;
+    let toks = &wt[..2053];
+    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+
+    let (chunked, decoded) = {
+        let mut eng = create_with_placement(&desc, MAX_SEQ, &[("pf_cols", 2051)], &pl);
+        // Chunks [0, 2051) and [2051, 2053): the second starts at the first sparse rank.
+        let pf = eng.prefill(toks, 0, &[], true).expect("prefill 2053");
+        let chunked = (pf.first, pf.logits.expect("logits"));
+        // Prefill 2049 tokens, then decode ranks 2049, 2050, 2051 and 2052 one at a time.
+        let _ = eng
+            .prefill(&toks[..2049], 0, &[], false)
+            .expect("prefill 2049");
+        let mut decoded = Vec::new();
+        for (pos, &tok) in toks.iter().enumerate().skip(2049) {
+            decoded.push(eng.forward(&[tok], pos).expect("forward")[0]);
+        }
+        // Each decode argmax equals the prefill of the same prefix.
+        for (k, len) in (2050..=2052).enumerate() {
+            let pf = eng
+                .prefill(&toks[..len], 0, &[], false)
+                .expect("prefix prefill");
+            assert_eq!(pf.first, decoded[k], "argmax after rank {}", len - 1);
+        }
+        (chunked, decoded)
+    };
+    assert_eq!(
+        *decoded.last().unwrap(),
+        chunked.0,
+        "decode to rank 2052 vs prefill"
+    );
+
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[("pf_cols", 1)], &pl);
+    let single = eng
+        .prefill(toks, 0, &[], true)
+        .expect("prefill at pf_cols 1")
+        .logits
+        .expect("logits");
+    assert!(
+        chunked
+            .1
+            .iter()
+            .zip(&single)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "a chunk starting at rank 2051 and token-by-token passes give different logits"
+    );
 }
 
 #[cfg(feature = "cuda")]
@@ -784,11 +1100,14 @@ fn qwen4exp_prefill_is_bit_identical_across_tunables() {
         .prompt_tokens;
 
     // Placement is proven bit-identical in qwen4exp_placement_does_not_change_bits; use the fast
-    // file-tier placement here so creating 21 engine instances stays quick.
+    // file-tier placement here so creating 21 engine instances stays quick. Its 16-slot cache runs
+    // the multi-wave path (more experts per layer than slots), which must equal the planned
+    // placement's pinned logits too.
     let baseline = {
         let mut eng = create(&desc, MAX_SEQ, &[]);
         prefill_sha(&mut eng, prompt)
     };
+    assert_eq!(baseline, pinned_sha("implement"), "multi-wave fallback");
 
     for pf_cols in [64, 130, 1000, 2048] {
         let mut eng = create(&desc, MAX_SEQ, &[("pf_cols", pf_cols)]);

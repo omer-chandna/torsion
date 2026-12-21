@@ -1637,6 +1637,29 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
     std::vector<uint8_t> wave_copied;
     wave_slot.reserve(wave_cap);
     wave_copied.reserve(wave_cap);
+    // A slot is named an expert's (owner, slot_of) only once that expert's copy is enqueued, so a failed read or
+    // copy leaves the slot empty, never stale. On an early return (an error) the guard also empties the slots this
+    // wave filled, whose copies the compute stream never waited for (a later hit would not wait either), and on
+    // any return no slot stays pinned.
+    struct WaveGuard {
+        ExpertManager& ex;
+        const std::vector<int>& slots;
+        const std::vector<uint8_t>& copied;
+        bool done = false;
+        ~WaveGuard() {
+            for (size_t k = 0; k < slots.size(); ++k) {
+                const int sl = slots[k];
+                if (sl < 0) continue;
+                ex.slot_pinned[sl] = 0;
+                if (!done && copied[k] && ex.owner_layer[sl] >= 0) {
+                    ex.slot_of[static_cast<size_t>(ex.owner_layer[sl]) * kNExp + ex.owner_exp[sl]] = -1;
+                    ex.owner_layer[sl] = -1;
+                    ex.owner_exp[sl] = -1;
+                }
+            }
+        }
+    } guard{ex, wave_slot, wave_copied};
+
     // Records a timing event on the compute stream for the stall measurement; returns its pool index.
     auto stall_mark = [&](int* at) -> ak_status {
         if (ex.stall_next >= static_cast<int>(ex.ev_stall.size())) {
@@ -1704,39 +1727,42 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
 
             sl = pick_victim();
             if (sl < 0) return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: no unpinned VRAM expert slot");
+            // The victim's weights are about to be overwritten: it is nobody's slot until the copy is enqueued.
             if (ex.owner_layer[sl] >= 0) {
                 ex.slot_of[static_cast<size_t>(ex.owner_layer[sl]) * kNExp + ex.owner_exp[sl]] = -1;
             }
+            ex.owner_layer[sl] = -1;
+            ex.owner_exp[sl] = -1;
             ex.slot_pinned[sl] = 1;
-            ex.owner_layer[sl] = layer;
-            ex.owner_exp[sl] = x;
-            ex.slot_of[key] = sl;
-            ex.slot_freq[sl] = 1;
-            ex.slot_last[sl] = ex.lfu_tick;
             wave_slot[k] = sl;
-            wave_copied[k] = 1;
 
             uint8_t* dst = ex.vram_blob + static_cast<uint64_t>(sl) * ex.slot_stride;
             h_ptrs[w0 + k] = dst;
             // Do not overwrite this VRAM slot until the compute stream finishes any earlier read from it.
             TRY(ck(cudaStreamWaitEvent(cs, ex.ev_slot_used[sl], 0)));
+            int tier = TORSION_TIER_RAM;
             if (ex.ram_ptr[key]) {
                 TRY(ck(cudaMemcpyAsync(dst, ex.ram_ptr[key], eb, cudaMemcpyHostToDevice, cs)));
-                e.hits[TORSION_TIER_RAM] += static_cast<uint64_t>(count[x]);
-                e.layer_hits[static_cast<size_t>(layer) * 3 + TORSION_TIER_RAM] += static_cast<uint64_t>(count[x]);
-                e.bytes_in[TORSION_TIER_RAM] += eb;
             } else {
+                tier = TORSION_TIER_FILE;
                 const int fi = ex.fstage_next;
                 ex.fstage_next = (ex.fstage_next + 1) % kFileStage;
                 TRY(ck(cudaEventSynchronize(ex.ev_fstage_done[fi])));
                 TRY(read_expert(e, L, x, ex.h_fstage[fi]));
                 TRY(ck(cudaMemcpyAsync(dst, ex.h_fstage[fi], eb, cudaMemcpyHostToDevice, cs)));
                 TRY(ck(cudaEventRecord(ex.ev_fstage_done[fi], cs)));
-                e.hits[TORSION_TIER_FILE] += static_cast<uint64_t>(count[x]);
-                e.layer_hits[static_cast<size_t>(layer) * 3 + TORSION_TIER_FILE] += static_cast<uint64_t>(count[x]);
-                e.bytes_in[TORSION_TIER_FILE] += eb;
             }
             TRY(ck(cudaEventRecord(ex.ev_slot_ready[sl], cs)));
+            // The copy is enqueued: the slot now holds expert x.
+            ex.owner_layer[sl] = layer;
+            ex.owner_exp[sl] = x;
+            ex.slot_of[key] = sl;
+            ex.slot_freq[sl] = 1;
+            ex.slot_last[sl] = ex.lfu_tick;
+            wave_copied[k] = 1;
+            e.hits[tier] += static_cast<uint64_t>(count[x]);
+            e.layer_hits[static_cast<size_t>(layer) * 3 + tier] += static_cast<uint64_t>(count[x]);
+            e.bytes_in[tier] += eb;
         }
 
         // Publish this wave's GPU indirection entries and execute expert GEMVs on compute stream.
@@ -1765,6 +1791,7 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
         }
         for (int sl : wave_slot) ex.slot_pinned[sl] = 0;
     }
+    guard.done = true;
     k_moe_reduce<<<dim3(kD / 256, T), 256, 0, s>>>(b.ybuf, b.wts, b.sh, b.sg, b.blk);
     return AK_OK;
 }

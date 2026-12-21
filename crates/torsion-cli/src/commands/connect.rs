@@ -154,13 +154,15 @@ pub fn run(args: Args) -> Result<()> {
     }
     let model = choose_model(args.model, &runnable)?;
 
+    let mut save_accept = false;
     let edits = match agent {
         Agent::Opencode => opencode::edits(&scope, &model, port, ctx),
         Agent::ClaudeCode => {
-            accept_feature_loss(accepted, args.yes)?;
+            save_accept = accept_feature_loss(accepted, args.yes)?;
             claude_code::edits(&scope, &model, port, ctx)
         }
     };
+    let was_connected = store.status(&key).is_some();
     let meta = Meta {
         model,
         port,
@@ -168,11 +170,24 @@ pub fn run(args: Args) -> Result<()> {
         scope: scope_dir(&scope),
     };
     match store.connect(&key, &edits, &meta, args.force) {
-        Ok(Outcome::Unchanged) if store.status(&key).is_some() => println!("already connected"),
-        Ok(Outcome::Unchanged) => println!(
-            "already set up, but not by torsion connect: --undo will not remove these settings"
-        ),
+        Ok(Outcome::Unchanged) if was_connected => {
+            if save_accept {
+                save_accept_feature_loss()?;
+            }
+            println!("already connected");
+        }
+        Ok(Outcome::Unchanged) => {
+            if save_accept {
+                save_accept_feature_loss()?;
+            }
+            println!(
+                "already set up, but not by torsion connect: --undo will not remove these settings"
+            );
+        }
         Ok(Outcome::Applied { changed }) => {
+            if save_accept {
+                save_accept_feature_loss()?;
+            }
             for path in changed {
                 println!("  ✓ {}", path.display());
             }
@@ -183,7 +198,7 @@ pub fn run(args: Args) -> Result<()> {
                     "Claude models pass through to Anthropic unchanged. Keep torsion serve running while you \
                      use Claude Code."
                 );
-                if server_up(port) {
+                if !was_connected && server_up(port) {
                     println!("restart torsion serve so it starts forwarding");
                 }
             }
@@ -209,28 +224,31 @@ pub fn run(args: Args) -> Result<()> {
 }
 
 /// Tells the user which Claude Code features stop working behind a gateway, and goes on only if they accept:
-/// already (config), with `--yes`, or when asked at a terminal. An "always" answer is saved in the config.
-fn accept_feature_loss(accepted: bool, yes: bool) -> Result<()> {
+/// already (config), with `--yes`, or when asked at a terminal. Returns `true` when the user chose "always",
+/// so the caller can save it once the connect itself succeeds.
+fn accept_feature_loss(accepted: bool, yes: bool) -> Result<bool> {
     let lost = claude_code::LOST;
     let mut err = std::io::stderr();
     if accepted || yes {
         claude_code::print_lost(lost, &mut err)?;
-        return Ok(());
+        return Ok(false);
     }
     if !std::io::stdin().is_terminal() {
         claude_code::print_lost(lost, &mut err)?;
         bail!("Claude Code loses the features above behind a gateway; rerun with --yes to accept");
     }
     match claude_code::ask(lost, &mut std::io::stdin().lock(), &mut err)? {
-        Answer::Yes => Ok(()),
-        Answer::Always => {
-            let mut cfg = commands::load_config_for_save()?;
-            cfg.connect.accept_feature_loss = Some(true);
-            cfg.save(&paths::config_path())?;
-            Ok(())
-        }
+        Answer::Yes => Ok(false),
+        Answer::Always => Ok(true),
         Answer::No => bail!("stopped; nothing was changed"),
     }
+}
+
+fn save_accept_feature_loss() -> Result<()> {
+    let mut cfg = commands::load_config_for_save()?;
+    cfg.connect.accept_feature_loss = Some(true);
+    cfg.save(&paths::config_path())?;
+    Ok(())
 }
 
 fn choose_model(asked: Option<String>, runnable: &[String]) -> Result<String> {

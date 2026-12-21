@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::anthropic::OUTPUT_FLOOR;
 use crate::model::Msg;
-use crate::openai::{ApiError, ChatRequest, Completion};
+use crate::openai::{ApiError, ChatRequest, Completion, fold_system};
 use crate::render::Rendered;
 use crate::usage::Agent;
 
@@ -122,7 +122,7 @@ pub(crate) fn to_chat(body: &[u8], agent: Agent) -> Result<(ChatRequest, bool), 
 
     let req = ChatRequest {
         model: v.get("model").and_then(Value::as_str).map(str::to_owned),
-        messages,
+        messages: fold_system(messages),
         tools: (!tools.is_empty()).then_some(tools),
         tool_choice: none.then(|| json!("none")),
         stream: Some(stream),
@@ -727,6 +727,27 @@ mod tests {
             vec![
                 json!({"role": "system", "content": "Be brief."}),
                 json!({"role": "user", "content": "hello world"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn developer_messages_join_the_instructions_or_become_reminders_in_place() {
+        let (r, _) = chat(json!({
+            "model": "toy-a",
+            "instructions": "Be brief.",
+            "input": [
+                {"type": "message", "role": "developer", "content": "Sandbox: workspace-write."},
+                {"type": "message", "role": "user", "content": "task"},
+                {"type": "message", "role": "developer", "content": "Approvals changed."},
+            ],
+        }));
+        assert_eq!(
+            r.messages,
+            vec![
+                json!({"role": "system", "content": "Be brief.\n\nSandbox: workspace-write."}),
+                json!({"role": "user", "content": "task"}),
+                json!({"role": "user", "content": "<system-reminder>\nApprovals changed.\n</system-reminder>"}),
             ]
         );
     }

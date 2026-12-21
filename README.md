@@ -37,9 +37,10 @@ The GPU engines live in a plugin that is built only with the `cuda` feature (CUD
 cargo build --release --features cuda
 torsion serve                  # OpenAI-compatible API on http://127.0.0.1:8090/v1
 torsion serve --port 8080 --ctx 16384 --kv kv8
-torsion serve --ctx 32768 --ram-budget 14   # cap pinned RAM for MoE expert models (e.g. Qwen4 35B-A3B)
 torsion bench <name from torsion models> --reps 2 --output bench.json
 ```
+
+A mixture-of-experts model such as Qwen4 35B-A3B keeps its experts in three tiers: a VRAM cache, pinned RAM and the model files. By default the RAM tier takes the free RAM less a 2 GB margin (`memory.ram_safety_gb`), and all the pinned memory the engine uses stays under 45% of physical RAM on Windows (the driver refuses more) and 70% elsewhere; `--ram-budget GB` sets the tier instead. Experts the driver still refuses to pin are read from the files.
 
 `torsion serve` takes no model argument. Each request's `model` field names one: a name printed by `torsion models`, a catalog id of a downloaded model (`qwen4-35b-a3b:q6_k`), or the absolute path of a file ending in `.gguf` (on Windows a drive-letter path such as `C:\models\m.gguf`; network shares and `\\?\` or `\\.\` paths are refused). A model `torsion models` found, such as an Ollama blob with no extension, also answers to its own path. A name that matches more than one model is refused with a 400 that lists the ids to use instead. The model loads on its first request and unloads after an hour without any; requests run one at a time. Decoding is greedy (and speculative on engines with MTP support such as `qwen35`; `qwen4exp`, and a model without an MTP head, decode greedily without it), so `temperature`, `top_p` and `top_k` are ignored. So are `response_format` and a `tool_choice` that forces a call (`"required"` or a named function): the model may answer in plain text. `n` must be 1. Press Ctrl-C to stop it: the request in progress ends at its next step and the server shuts down; a second Ctrl-C, or a shutdown that takes over 10 seconds, quits at once.
 

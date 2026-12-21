@@ -33,7 +33,8 @@ if(TORSION_CUDA)
   find_package(CUDAToolkit 12.8 REQUIRED)
 
   # core/error.cpp gives the plugin its own torsion_last_error (exported: TORSION_BUILDING_PLUGIN).
-  add_library(torsion_cuda SHARED cuda/plugin.cu engines/qwen35/qwen35_cuda.cu core/error.cpp)
+  add_library(torsion_cuda SHARED cuda/plugin.cu engines/qwen35/qwen35_cuda.cu engines/qwen4exp/qwen4exp_cuda.cu
+                                  core/error.cpp)
   target_include_directories(torsion_cuda PRIVATE include cuda)
   target_compile_definitions(torsion_cuda PRIVATE TORSION_BUILDING_PLUGIN)
   # nvcc flags of the port source (qwen-coder-kernel 8461273, CMakeLists.txt): the CMake defaults of its Release

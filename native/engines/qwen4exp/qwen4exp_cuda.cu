@@ -1786,7 +1786,8 @@ ak_status ple_block(const Q4Engine& e, int T) {
     return AK_OK;
 }
 
-// M6 commit/rollback hooks for PLE state (ruling M3-R4: unused while greedy-only).
+// TODO(M6): commit/rollback hooks for the PLE state, unused and untested while the engine is greedy-only (ruling
+// M3-R4). Not a working rollback yet.
 [[maybe_unused]] ak_status ple_snapshot_state(const Q4Engine& e, float* dst_conv) {
     return ck(cudaMemcpyAsync(dst_conv, e.b.ple_conv_state, sizeof(float) * kPleHist * kDH, cudaMemcpyDeviceToDevice,
                               e.stream));
@@ -1798,8 +1799,9 @@ ak_status ple_block(const Q4Engine& e, int T) {
                               e.stream));
 }
 
-// M6 rollback/truncate hook for QSA indexer caches (ruling M3-R4): because raw and pooled keys are indexed directly
-// by position / block id, truncating to new_p only requires discarding positions >= new_p (no extra snapshot needed).
+// TODO(M6): rollback/truncate hook for the QSA indexer caches (ruling M3-R4), unused and untested. Raw and pooled
+// keys are indexed by position / block id, so truncating to new_p is meant to discard positions >= new_p; for now it
+// only moves e.p (a pooled block that new_p splits is not rebuilt). Not a working rollback yet.
 [[maybe_unused]] void qsa_truncate_state(Q4Engine& e, int new_p) {
     if (new_p >= 0 && new_p <= e.p) e.p = new_p;
 }
@@ -2179,6 +2181,7 @@ torsion_status q_drop_slot(torsion_engine*, int32_t) {
     return torsion_fail(TORSION_ERR_UNSUPPORTED, "drop_slot: qwen4exp has no snapshot slots");
 }
 
+// TODO(M6): no profile kinds are measured yet; every kind reads 0.
 torsion_status q_profile(torsion_engine* e, float* ms, int32_t* count, int32_t n_kinds) {
     if (!e || !ms || !count || n_kinds < 0) return torsion_fail(TORSION_ERR_INVALID, "profile: bad argument");
     for (int32_t i = 0; i < n_kinds; ++i) {

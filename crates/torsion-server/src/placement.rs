@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use torsion_gguf::GgufModel;
+use torsion_gguf::{GgufFile, GgufModel};
 use torsion_hw::HardwareProfile;
 use torsion_plan::{ModelLayout, Plan, PlanError, PlanRequest};
 use torsion_sys::engine::EngineDesc;
@@ -72,7 +72,11 @@ pub fn plan_placement(
 }
 
 /// [`plan_placement`] for the GGUF at `gguf` on this machine's current hardware, with the shard
-/// reader opened. A file that cannot be read as a GGUF gives `None`: the engine reports it.
+/// reader opened.
+///
+/// When the model cannot be opened (a missing or bad shard, say), a model that needs a placement
+/// (its first file names routed experts or a split) gets that error; anything else gets `None`,
+/// and the engine reports the file itself, as for a dense model.
 pub fn place(
     engine: &EngineDesc,
     gguf: &Path,
@@ -82,8 +86,15 @@ pub fn place(
     ram_budget: Option<u64>,
     ram_safety: u64,
 ) -> Result<Option<Placed>, PlaceError> {
-    let Ok(model) = GgufModel::open(gguf) else {
-        return Ok(None);
+    let model = match GgufModel::open(gguf) {
+        Ok(m) => m,
+        Err(e) if needs_placement(gguf) => {
+            return Err(PlaceError::Failed(format!(
+                "cannot open the model `{}`: {e}",
+                gguf.display()
+            )));
+        }
+        Err(_) => return Ok(None),
     };
     let mut need = |p: &Placement| {
         engine
@@ -102,6 +113,22 @@ pub fn place(
         io: Arc::new(io),
         plan,
     }))
+}
+
+/// Whether the first file of a model whose shards could not all be opened belongs to a model with
+/// routed experts (or a split model, whose experts may sit in a later shard).
+fn needs_placement(gguf: &Path) -> bool {
+    let Ok(head) = GgufFile::open(gguf) else {
+        return false;
+    };
+    let split = head
+        .get("split.count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1)
+        > 1;
+    let experts = head.arch_u64("expert_count").unwrap_or(0) > 0
+        || head.tensors.iter().any(|t| t.name.contains("_exps."));
+    split || experts
 }
 
 #[cfg(test)]
@@ -224,6 +251,56 @@ mod tests {
             msg.contains("5000000000") && msg.contains("1000000000"),
             "{msg}"
         );
+    }
+
+    fn toy() -> EngineDesc {
+        torsion_sys::engine::builtin_engines()
+            .into_iter()
+            .next()
+            .expect("a built-in engine")
+    }
+
+    #[test]
+    fn a_split_model_with_a_missing_shard_reports_the_open_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = GgufBuilder::new()
+            .kv("general.architecture", Value::String("qwen4exp".into()))
+            .split(0, 2, 2)
+            .tensor("output.weight", &[32, 10], GgmlType::Q8_0);
+        let p = dir.path().join("m-00001-of-00002.gguf");
+        std::fs::write(&p, b.build()).unwrap();
+        let e = place(
+            &toy(),
+            &p,
+            &|| panic!("no hardware detection for a model that cannot be opened"),
+            32768,
+            &[],
+            None,
+            2_000_000_000,
+        )
+        .err()
+        .expect("the missing shard is an error");
+        let PlaceError::Failed(msg) = e else {
+            panic!("{e:?}")
+        };
+        assert!(msg.contains("missing shard 2 of 2"), "{msg}");
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_gguf_is_left_to_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("x.gguf");
+        std::fs::write(&p, b"not a gguf").unwrap();
+        let got = place(
+            &toy(),
+            &p,
+            &|| panic!("not detected"),
+            32768,
+            &[],
+            None,
+            2_000_000_000,
+        );
+        assert!(matches!(got, Ok(None)));
     }
 
     #[test]

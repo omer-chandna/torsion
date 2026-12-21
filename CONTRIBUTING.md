@@ -58,6 +58,7 @@ too):
 
 ```
 cargo test --release --features cuda -p torsion-sys --test qwen35_gpu -- --ignored --test-threads=1
+cargo test --release --features cuda -p torsion-sys --test qwen4exp_gpu -- --ignored --test-threads=1
 cargo test --release --features cuda -p torsion-runtime --test qwen35_gpu -- --ignored --test-threads=1
 cargo test --release -p torsion-runtime --test prefix -- --ignored --test-threads=1
 cargo test --release --features cuda -p torsion-server --test qwen35_gpu -- --ignored --test-threads=1
@@ -67,7 +68,7 @@ cargo test --release -p torsion-tokenizer --test qwen35_model -- --ignored --tes
 `cargo test --release --features cuda -- --ignored --test-threads=1` runs all of them, including
 the hardware measurements in `torsion-hw`, whose thresholds are for the author's machine.
 
-Kernel bit-equality checks: `native/tools/qgemm_bitcheck/` holds two standalone programs that compare the unpacked-tile int8 GEMMs (`k_mmq4u`, `k_mmq6u`) with the kernels they must equal bit for bit (`k_mmq4`, `k_mmq6`) on random weights, over every tile shape the engine runs, partial tiles, split K and the fused gate + up. They need a GPU and are not part of the cargo or CMake builds. Run them after touching `native/cuda/qgemm.cuh`; each prints `OK: 0 mismatches` and exits 0 (so does `check_qgemv` below):
+Kernel bit-equality checks: `native/tools/qgemm_bitcheck/` holds two standalone programs that compare the unpacked-tile int8 GEMMs (`k_mmq4u`, `k_mmq6u`) with the kernels they must equal bit for bit (`k_mmq4`, `k_mmq6`) on random weights, over every tile shape the engine runs, partial tiles, split K and the fused gate + up. They need a GPU and are not part of the cargo or CMake builds. Run them after touching `native/cuda/qgemm.cuh`; each prints `OK: 0 mismatches` and exits 0 (so does `check_qgemv` and `check_ops` below):
 
 ```
 nvcc -O3 -std=c++17 -arch=sm_89 -I native/cuda -o check_mmq4u native/tools/qgemm_bitcheck/check_mmq4u.cu && ./check_mmq4u
@@ -78,6 +79,12 @@ nvcc -O3 -std=c++17 -arch=sm_89 -I native/cuda -o check_mmq6u native/tools/qgemm
 
 ```
 nvcc -O3 -std=c++17 -arch=sm_89 -I native/cuda -I native/core/ref -o check_qgemv native/tools/qgemv_bitcheck/check_qgemv.cu native/core/ref/quant_ref.cpp && ./check_qgemv
+```
+
+`native/tools/qwen4exp_check/check_ops.cu` checks the qwen4exp CUDA kernels (hyper-connections, PLE, GDN, MoE router/combine, QSA indexer and sparse/dense GQA-8 attention at sequence lengths 2050..3000) against `native/core/ref/qwen4exp_ref.cpp`:
+
+```
+nvcc -O3 -std=c++17 -arch=sm_89 -I native/cuda -I native/core/ref -I native/engines/qwen4exp -o check_ops native/tools/qwen4exp_check/check_ops.cu native/core/ref/qwen4exp_ref.cpp && ./check_ops
 ```
 
 (`-arch` is your GPU's compute capability, at least `sm_80`; on Windows run from a shell with the MSVC environment loaded.)

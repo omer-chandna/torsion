@@ -23,6 +23,7 @@ use torsion_tokenizer::{ChatTemplate, Tokenizer};
 
 use crate::openai::{ApiError, ChatRequest, Completion, new_id, now};
 use crate::parse::{Delta, OutputParser, extract_tool_calls, split_cut_off_call};
+use crate::usage::{Record, Served, UsageLog};
 
 // --------------------------------------------------------------------------------- public types
 
@@ -101,6 +102,8 @@ pub struct ServerConfig {
     /// are forwarded unchanged: a base URL such as `https://api.anthropic.com`, with no trailing
     /// slash. `None` turns forwarding off; so does a bind that is not a loopback address.
     pub upstream: Option<String>,
+    /// Where per-request token counts are appended as JSONL. `None` disables usage logging.
+    pub usage_log: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -114,6 +117,7 @@ impl Default for ServerConfig {
             ping_every: Duration::from_secs(10),
             models_timeout: Duration::from_secs(5),
             upstream: None,
+            usage_log: None,
         }
     }
 }
@@ -237,6 +241,7 @@ pub(crate) fn spawn(
     source: Arc<dyn ModelSource>,
     hook: Hook,
     stopping: Arc<AtomicBool>,
+    usage: UsageLog,
 ) -> Result<(Sender<Job>, JoinHandle<()>), ServeError> {
     let (tx, rx) = channel();
     let worker = Worker {
@@ -247,6 +252,7 @@ pub(crate) fn spawn(
         source,
         hook,
         stopping,
+        usage,
         loaded: None,
         text: None,
     };
@@ -285,6 +291,7 @@ struct Worker {
     source: Arc<dyn ModelSource>,
     hook: Hook,
     stopping: Arc<AtomicBool>,
+    usage: UsageLog,
     loaded: Option<Loaded>,
     /// The text side of the model last asked for, by gguf path.
     text: Option<(PathBuf, Arc<Text>)>,
@@ -539,6 +546,16 @@ impl Worker {
                 });
             }
         };
+        self.usage.record(Record {
+            ts: now(),
+            agent: req.agent,
+            model: spec.name.clone(),
+            served: Served::Local,
+            input: prompt.saturating_sub(gen_out.cached_tokens) as u64,
+            cache_read: gen_out.cached_tokens as u64,
+            cache_write: 0,
+            output: gen_out.out.tokens.len() as u64,
+        });
         if out.gone() {
             return Ok(());
         }

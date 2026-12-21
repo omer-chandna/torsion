@@ -42,8 +42,10 @@ mod openai;
 pub mod parse;
 mod proxy;
 mod render;
+mod usage;
 
 pub use app::{AppState, bind, is_loopback_host, router, serve, serve_listener, serve_until};
 pub use model::{
     Event, Hook, KvMode, ModelSource, ModelSpec, Route, ServeError, ServerConfig, Unusable,
 };
+pub use usage::{Agent, Record, Served};

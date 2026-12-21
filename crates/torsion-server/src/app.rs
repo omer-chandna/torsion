@@ -26,8 +26,9 @@ use tokio_stream::StreamExt;
 use crate::anthropic::{AnthropicError, SseState, message_json, to_chat};
 use crate::model::{Event, Hook, Job, ModelSource, Msg, Route, ServeError, ServerConfig, spawn};
 use crate::openai::{ApiError, ChatRequest, openai_render};
-use crate::proxy::Upstream;
+use crate::proxy::{Meter, Upstream};
 use crate::render::MsgStream;
+use crate::usage::{Agent, UsageLog};
 
 /// Largest request body served here (forwarded bodies have no limit). It bounds the length of one word, not the work: merging a word is
 /// quadratic in its length, so a body that is one long word still costs seconds of CPU.
@@ -47,6 +48,8 @@ pub struct AppState {
     loopback: bool,
     /// Where requests for other models go; used only on a loopback bind (see [`AppState::forwarding`]).
     upstream: Option<Arc<Upstream>>,
+    /// Background JSONL usage logger (no-op when disabled).
+    usage: UsageLog,
     /// Set when shutdown begins: the engine thread stops the request in progress.
     stopping: Arc<AtomicBool>,
     /// The engine thread, joined when the server has shut down.
@@ -69,8 +72,15 @@ impl AppState {
             Some(base) => Some(Arc::new(Upstream::new(base)?)),
             None => None,
         };
+        let usage = UsageLog::open(cfg.usage_log.clone());
         let stopping = Arc::new(AtomicBool::new(false));
-        let (queue, engine) = spawn(cfg, source.clone(), hook.clone(), stopping.clone())?;
+        let (queue, engine) = spawn(
+            cfg,
+            source.clone(),
+            hook.clone(),
+            stopping.clone(),
+            usage.clone(),
+        )?;
         Ok(Self {
             queue,
             source,
@@ -80,6 +90,7 @@ impl AppState {
             hook,
             loopback: is_loopback_host(&cfg.host),
             upstream,
+            usage,
             stopping,
             engine: Arc::new(Mutex::new(Some(engine))),
         })
@@ -349,6 +360,7 @@ async fn fallback(State(s): State<AppState>, req: Request) -> Response {
         path_and_query(&parts.uri),
         &parts.headers,
         body,
+        None,
     )
     .await
 }
@@ -426,7 +438,29 @@ async fn anthropic_models(
         .into_response()
 }
 
-async fn chat(State(s): State<AppState>, body: Result<Bytes, BytesRejection>) -> Response {
+/// Which coding agent sent a Chat Completions request: `X-Torsion-Agent: opencode` (written by
+/// `torsion connect opencode`), else a `User-Agent` naming OpenCode (for hand-edited setups), else
+/// `Other`.
+fn chat_agent(headers: &HeaderMap) -> Agent {
+    let explicit = headers.get_all("x-torsion-agent").iter().any(|v| {
+        v.to_str()
+            .is_ok_and(|s| s.trim().eq_ignore_ascii_case("opencode"))
+    });
+    if explicit {
+        return Agent::Opencode;
+    }
+    let ua = headers.get_all(header::USER_AGENT).iter().any(|v| {
+        v.to_str()
+            .is_ok_and(|s| s.to_ascii_lowercase().contains("opencode"))
+    });
+    if ua { Agent::Opencode } else { Agent::Other }
+}
+
+async fn chat(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
     let body = match body {
         Ok(b) => b,
         Err(e) if e.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE => {
@@ -437,13 +471,14 @@ async fn chat(State(s): State<AppState>, body: Result<Bytes, BytesRejection>) ->
         }
         Err(e) => return ApiError::invalid(e.body_text()).into_response(),
     };
-    let req: ChatRequest = match serde_json::from_slice(&body) {
+    let mut req: ChatRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return ApiError::invalid(format!("bad JSON: {e}")).into_response(),
     };
     if let Err(e) = req.check() {
         return e.into_response();
     }
+    req.agent = chat_agent(&headers);
     let stream = req.stream.unwrap_or(false);
     let s_include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
     let (tx, mut rx) = unbounded_channel();
@@ -482,6 +517,7 @@ async fn routed(
     uri: &Uri,
     headers: &HeaderMap,
     body: Body,
+    meter: bool,
 ) -> Result<Bytes, Response> {
     #[derive(Deserialize)]
     struct Pick {
@@ -490,6 +526,17 @@ async fn routed(
     let limit = if s.forwarding().is_some() {
         usize::MAX
     } else {
+        if headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .is_some_and(|n| n > BODY_LIMIT)
+        {
+            return Err(AnthropicError::from(ApiError::too_large(format!(
+                "the request body is over the {BODY_LIMIT_TEXT} limit"
+            )))
+            .into_response());
+        }
         BODY_LIMIT
     };
     let body = match axum::body::to_bytes(body, limit).await {
@@ -515,7 +562,14 @@ async fn routed(
     match (route, &s.upstream, s.forwarding()) {
         (Route::Local, _, _) => local_body(body),
         (Route::Upstream, _, Some(up)) => {
-            Err(up.forward(method, path_and_query(uri), headers, body).await)
+            let m = meter.then(|| Meter {
+                agent: Agent::ClaudeCode,
+                model,
+                log: s.usage.clone(),
+            });
+            Err(up
+                .forward(method, path_and_query(uri), headers, body, m)
+                .await)
         }
         (Route::Upstream, Some(_), None) => Err(AnthropicError {
             status: StatusCode::FORBIDDEN,
@@ -551,8 +605,9 @@ fn local_body(body: Bytes) -> Result<Bytes, Response> {
 fn messages_request(body: &[u8]) -> Result<ChatRequest, AnthropicError> {
     let v: serde_json::Value = serde_json::from_slice(body)
         .map_err(|e| AnthropicError::invalid(format!("bad JSON: {e}")))?;
-    let req = to_chat(&v)?;
+    let mut req = to_chat(&v)?;
     req.check()?;
+    req.agent = Agent::ClaudeCode;
     Ok(req)
 }
 
@@ -577,7 +632,7 @@ async fn messages(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let body = match routed(&s, method, &uri, &headers, body).await {
+    let body = match routed(&s, method, &uri, &headers, body, true).await {
         Ok(b) => b,
         Err(r) => return r,
     };
@@ -630,7 +685,7 @@ async fn count_tokens(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let body = match routed(&s, method, &uri, &headers, body).await {
+    let body = match routed(&s, method, &uri, &headers, body, false).await {
         Ok(b) => b,
         Err(r) => return r,
     };

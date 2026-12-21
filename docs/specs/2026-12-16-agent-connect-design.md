@@ -132,8 +132,8 @@ $ torsion connect --status
   opencode     no
 
 $ torsion usage --since 7d
-  AGENT        LOCAL OUT   LOCAL IN    FRONTIER OUT   FRONTIER IN
-  claude-code  412,880     3.1M        96,204         2.4M
+  AGENT        LOCAL OUT  LOCAL IN  LOCAL CACHED  FRONTIER OUT  FRONTIER IN  FRONTIER CACHED
+  claude-code  412,880    185,400   2.9M          96,204        142,100      2.3M
 ```
 
 - `--model <name>`: the local model for the coder (a name from `torsion models` or a catalog id). Default: the
@@ -271,12 +271,21 @@ its task text. Holding several conversations at once is a later engine change, n
 
 ### 5.7 Usage accounting
 
-Torsion appends one line per request to `~/.torsion/usage.jsonl` (under `TORSION_HOME` / the platform data dir as
-other data): time, agent (from the front door: messages → claude-code, chat → opencode or "other"), model name, local or upstream, input tokens, cached input tokens, output tokens. For forwarded
-requests the counts are read from the response as it streams past (Anthropic `message_start` / `message_delta`
-usage) without delaying it; a response with no usage records nothing.
-No prompts, completions, headers or credentials. `torsion usage [--since <dur>] [--json]` sums it. OpenCode's
-frontier traffic does not pass through Torsion, so its frontier columns stay empty (documented).
+Torsion appends one JSON line per completed request to `usage.jsonl` in the data directory (beside `connect/`,
+under `TORSION_HOME` or the platform data dir) via a non-blocking writer thread. Each record has eight keys:
+`ts` (Unix seconds), `agent` (`claude-code`, `opencode`, or `other`), `model`, `served` (`local` or `upstream`),
+`input`, `cache_read`, `cache_write`, and `output`. Messages requests are attributed to `claude-code`; Chat
+Completions requests are attributed to `opencode` via `X-Torsion-Agent: opencode` (written into OpenCode's
+provider `options.headers` by connect) or an `opencode` `User-Agent`, else `other`.
+
+For forwarded `/v1/messages` responses, counts are tapped as chunks stream past (`message_start` and
+`message_delta` for SSE, or `usage` for JSON) without holding back a byte; compressed responses (`gzip`,
+`deflate`, `br`) are decoded into a side copy while the client receives the original bytes unchanged. Anthropic's
+`input_tokens`, `cache_read_input_tokens` and `cache_creation_input_tokens` map to `input`, `cache_read` and
+`cache_write`; responses with no usage (errors, unsupported encodings, `count_tokens`) record nothing. No prompts,
+completions, headers or credentials are stored. `torsion usage [--since <dur>] [--models] [--json]` sums the log
+(splitting `IN` = uncached input + cache writes from `CACHED` = cache reads). OpenCode's frontier traffic does not
+pass through Torsion, so its frontier columns stay `-` (documented).
 
 ### 5.8 Config editing, backup and undo
 

@@ -32,7 +32,7 @@
 - **Open PRs:** none (keep empty when handing off).
 - **Active unmerged branches on `origin`:**
   - `feat/m3-qwen4exp-engine` (HEAD `4621ccd`, CI green) — Engine Milestone M3, paused after Task 5 (needs CUDA/GPU machine for Tasks 6–10).
-  - `claude/magical-meitner-9t89cp` (HEAD `ebd94a5`) — Contains the 2 C3 plan commits (`docs/plans/2026-12-18-c3-usage.md`); C3 implementation is being carried forward on `feat/c3-usage`.
+  - `claude/magical-meitner-9t89cp` (HEAD `ebd94a5`) — Superseded; its 2 C3 plan commits (`100a438`, `ebd94a5`) were cherry-picked and landed in `main` with C3 (`feat/c3-usage`).
 
 ---
 
@@ -42,12 +42,12 @@
 | --- | --- | --- | --- | --- |
 | **C0** | Protocol spike (OpenCode + Claude Code) | Done | PR #4 (`main`) | Findings in spec §10. |
 | **C1** | `torsion connect opencode`, backup/undo, `--status`, `torsion-coder` assets | Code Done; Live Gate Open | PR #4 (`main`) | Live checklist in `docs/perf/2026-12-agent-connect-live-checklist.md`. |
-| **C2** | Anthropic Messages front door, SSE streaming, pass-through proxy, `torsion connect claude-code` | Code Done + Deferred Polish Done; Live Gate Open | PR #5 + `fix/c2-deferred-polish` | See deferred triage below & live checklist. |
-| **C3** | Usage accounting (`usage.jsonl`, streaming frontier meter, `torsion usage`) | In Progress | `feat/c3-usage` (plan from `claude/magical-meitner-9t89cp`) | Tasks 1–3 CPU-testable; Task 4 live gate on author's machine. |
+| **C2** | Anthropic Messages front door, SSE streaming, pass-through proxy, `torsion connect claude-code` | Code Done + Deferred Polish Merged; Live Gate Open | PR #5, PR #6 (`main`) | See deferred triage below & live checklist. |
+| **C3** | Usage accounting (`usage.jsonl`, streaming frontier meter, `torsion usage`) | Code Done; Live Gate Open | PR #7 (`main`) | Tasks 1–3 merged; Task 4 live gate on author's machine. |
 
 ### C2 Deferred Review Items (from PR #5)
 
-- **Resolved in `fix/c2-deferred-polish`:**
+- **Resolved in PR #6 (`fix/c2-deferred-polish`, merged into `main`):**
   - `guard` now returns Anthropic-shaped 403/415 errors on Messages paths (`/v1/messages`, `/messages`, `*/count_tokens`).
   - Messages routes enforce the 2 MiB limit while reading the body when forwarding is off (no unbounded buffering).
   - `GET /v1/models` upstream merge now has a 5 s timeout (`ServerConfig::models_timeout`) and omits local models on paginated queries (`after_id=` / `before_id=`).
@@ -66,7 +66,7 @@
 Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 1. **C1 (OpenCode):** run the multi-file task with coder connected vs. baseline (`--undo`), confirm frontier output drops ≥ 50% and undo is byte-identical.
 2. **C2 (Claude Code):** run on a subscription login; verify `Authorization` pass-through, `disallowedTools: Agent`, `/context` unaffected by `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, compaction behavior, and ≥ 50% frontier output drop.
-3. **C3 (`torsion usage`):** compare `torsion usage --since 1h --models` against Claude Code's `/cost` (must match within 1% per model) and verify OpenCode coder attribution.
+3. **C3 (`torsion usage`):** compare `torsion usage --since 1h --models` against Claude Code's `/cost` (must match within 1% per model) and verify OpenCode coder attribution (`X-Torsion-Agent: opencode`).
 
 ---
 
@@ -108,6 +108,9 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
   - `feat/m3-qwen4exp-engine` completed `qwen35` prompt-reading speedups and M3 Tasks 1–5 (`4621ccd`, CI green).
   - `claude/magical-meitner-9t89cp` added C3 usage accounting plan (`ebd94a5`, `docs/plans/2026-12-18-c3-usage.md`).
 - **2026-12-21:**
-  - Audited repo, branches, and PRs (0 open PRs).
-  - Created `fix/c2-deferred-polish` to resolve high-value deferred C2 review items and establish `AGENT_MEMORY.md`.
-  - Next up: merge `fix/c2-deferred-polish`, then implement C3 (`torsion usage`) Tasks 1–3 on `feat/c3-usage`, update this file, and merge after green CI.
+  - Merged PR #6 (`fix/c2-deferred-polish`): resolved high-value C2 deferred review items and added `AGENT_MEMORY.md`.
+  - Implemented Agent Connect C3 (`feat/c3-usage`, PR #7):
+    - Task 1: `usage.rs` JSONL writer thread + local token logging with agent attribution (`X-Torsion-Agent` / `User-Agent`).
+    - Task 2: Non-blocking streaming frontier usage tap in `proxy.rs` with gzip/deflate/brotli side-copy decompression and `Content-Length` completion tracking.
+    - Task 3: `torsion usage` CLI (`--since`, `--models`, `--json`), `X-Torsion-Agent: opencode` in `connect opencode`, `serve` wiring, README/spec/checklist updates.
+  - Next up: run manual live gates (C1, C2, C3) on the RTX 4060 machine, and resume Engine M3 Task 6 on `feat/m3-qwen4exp-engine` on a CUDA-capable machine.

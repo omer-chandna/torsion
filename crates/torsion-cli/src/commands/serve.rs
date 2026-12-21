@@ -95,6 +95,7 @@ pub fn run(args: Args) -> Result<()> {
         ctx,
         kv,
         upstream,
+        usage_log: Some(paths::usage_path()),
         ..ServerConfig::default()
     };
     tokio::runtime::Builder::new_multi_thread()

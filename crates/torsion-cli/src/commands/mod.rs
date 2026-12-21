@@ -8,6 +8,7 @@ pub mod models;
 pub mod pull;
 pub mod recommend;
 pub mod serve;
+pub mod usage;
 
 use crate::{config::Config, paths};
 use anyhow::{Context, Result};

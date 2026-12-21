@@ -7,13 +7,14 @@
 
 use std::path::{Path, PathBuf};
 
-/// The three locations, resolved from explicit inputs.
+/// The data and config locations, resolved from explicit inputs.
 #[derive(Debug, PartialEq, Eq)]
 struct Layout {
     config: PathBuf,
     hw_cache: PathBuf,
     models: PathBuf,
     connect: PathBuf,
+    usage: PathBuf,
 }
 
 struct Inputs {
@@ -30,6 +31,7 @@ fn under(base: &Path) -> Layout {
         hw_cache: base.join("hw.json"),
         models: base.join("models"),
         connect: base.join("connect"),
+        usage: base.join("usage.jsonl"),
     }
 }
 
@@ -82,6 +84,11 @@ pub fn connect_dir() -> PathBuf {
     current().connect
 }
 
+/// Where `torsion serve` appends per-request token counts: on the data side, beside `connect/`.
+pub fn usage_path() -> PathBuf {
+    current().usage
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,6 +113,7 @@ mod tests {
         assert_eq!(l.hw_cache, Path::new("/u/AppData/Local/torsion/hw.json"));
         assert_eq!(l.models, Path::new("/u/AppData/Local/torsion/models"));
         assert_eq!(l.connect, Path::new("/u/AppData/Local/torsion/connect"));
+        assert_eq!(l.usage, Path::new("/u/AppData/Local/torsion/usage.jsonl"));
     }
 
     #[test]
@@ -116,6 +124,7 @@ mod tests {
             assert_eq!(l.hw_cache, Path::new("/t/hw.json"));
             assert_eq!(l.models, Path::new("/t/models"));
             assert_eq!(l.connect, Path::new("/t/connect"));
+            assert_eq!(l.usage, Path::new("/t/usage.jsonl"));
         }
     }
 
@@ -126,5 +135,6 @@ mod tests {
         assert_eq!(l.hw_cache, Path::new("/u/.torsion/hw.json"));
         assert_eq!(l.models, Path::new("/u/.torsion/models"));
         assert_eq!(l.connect, Path::new("/u/.torsion/connect"));
+        assert_eq!(l.usage, Path::new("/u/.torsion/usage.jsonl"));
     }
 }

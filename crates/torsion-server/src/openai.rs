@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::model::Msg;
 use crate::parse::ToolCall;
 use crate::render::Rendered;
+use crate::usage::Agent;
 
 /// A chat completion request. Unknown fields (`temperature`, ...) are accepted and ignored.
 #[derive(Debug, Default, Deserialize)]
@@ -35,6 +36,9 @@ pub struct ChatRequest {
     /// Set by `count_tokens`: render and tokenize, answer the count, generate nothing.
     #[serde(skip)]
     pub count_only: bool,
+    /// Which coding agent sent the request, for usage accounting.
+    #[serde(skip)]
+    pub agent: Agent,
 }
 
 #[derive(Debug, Default, Deserialize)]

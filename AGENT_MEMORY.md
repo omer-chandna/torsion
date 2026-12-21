@@ -31,7 +31,7 @@
 
 - **Open PRs:** none (keep empty when handing off).
 - **Active unmerged branches on `origin`:**
-  - `feat/m3-qwen4exp-engine` (HEAD `4621ccd`, CI green) — Engine Milestone M3, paused after Task 5 (needs CUDA/GPU machine for Tasks 6–10).
+  - `feat/m3-qwen4exp-engine` (HEAD `15f4b57`, CI green including `cuda-compile` on CUDA 12.8.1) — Engine Milestone M3 Tasks 1–9 + Task 10 catalog/tests are implemented and CUDA-compiled; ready for RTX 4060 GPU parity, 6/6 `llama.cpp` greedy gate, and perf logging (Task 10).
   - `claude/magical-meitner-9t89cp` (HEAD `ebd94a5`) — Superseded; its 2 C3 plan commits (`100a438`, `ebd94a5`) were cherry-picked and landed in `main` with C3 (`feat/c3-usage`).
 
 ---
@@ -78,26 +78,38 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | **M1** | Hardware detection, catalog, recommend, pull, GGUF parser + hardening | Done | PR #1, PR #2 (`main`) |
 | **M2** | Engine ABI, `qwen35/cuda` port, `torsion-server` OpenAI API | Done | PR #2 (`main`) |
 | **M2.5 (on M3 branch)** | Exact prompt-reading speedups for `qwen35` (`docs/plans/2026-12-16-prompt-reading.md`) | Done (unmerged) | `feat/m3-qwen4exp-engine` |
-| **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Paused at Task 6/10** | `feat/m3-qwen4exp-engine` (`4621ccd`) |
+| **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Code Done & CI CUDA-Compiled; GPU Verification Pending** | `feat/m3-qwen4exp-engine` (`15f4b57`) |
 | **M4** | SSD tier + 2-layer lookahead | Not started | — |
 | **M5** | Hybrid CPU expert compute (AVX-512/AVX2) + autotuner | Not started | — |
 | **M6** | Speculative decoding, prefix cache, `k8v4` tiered KV on `qwen4exp`, perf push → **v1.0** | Not started | — |
 | **M7 / M8** | Metal backend (Apple Silicon) / Optimized CPU-only engine | Not started | — |
 
-### M3 Detailed Progress (`origin/feat/m3-qwen4exp-engine`, HEAD `4621ccd`)
+### M3 Detailed Progress (`origin/feat/m3-qwen4exp-engine`, HEAD `15f4b57`)
 
-- **Completed (CI green):**
+- **Completed & CI Green (`ubuntu`, `macos`, `windows`, `cuda-compile` on CUDA 12.8.1):**
   - [x] Task 1: Frozen `llama.cpp` b13259 greedy reference (`bench/data/qwen4_35b_reference.json`, config C).
   - [x] Task 2: `qwen4` pre-tokenizer (`ignore_merges = true`) and Qwen4 chat template.
   - [x] Task 3: CUDA `Q5_K`, `IQ4_XS`, `IQ4_NL`, `BF16`, `F32` GEMV and dequant + bitcheck harness.
   - [x] Task 4: Engine ABI v3 (placement, host I/O reads, expert stats, greedy-only engines).
   - [x] Task 5: `torsion-plan` placement planner (`crates/torsion-plan`, `--ram-budget`, `memory.ram_safety_gb`).
-- **Remaining (requires NVIDIA GPU + CUDA 12.8+ & `TORSION_QWEN4_GGUF` for verification):**
-  - [ ] Task 6: `qwen4exp` engine skeleton (two-shard loader, hyper-connections, GDN, gated attention, `qwen4exp_ref`, `check_ops.cu`).
-  - [ ] Task 7: Layer-1 n-gram embedding (PLE) + `bench/ple_hash_ref.py`.
-  - [ ] Task 8: MoE router, VRAM slot cache, pinned RAM tier, file-tier reads, `expert_stats`.
-  - [ ] Task 9: QSA sparse attention indexer.
-  - [ ] Task 10: CLI `serve`/`bench` integration, 6/6 `llama.cpp` greedy gate, perf log, PR into `main`.
+  - [x] Task 6–9 code (`c2de069`, `f3c9d5f`, `9bb0b39`, `a738455`, `8712093`, `15f4b57`):
+    - Scalar CPU reference (`native/core/ref/qwen4exp_ref.{h,cpp}`), independent Python PLE hash port (`bench/ple_hash_ref.py`), and CPU self-test (`native/tools/qwen4exp_check/test_ref_cpu.cpp`, verified 0 mismatches across 1,627 tokens).
+    - Full `qwen4exp/cuda` engine (`native/engines/qwen4exp/{qwen4exp_kernels.cuh,qwen4exp_cuda.cu}`) wired into `native/cuda/plugin.cu` and `native/CMakeLists.txt`: two-shard GGUF loader, 4-stream hyper-connections, layer-1 PLE via `torsion_host_io`, 30 GDN layers (`[beta|alpha]`, sigmoid gate), 10 QSA layers with exact 4-token pooled fp16 indexer + deterministic bitonic top-512 block selection + dense/sparse GQA-8 attention, and MoE with global VRAM slot cache (LFU + aging), chunked pinned RAM tier (graceful `TORSION_ERR_OOM`), and file-tier reads.
+    - GPU op parity harness (`native/tools/qwen4exp_check/check_ops.cu`), full `qwen4exp_gpu` Rust test suite (`crates/torsion-sys/tests/qwen4exp_gpu.rs`), `CONTRIBUTING.md` docs, and `crates/torsion-catalog/catalog.toml` `kv_bytes_per_token_fp16 = 28160` (facts §4).
+- **Remaining on Author's RTX 4060 PC (checkout `feat/m3-qwen4exp-engine`):**
+  1. Run GPU op parity harness (`check_ops.cu`):
+     ```bash
+     nvcc -O3 -std=c++17 -arch=sm_89 -I native/cuda -I native/core/ref -I native/engines/qwen4exp -o check_ops native/tools/qwen4exp_check/check_ops.cu native/core/ref/qwen4exp_ref.cpp && ./check_ops
+     ```
+  2. Run the `qwen4exp_gpu` suite (with `TORSION_QWEN4_GGUF` set to shard 1 of `UD-Q4_K_M`):
+     ```bash
+     cargo test --release --features cuda -p torsion-sys --test qwen4exp_gpu -- --ignored --test-threads=1
+     ```
+  3. Re-verify `qwen35_gpu` bits are unchanged:
+     ```bash
+     cargo test --release --features cuda -p torsion-sys --test qwen35_gpu -- --ignored --test-threads=1
+     ```
+  4. Run `bench/llama_match.py --reference bench/data/qwen4_35b_reference.json` against `torsion serve` (6/6 greedy gate), pin Torsion's `logits_sha256` / `prefill_logits_sha256`, log RTX 4060 perf metrics into `docs/perf/2026-12-18-qwen4exp.md`, rebase onto `main`, and open the M3 PR with GPU results pasted in the description.
 
 ---
 
@@ -109,8 +121,6 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
   - `claude/magical-meitner-9t89cp` added C3 usage accounting plan (`ebd94a5`, `docs/plans/2026-12-18-c3-usage.md`).
 - **2026-12-21:**
   - Merged PR #6 (`fix/c2-deferred-polish`): resolved high-value C2 deferred review items and added `AGENT_MEMORY.md`.
-  - Implemented Agent Connect C3 (`feat/c3-usage`, PR #7):
-    - Task 1: `usage.rs` JSONL writer thread + local token logging with agent attribution (`X-Torsion-Agent` / `User-Agent`).
-    - Task 2: Non-blocking streaming frontier usage tap in `proxy.rs` with gzip/deflate/brotli side-copy decompression and `Content-Length` completion tracking.
-    - Task 3: `torsion usage` CLI (`--since`, `--models`, `--json`), `X-Torsion-Agent: opencode` in `connect opencode`, `serve` wiring, README/spec/checklist updates.
-  - Next up: run manual live gates (C1, C2, C3) on the RTX 4060 machine, and resume Engine M3 Task 6 on `feat/m3-qwen4exp-engine` on a CUDA-capable machine.
+  - Merged PR #7 (`feat/c3-usage`): implemented Agent Connect C3 (`usage.rs`, frontier streaming meter, `torsion usage`).
+  - Built M3 `qwen4exp/cuda` online on `feat/m3-qwen4exp-engine` (`c2de069`..`15f4b57`): CPU scalar reference + Python PLE hash check, full CUDA engine + plugin wiring, `check_ops.cu`, `qwen4exp_gpu.rs`, and catalog KV bytes fix; verified all 4 CI jobs green including CUDA 12.8.1 compile (`cuda-compile`). Left unmerged (no open PR) pending RTX 4060 GPU test run.
+  - Next up on PC remote session: run `check_ops`, `qwen4exp_gpu`, `llama_match.py`, and M3 Task 10 perf logging, plus manual live gates for Agent Connect C1–C3.

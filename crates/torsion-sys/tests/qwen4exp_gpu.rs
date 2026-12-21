@@ -1,28 +1,41 @@
 //! GPU tests of the `qwen4exp` / `cuda` engine against the llama.cpp `b13259` reference in
-//! `bench/data/qwen4_35b_reference.json`.
+//! `bench/data/qwen4_35b_reference.json`, plus the GPU-free PLE n-gram hash check against
+//! `bench/ple_hash_ref.py`.
 //!
-//! Ignored by default: they need an NVIDIA GPU (sm_80 or newer), a `cuda` build, and the Qwen4
-//! 35B-A3B `UD-Q4_K_M` GGUF shard 1 named by `TORSION_QWEN4_GGUF` (shard 2 sits beside it). Run
-//! them with `cargo test --release --features cuda -p torsion-sys --test qwen4exp_gpu -- --ignored
-//! --test-threads=1`.
-#![cfg(feature = "cuda")]
+//! GPU tests are ignored by default: they need an NVIDIA GPU (sm_80 or newer), a `cuda` build,
+//! and the Qwen4 35B-A3B `UD-Q4_K_M` GGUF shard 1 named by `TORSION_QWEN4_GGUF` (shard 2 sits
+//! beside it). Run them with `cargo test --release --features cuda -p torsion-sys --test
+//! qwen4exp_gpu -- --ignored --test-threads=1`.
 
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+#[cfg(feature = "cuda")]
+use std::path::PathBuf;
+#[cfg(feature = "cuda")]
 use std::sync::{Arc, Mutex, MutexGuard};
 
+#[cfg(feature = "cuda")]
 use torsion_sys::engine::{Engine, EngineDesc, NativeEngine, Status};
+#[cfg(feature = "cuda")]
 use torsion_sys::io::{Placement, ShardIo};
+#[cfg(feature = "cuda")]
 use torsion_sys::plugin::CudaPlugin;
 
 /// Context for unit tests that do not test 32K placement.
+#[cfg(feature = "cuda")]
 const MAX_SEQ: usize = 4096;
 
+#[cfg(feature = "cuda")]
 static GPU: Mutex<()> = Mutex::new(());
 
+#[cfg(feature = "cuda")]
 fn gpu() -> MutexGuard<'static, ()> {
     GPU.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(feature = "cuda")]
 fn shard_paths() -> Vec<PathBuf> {
     let shard1 = std::env::var_os("TORSION_QWEN4_GGUF")
         .map(PathBuf::from)
@@ -45,6 +58,7 @@ fn shard_paths() -> Vec<PathBuf> {
     vec![shard1, shard2]
 }
 
+#[cfg(feature = "cuda")]
 fn qwen4exp() -> EngineDesc {
     let plugin = CudaPlugin::load().expect("torsion_cuda plugin loads");
     plugin
@@ -54,6 +68,7 @@ fn qwen4exp() -> EngineDesc {
         .expect("the CUDA plugin lists the qwen4exp engine")
 }
 
+#[cfg(feature = "cuda")]
 fn tunables(desc: &EngineDesc, overrides: &[(&str, i32)]) -> Vec<i32> {
     let all = desc.tunables();
     for (name, _) in overrides {
@@ -69,6 +84,7 @@ fn tunables(desc: &EngineDesc, overrides: &[(&str, i32)]) -> Vec<i32> {
         .collect()
 }
 
+#[cfg(feature = "cuda")]
 fn create(desc: &EngineDesc, max_seq: usize, overrides: &[(&str, i32)]) -> NativeEngine {
     let files = shard_paths();
     let io = Arc::new(ShardIo::open(&files).expect("open shards"));
@@ -84,8 +100,10 @@ fn create(desc: &EngineDesc, max_seq: usize, overrides: &[(&str, i32)]) -> Nativ
 }
 
 struct RefTask {
+    #[cfg(feature = "cuda")]
     name: String,
     prompt_tokens: Vec<i32>,
+    #[cfg(feature = "cuda")]
     greedy_tokens: Vec<i32>,
 }
 
@@ -108,13 +126,108 @@ fn load_reference() -> Vec<RefTask> {
         .expect("tasks")
         .iter()
         .map(|t| RefTask {
+            #[cfg(feature = "cuda")]
             name: t["name"].as_str().expect("task name").to_string(),
             prompt_tokens: ids(&t["prompt_tokens"]),
+            #[cfg(feature = "cuda")]
             greedy_tokens: ids(&t["greedy_tokens"]),
         })
         .collect()
 }
 
+fn run_python_ple_ref(sequences: &[Vec<i32>]) -> Vec<Vec<[i32; 16]>> {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/ple_hash_ref.py");
+    let input = serde_json::json!({ "sequences": sequences }).to_string();
+    let candidates = if cfg!(windows) {
+        ["python", "python3"]
+    } else {
+        ["python3", "python"]
+    };
+    let mut last_err = String::new();
+    for py in candidates {
+        match Command::new(py)
+            .arg(&script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(input.as_bytes());
+                }
+                let out = child.wait_with_output().expect("wait for ple_hash_ref.py");
+                if !out.status.success() {
+                    last_err = format!(
+                        "{py} exited {}: {}",
+                        out.status,
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    continue;
+                }
+                let v: serde_json::Value =
+                    serde_json::from_slice(&out.stdout).expect("parse ple_hash_ref.py JSON");
+                return v["rows"]
+                    .as_array()
+                    .expect("rows")
+                    .iter()
+                    .map(|seq| {
+                        seq.as_array()
+                            .expect("seq rows")
+                            .iter()
+                            .map(|r| {
+                                let arr = r.as_array().expect("16 rows");
+                                assert_eq!(arr.len(), 16);
+                                let mut out = [0i32; 16];
+                                for (i, x) in arr.iter().enumerate() {
+                                    out[i] = i32::try_from(x.as_i64().unwrap()).unwrap();
+                                }
+                                out
+                            })
+                            .collect()
+                    })
+                    .collect();
+            }
+            Err(e) => last_err = format!("{py}: {e}"),
+        }
+    }
+    panic!("could not run bench/ple_hash_ref.py: {last_err}");
+}
+
+#[test]
+fn ple_rows_match_python_port() {
+    const PLE_EOS: i32 = 248_044;
+    let tasks = load_reference();
+    let mut seqs: Vec<Vec<i32>> = tasks
+        .iter()
+        .map(|t| {
+            let n = t.prompt_tokens.len().min(300);
+            t.prompt_tokens[..n].to_vec()
+        })
+        .collect();
+    // Synthetic sequences with 248044 (<|endoftext|>) at ranks 0, 1, 2 and mid-sequence, plus
+    // consecutive EOS tokens and <|im_end|> (248046, which must NOT cut the window).
+    seqs.push(vec![PLE_EOS, 10, 20, 30, 40]);
+    seqs.push(vec![10, PLE_EOS, 20, 30, 40]);
+    seqs.push(vec![10, 20, PLE_EOS, 30, 40]);
+    seqs.push(vec![10, 20, 30, 40, PLE_EOS, 50, 60, 70]);
+    seqs.push(vec![10, 248_046, 20, PLE_EOS, PLE_EOS, 30, 248_319, 0]);
+
+    let expected = run_python_ple_ref(&seqs);
+    assert_eq!(expected.len(), seqs.len());
+    for (si, (seq, want_seq)) in seqs.iter().zip(&expected).enumerate() {
+        for (rank, want) in want_seq.iter().enumerate() {
+            let got = torsion_sys::qwen4exp_ple_rows(seq, rank);
+            assert_eq!(
+                &got, want,
+                "PLE row mismatch at sequence {si} rank {rank} (tok={})",
+                seq[rank]
+            );
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
 fn qwen4exp_loads_and_reports_info() {
@@ -159,6 +272,7 @@ fn qwen4exp_loads_and_reports_info() {
     assert!(logits.iter().all(|x| x.is_finite()));
 }
 
+#[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs Tasks 7 (PLE) and 8 (MoE tiers) before matching llama.cpp"]
 fn qwen4exp_short_prompt_matches_llama() {

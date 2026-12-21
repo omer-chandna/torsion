@@ -630,6 +630,124 @@ static void check_moe(std::mt19937& rng) {
     }
 }
 
+// ---- 7. PLE (§3.6): IQ4_NL & Q8_0 row dequant, gate + grouped norms, dilated conv + residual add.
+
+static void check_ple(std::mt19937& rng) {
+    const int T = 11;  // exercises full 9-token dilated history + chunk split
+    const float eps = 1e-6f;
+    // Row dequant: IQ4_NL (Q4_K_M) and Q8_0 (Q6_K).
+    for (int code : {akd::kQtIQ4_NL, akd::kQtQ8_0}) {
+        const size_t rb = akd::qt_bytes(code, R::kPleHeadDim);
+        const size_t n_rows = static_cast<size_t>(T) * R::kPleHeads;
+        std::vector<uint8_t> raw(n_rows * rb);
+        std::uniform_int_distribution<int> byte(0, 255);
+        for (auto& b : raw) b = static_cast<uint8_t>(byte(rng));
+        const size_t bb = akd::qt_block_bytes(code);
+        for (size_t blk = 0; blk < raw.size() / bb; ++blk) {
+            const __half d = __float2half(std::ldexp(1.f + byte(rng) / 256.f, -8 - byte(rng) % 6));
+            std::memcpy(&raw[blk * bb], &d, 2);
+        }
+        uint8_t* draw = to_dev(raw);
+        float* de = dev_n<float>(static_cast<size_t>(T) * R::kPleDim);
+        if (code == akd::kQtIQ4_NL) {
+            q4x::k_ple_dequant<akd::kQtIQ4_NL><<<dim3(R::kPleHeads, T), R::kPleHeadDim>>>(draw, rb, de);
+        } else {
+            q4x::k_ple_dequant<akd::kQtQ8_0><<<dim3(R::kPleHeads, T), R::kPleHeadDim>>>(draw, rb, de);
+        }
+        CK(cudaGetLastError());
+        const std::vector<float> got = to_host(de, static_cast<size_t>(T) * R::kPleDim);
+        std::vector<float> want(got.size());
+        for (size_t r = 0; r < n_rows; ++r) {
+            const uint8_t* row = raw.data() + r * rb;
+            if (code == akd::kQtIQ4_NL) {
+                akd::ref::dequant_row(akd::kQtIQ4_NL, row, want.data() + r * R::kPleHeadDim, R::kPleHeadDim);
+            } else {
+                for (int i = 0; i < R::kPleHeadDim; ++i) {
+                    const uint8_t* blk = row + (i >> 5) * 34;
+                    __half dh;
+                    std::memcpy(&dh, blk, 2);
+                    want[r * R::kPleHeadDim + i] =
+                        __half2float(dh) * static_cast<float>(static_cast<int8_t>(blk[2 + (i & 31)]));
+                }
+            }
+        }
+        expect_bits(code == akd::kQtIQ4_NL ? "ple dequant IQ4_NL (16 heads)" : "ple dequant Q8_0 (16 heads)",
+                    got.data(), want.data(), got.size());
+        CK(cudaFree(draw));
+        CK(cudaFree(de));
+    }
+    // Gate + grouped norms.
+    const std::vector<float> key = randn(static_cast<size_t>(T) * R::kDH, rng, 2.f);
+    const std::vector<float> val = randn(static_cast<size_t>(T) * R::kD, rng, 1.5f);
+    const std::vector<float> R0 = randn(static_cast<size_t>(T) * R::kDH, rng, 2.f);
+    const std::vector<float> nk = randn(R::kDH, rng, 0.2f, 1.f);
+    const std::vector<float> nq = randn(R::kDH, rng, 0.2f, 1.f);
+    const std::vector<float> nc = randn(R::kDH, rng, 0.2f, 1.f);
+    std::vector<float> gv_gpu, nv_gpu;
+    {
+        float *dk = to_dev(key), *dv = to_dev(val), *dR = to_dev(R0);
+        float *dnk = to_dev(nk), *dnq = to_dev(nq), *dnc = to_dev(nc);
+        float *dgv = dev_n<float>(R0.size()), *dnv = dev_n<float>(R0.size());
+        q4x::k_ple_gate_norm<<<dim3(R::kHc, T), 256>>>(dk, dv, dR, dnk, dnq, dnc, dgv, dnv, eps,
+                                                       1.0f / std::sqrt(static_cast<float>(R::kD)));
+        CK(cudaGetLastError());
+        gv_gpu = to_host(dgv, R0.size());
+        nv_gpu = to_host(dnv, R0.size());
+        std::vector<float> wgv(R0.size()), wnv(R0.size());
+        for (int c = 0; c < T; ++c) {
+            R::ple_gate_norm(key.data() + c * R::kDH, val.data() + c * R::kD, R0.data() + c * R::kDH, nk.data(),
+                             nq.data(), nc.data(), wgv.data() + c * R::kDH, wnv.data() + c * R::kDH, eps, R::libm());
+        }
+        expect_close("ple gate_norm gv", gv_gpu.data(), wgv.data(), gv_gpu.size(), 1e-5, 1e-3);
+        expect_close("ple gate_norm nv", nv_gpu.data(), wnv.data(), nv_gpu.size(), 1e-5, 1e-3);
+        for (void* p : {static_cast<void*>(dk), static_cast<void*>(dv), static_cast<void*>(dR), static_cast<void*>(dnk),
+                        static_cast<void*>(dnq), static_cast<void*>(dnc), static_cast<void*>(dgv),
+                        static_cast<void*>(dnv)}) {
+            CK(cudaFree(p));
+        }
+    }
+    // Dilated depthwise conv (dilation 3, 9-token history) + silu + residual add, plus chunk-split bit identity.
+    {
+        const std::vector<float> st0 = randn(static_cast<size_t>(R::kPleHist) * R::kDH, rng, 1.5f);
+        const std::vector<float> wf_raw = randn(static_cast<size_t>(R::kDH) * 4, rng, 0.5f);
+        std::vector<__half> wh(wf_raw.size());
+        std::vector<float> wf(wf_raw.size());
+        for (size_t i = 0; i < wf_raw.size(); ++i) {
+            wh[i] = __float2half(wf_raw[i]);
+            wf[i] = __half2float(wh[i]);
+        }
+        float *dnv = to_dev(nv_gpu), *dgv = to_dev(gv_gpu), *dst = to_dev(st0), *dR = to_dev(R0);
+        __half* dw = to_dev(wh);
+        q4x::k_ple_conv_add<<<R::kDH / 128, 128>>>(dnv, dgv, dst, dw, dR, T);
+        CK(cudaGetLastError());
+        const std::vector<float> got_R = to_host(dR, R0.size());
+        const std::vector<float> got_st = to_host(dst, st0.size());
+        std::vector<float> want_R, want_st;
+        with_oracle("ple_conv_add", [&](const R::Math& m) {
+            want_R = R0;
+            want_st = st0;
+            R::ple_conv_add(nv_gpu.data(), gv_gpu.data(), want_st.data(), wf.data(), want_R.data(), T, m);
+        });
+        expect_bits("ple dilated conv + silu + residual add", got_R.data(), want_R.data(), got_R.size());
+        expect_bits("ple conv state (9 tokens)", got_st.data(), want_st.data(), got_st.size());
+        // Split T = 4 + 7: must equal single-shot T = 11 bit for bit.
+        float *dst2 = to_dev(st0), *dR2 = to_dev(R0);
+        q4x::k_ple_conv_add<<<R::kDH / 128, 128>>>(dnv, dgv, dst2, dw, dR2, 4);
+        q4x::k_ple_conv_add<<<R::kDH / 128, 128>>>(dnv + 4 * R::kDH, dgv + 4 * R::kDH, dst2, dw, dR2 + 4 * R::kDH,
+                                                   T - 4);
+        CK(cudaGetLastError());
+        const std::vector<float> got_R2 = to_host(dR2, R0.size());
+        const std::vector<float> got_st2 = to_host(dst2, st0.size());
+        expect_bits("ple conv chunk split (4 + 7 vs 11)", got_R2.data(), got_R.data(), got_R.size());
+        expect_bits("ple conv state chunk split", got_st2.data(), got_st.data(), got_st.size());
+        for (void* p : {static_cast<void*>(dnv), static_cast<void*>(dgv), static_cast<void*>(dst),
+                        static_cast<void*>(dR), static_cast<void*>(dw), static_cast<void*>(dst2),
+                        static_cast<void*>(dR2)}) {
+            CK(cudaFree(p));
+        }
+    }
+}
+
 int main() {
     std::mt19937 rng(4321);
     {
@@ -646,6 +764,7 @@ int main() {
     check_gdn(rng);
     check_attn(rng);
     check_moe(rng);
+    check_ple(rng);
     if (g_bad == 0) {
         std::printf("OK: 0 failures\n");
         return 0;

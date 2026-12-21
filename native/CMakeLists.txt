@@ -19,7 +19,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(TORSION_CUDA "Build the CUDA plugin (torsion_cuda shared library)" OFF)
 set(TORSION_CUDA_ARCHS "native" CACHE STRING "CUDA architectures for torsion_cuda (CMake syntax)")
 
-add_library(torsion_native STATIC core/version.cpp core/error.cpp core/registry.cpp core/toy_engine.cpp)
+add_library(torsion_native STATIC core/version.cpp core/error.cpp core/registry.cpp core/toy_engine.cpp core/ple_hash.cpp)
 target_include_directories(torsion_native PUBLIC include)
 target_compile_definitions(torsion_native PRIVATE TORSION_VERSION_STRING="${TORSION_VERSION_FULL}")
 
@@ -41,7 +41,7 @@ if(TORSION_CUDA)
   # qwen4exp reproduces llama.cpp's -use_fast_math arithmetic (ruling PF5); qwen35's TU stays untouched.
   set_source_files_properties(engines/qwen4exp/qwen4exp_cuda.cu PROPERTIES
     COMPILE_OPTIONS "--use_fast_math")
-  target_include_directories(torsion_cuda PRIVATE include cuda)
+  target_include_directories(torsion_cuda PRIVATE include cuda core)
   target_compile_definitions(torsion_cuda PRIVATE TORSION_BUILDING_PLUGIN)
   # nvcc flags of the port source (qwen-coder-kernel 8461273, CMakeLists.txt): the CMake defaults of its Release
   # build (MSVC: -Xcompiler="-O2 -Ob2" -DNDEBUG; nvcc optimizes device code at -O3 by default) plus

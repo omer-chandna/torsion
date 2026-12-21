@@ -296,4 +296,51 @@ void moe_reduce(const float* ybuf, const float* w, const float* sh, float sg, fl
     }
 }
 
+void ple_gate_norm(const float* key, const float* value, const float* R, const float* norm_key, const float* norm_query,
+                   const float* norm_conv, float* gv, float* nv, float eps, const Math& m) {
+    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(kD));
+    for (int s = 0; s < kHc; ++s) {
+        const float* ks = key + s * kD;
+        const float* rs = R + s * kD;
+        const float inv_k = rms_inv(ks, kD, eps);
+        const float inv_r = rms_inv(rs, kD, eps);
+        double dot = 0.0;
+        for (int i = 0; i < kD; ++i) {
+            const float kn = (inv_k * ks[i]) * norm_key[s * kD + i];
+            const float qn = (inv_r * rs[i]) * norm_query[s * kD + i];
+            dot += static_cast<double>(kn) * qn;
+        }
+        const float sc = static_cast<float>(dot) * inv_sqrt_d;
+        const float mag = std::sqrt(std::fmax(std::fabs(sc), 1e-6f));
+        const float sgn = sc > 0.f ? 1.f : (sc < 0.f ? -1.f : 0.f);
+        const float gate = m(Fn::Sigmoid, sgn * mag);
+        float* gvs = gv + s * kD;
+        for (int i = 0; i < kD; ++i) gvs[i] = value[i] * gate;
+        const float inv_g = rms_inv(gvs, kD, eps);
+        float* nvs = nv + s * kD;
+        for (int i = 0; i < kD; ++i) nvs[i] = (inv_g * gvs[i]) * norm_conv[s * kD + i];
+    }
+}
+
+void ple_conv_add(const float* nv, const float* gv, float* state, const float* w, float* R, int T, const Math& m) {
+    for (int ch = 0; ch < kDH; ++ch) {
+        float h[kPleHist];
+        for (int k = 0; k < kPleHist; ++k) h[k] = state[k * kDH + ch];
+        const float* ww = w + 4 * ch;
+        for (int c = 0; c < T; ++c) {
+            const size_t idx = static_cast<size_t>(c) * kDH + ch;
+            const float xn = nv[idx];
+            float y = std::fma(h[0], ww[0], 0.0f);
+            y = std::fma(h[3], ww[1], y);
+            y = std::fma(h[6], ww[2], y);
+            y = std::fma(xn, ww[3], y);
+            const float co = m(Fn::Silu, y);
+            R[idx] = R[idx] + (gv[idx] + co);
+            for (int k = 0; k < kPleHist - 1; ++k) h[k] = h[k + 1];
+            h[kPleHist - 1] = xn;
+        }
+        for (int k = 0; k < kPleHist; ++k) state[k * kDH + ch] = h[k];
+    }
+}
+
 }  // namespace akd::ref::q4x

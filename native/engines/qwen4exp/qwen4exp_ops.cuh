@@ -49,6 +49,12 @@ constexpr int kNExp = 256;          // expert_count
 constexpr int kNUsed = 8;           // expert_used_count
 constexpr int kFf = 512;            // expert_feed_forward_length (and the shared expert's)
 constexpr float kMoeClamp = 6.103515625e-5f;  // facts §3.9
+constexpr int kPleHeads = 16;       // (ple.ngram_size - 1) * ple.heads_per_ngram
+constexpr int kPleHeadDim = 128;    // embedding_length_per_layer_input
+constexpr int kPleDim = kPleHeads * kPleHeadDim;  // 2048
+constexpr int kPleNgram = 3;        // dilation
+constexpr int kPleConvK = 4;        // taps
+constexpr int kPleHist = (kPleConvK - 1) * kPleNgram;  // 9 tokens of history
 
 // ---- ggml-cuda's elementwise forms (unary.cu:48-94, unary.cuh:98). Under -use_fast_math: sigmoid is
 // rcp.approx(1 + ex2.approx(-x log2 e)), silu div.approx(x, 1 + ex2.approx(...)).
@@ -596,6 +602,126 @@ __global__ void __launch_bounds__(256) k_gather_q8(const int8_t* xq, const float
 __global__ void __launch_bounds__(256) k_scatter(const float* y, const int* slot, float* ybuf) {
     const size_t dst = slot[blockIdx.x];
     for (int i = threadIdx.x; i < kD; i += blockDim.x) ybuf[dst * kD + i] = y[static_cast<size_t>(blockIdx.x) * kD + i];
+}
+
+// ---- PLE (facts §3.6, qwen4exp.cpp:1540-1647).
+// Dequantizes 16 rows per column (IQ4_NL in Q4_K_M, Q8_0 in Q6_K) into e [T][2048].
+// grid (kPleHeads, T), 128 threads.
+template <int code>
+__global__ void __launch_bounds__(128) k_ple_dequant(const uint8_t* raw, size_t row_bytes, float* e) {
+    const size_t c = blockIdx.y;
+    const int h = blockIdx.x;
+    const int i = threadIdx.x;
+    const uint8_t* row = raw + (c * kPleHeads + h) * row_bytes;
+    float v;
+    if constexpr (code == akd::kQtIQ4_NL) {
+        v = akd::dequant_at<akd::kQtIQ4_NL>(row, i);
+    } else {
+        static_assert(code == akd::kQtQ8_0, "k_ple_dequant: IQ4_NL or Q8_0");
+        const uint8_t* blk = row + (i >> 5) * 34;
+        v = __fmul_rn(akd::qg_half(blk), static_cast<float>(static_cast<int8_t>(blk[2 + (i & 31)])));
+    }
+    e[c * kPleDim + h * kPleHeadDim + i] = v;
+}
+
+// Per-stream grouped RMSNorm of key & R, signed-sqrt sigmoid gate, gv = value * gate, and grouped RMSNorm of gv -> nv.
+// grid (kHc, T), 256 threads.
+__global__ void __launch_bounds__(256) k_ple_gate_norm(const float* key, const float* value, const float* R,
+                                                       const float* norm_key, const float* norm_query,
+                                                       const float* norm_conv, float* gv, float* nv, float eps,
+                                                       float inv_sqrt_d) {
+    __shared__ float sm[8];
+    const int s = blockIdx.x;
+    const size_t c = blockIdx.y;
+    const float* ks = key + c * kDH + s * kD;
+    const float* rs = R + c * kDH + s * kD;
+    float kv[8], rv[8];
+    float ssk = 0.f, ssr = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int i = threadIdx.x + 256 * j;
+        kv[j] = ks[i];
+        rv[j] = rs[i];
+        ssk = __fmaf_rn(kv[j], kv[j], ssk);
+        ssr = __fmaf_rn(rv[j], rv[j], ssr);
+    }
+    ssk = block_sum<8>(ssk, sm);
+    ssr = block_sum<8>(ssr, sm);
+    const float inv_k = rsqrtf(ssk / static_cast<float>(kD) + eps);
+    const float inv_r = rsqrtf(ssr / static_cast<float>(kD) + eps);
+    float dot = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int i = threadIdx.x + 256 * j;
+        const float kn = __fmul_rn(__fmul_rn(inv_k, kv[j]), norm_key[s * kD + i]);
+        const float qn = __fmul_rn(__fmul_rn(inv_r, rv[j]), norm_query[s * kD + i]);
+        dot = __fmaf_rn(kn, qn, dot);
+    }
+    dot = block_sum<8>(dot, sm);
+    const float sc = __fmul_rn(dot, inv_sqrt_d);
+    const float mag = sqrtf(fmaxf(fabsf(sc), 1e-6f));
+    const float sgn = sc > 0.f ? 1.f : (sc < 0.f ? -1.f : 0.f);
+    const float gate = g_sigmoid(__fmul_rn(sgn, mag));
+    const float* vc = value + c * kD;
+    float gvv[8];
+    float ssg = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int i = threadIdx.x + 256 * j;
+        gvv[j] = __fmul_rn(vc[i], gate);
+        gv[c * kDH + s * kD + i] = gvv[j];
+        ssg = __fmaf_rn(gvv[j], gvv[j], ssg);
+    }
+    ssg = block_sum<8>(ssg, sm);
+    const float inv_g = rsqrtf(ssg / static_cast<float>(kD) + eps);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int i = threadIdx.x + 256 * j;
+        nv[c * kDH + s * kD + i] = __fmul_rn(__fmul_rn(inv_g, gvv[j]), norm_conv[s * kD + i]);
+    }
+}
+
+// Dilated depthwise causal conv (K = 4, dilation = 3, hist = 9) + silu + residual update R += gv + silu(conv).
+// state [kPleHist][kDH] oldest first, advanced; w [kDH][4] F16 (ggml ple_conv1d [4, 8192]). grid kDH / 128, 128.
+__global__ void __launch_bounds__(128) k_ple_conv_add(const float* nv, const float* gv, float* state, const __half* w,
+                                                      float* R, int T) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= kDH) return;
+    float h0 = state[0 * kDH + ch], h1 = state[1 * kDH + ch], h2 = state[2 * kDH + ch];
+    float h3 = state[3 * kDH + ch], h4 = state[4 * kDH + ch], h5 = state[5 * kDH + ch];
+    float h6 = state[6 * kDH + ch], h7 = state[7 * kDH + ch], h8 = state[8 * kDH + ch];
+    const float w0 = __half2float(w[4 * ch + 0]);
+    const float w1 = __half2float(w[4 * ch + 1]);
+    const float w2 = __half2float(w[4 * ch + 2]);
+    const float w3 = __half2float(w[4 * ch + 3]);
+    for (int c = 0; c < T; ++c) {
+        const size_t idx = static_cast<size_t>(c) * kDH + ch;
+        const float xn = nv[idx];
+        float y = __fmaf_rn(h0, w0, 0.0f);
+        y = __fmaf_rn(h3, w1, y);
+        y = __fmaf_rn(h6, w2, y);
+        y = __fmaf_rn(xn, w3, y);
+        const float co = g_silu(y);
+        R[idx] = __fadd_rn(R[idx], __fadd_rn(gv[idx], co));
+        h0 = h1;
+        h1 = h2;
+        h2 = h3;
+        h3 = h4;
+        h4 = h5;
+        h5 = h6;
+        h6 = h7;
+        h7 = h8;
+        h8 = xn;
+    }
+    state[0 * kDH + ch] = h0;
+    state[1 * kDH + ch] = h1;
+    state[2 * kDH + ch] = h2;
+    state[3 * kDH + ch] = h3;
+    state[4 * kDH + ch] = h4;
+    state[5 * kDH + ch] = h5;
+    state[6 * kDH + ch] = h6;
+    state[7 * kDH + ch] = h7;
+    state[8 * kDH + ch] = h8;
 }
 
 // ---- Argmax over n logits per column (ties to the lower index): grid (ceil(n / 4096), T), then k_argmax_final.

@@ -36,6 +36,12 @@ constexpr int kNRot = 64;           // RoPE dims
 constexpr int kNExp = 256;          // routed experts
 constexpr int kNUsed = 8;           // experts per token
 constexpr float kMoeClamp = 6.103515625e-5f;  // facts §3.9
+constexpr int kPleHeads = 16;       // (ngram_size - 1) * heads_per_ngram
+constexpr int kPleHeadDim = 128;    // embedding_length_per_layer_input
+constexpr int kPleDim = kPleHeads * kPleHeadDim;  // 2048
+constexpr int kPleNgram = 3;        // dilation
+constexpr int kPleConvK = 4;        // taps
+constexpr int kPleHist = (kPleConvK - 1) * kPleNgram;  // 9 tokens of history
 
 enum class Fn { Exp, Sigmoid, Silu, Recip, Softplus, Exp2, Log2, Cos, Sin };
 
@@ -96,5 +102,13 @@ void swiglu(const float* gate, const float* up, float* y, int n, const Math& m);
 
 // §3.9, one column: out = (y_0 w_0 + fma over the selection order) + sh * sigmoid(sg). ybuf [kNUsed][kD].
 void moe_reduce(const float* ybuf, const float* w, const float* sh, float sg, float* out, const Math& m);
+
+// §3.6 PLE gate + norms, one column: key [kDH], value [kD], R [kDH], norms [kDH] -> gv [kDH], nv [kDH].
+void ple_gate_norm(const float* key, const float* value, const float* R, const float* norm_key, const float* norm_query,
+                   const float* norm_conv, float* gv, float* nv, float eps, const Math& m);
+
+// §3.6 PLE dilated depthwise conv (K = 4, dilation = 3, history = 9) + silu + residual update over T columns:
+// state [kPleHist][kDH] oldest first (advanced), w [kDH][4] (widened F16), R [T][kDH] += gv + silu(conv(nv)).
+void ple_conv_add(const float* nv, const float* gv, float* state, const float* w, float* R, int T, const Math& m);
 
 }  // namespace akd::ref::q4x

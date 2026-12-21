@@ -11,6 +11,39 @@ use std::ffi::{CStr, c_char};
 unsafe extern "C" {
     fn torsion_abi_version() -> u32;
     fn torsion_native_version() -> *const c_char;
+    fn torsion_qwen4exp_ple_rows(
+        tokens: *const i32,
+        rank: i32,
+        eos_token_id: i32,
+        multipliers: *const u64,
+        head_offsets: *const u64,
+        head_vocab_sizes: *const u64,
+        out: *mut i32,
+    );
+}
+
+/// Computes the 16 PLE n-gram table row indices for `tokens[rank]` using Qwen4 35B-A3B's
+/// default hash parameters (facts §3.6), via the native `ple_hash.h` shared with `qwen4exp/cuda`.
+pub fn qwen4exp_ple_rows(tokens: &[i32], rank: usize) -> [i32; 16] {
+    assert!(
+        rank < tokens.len(),
+        "rank {rank} >= tokens.len() {}",
+        tokens.len()
+    );
+    let mut out = [0i32; 16];
+    // SAFETY: `tokens` has at least `rank + 1` elements; NULL tables select the Qwen4 defaults.
+    unsafe {
+        torsion_qwen4exp_ple_rows(
+            tokens.as_ptr(),
+            i32::try_from(rank).expect("rank fits i32"),
+            248_044,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            out.as_mut_ptr(),
+        );
+    }
+    out
 }
 
 /// The native ABI version this host was built against; must equal

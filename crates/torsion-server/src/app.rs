@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
@@ -41,6 +41,7 @@ pub struct AppState {
     source: Arc<dyn ModelSource>,
     ctx: usize,
     ping_every: Duration,
+    models_timeout: Duration,
     hook: Hook,
     /// Bound to a loopback address: requests must name a loopback host (see [`guard`]).
     loopback: bool,
@@ -75,6 +76,7 @@ impl AppState {
             source,
             ctx: cfg.ctx,
             ping_every: cfg.ping_every,
+            models_timeout: cfg.models_timeout,
             hook,
             loopback: is_loopback_host(&cfg.host),
             upstream,
@@ -179,23 +181,43 @@ fn declared_json(headers: &HeaderMap) -> bool {
     }
 }
 
+fn is_messages_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/messages" | "/messages" | "/v1/messages/count_tokens" | "/messages/count_tokens"
+    )
+}
+
+fn guard_error(path: &str, err: ApiError) -> Response {
+    if is_messages_path(path) {
+        AnthropicError::from(err).into_response()
+    } else {
+        err.into_response()
+    }
+}
+
 /// Keeps web pages out. A page in the user's browser can send requests here: a `text/plain`
 /// POST needs no CORS preflight, so only JSON bodies are read; and a page on a name that
 /// resolves to 127.0.0.1 (DNS rebinding) shows its own name in `Host`, so a server bound to a
 /// loopback address answers only requests addressed to a loopback name.
 async fn guard(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    let path = req.uri().path();
     if s.loopback && !addressed_to_loopback(&req) {
-        return ApiError::forbidden_host(
-            "this server listens on a loopback address and answers only requests addressed to \
-             localhost, 127.0.0.1 or [::1]",
-        )
-        .into_response();
+        return guard_error(
+            path,
+            ApiError::forbidden_host(
+                "this server listens on a loopback address and answers only requests addressed to \
+                 localhost, 127.0.0.1 or [::1]",
+            ),
+        );
     }
     if req.method() == Method::POST && !declared_json(req.headers()) {
-        return ApiError::unsupported_media_type(
-            "the request body must be JSON, sent with `Content-Type: application/json`",
-        )
-        .into_response();
+        return guard_error(
+            path,
+            ApiError::unsupported_media_type(
+                "the request body must be JSON, sent with `Content-Type: application/json`",
+            ),
+        );
     }
     next.run(req).await
 }
@@ -343,7 +365,7 @@ async fn models(State(s): State<AppState>, uri: Uri, headers: HeaderMap) -> Resp
     if let Some(up) = s.forwarding()
         && headers.contains_key("anthropic-version")
     {
-        return anthropic_models(up, &names, &uri, &headers).await;
+        return anthropic_models(up, &names, &uri, &headers, s.models_timeout).await;
     }
     let data: Vec<_> = names
         .iter()
@@ -352,28 +374,47 @@ async fn models(State(s): State<AppState>, uri: Uri, headers: HeaderMap) -> Resp
     axum::Json(json!({"object": "list", "data": data})).into_response()
 }
 
-/// The Anthropic model list Claude Code asks for: the local models first, then the upstream's
-/// (fetched with the client's own headers). If the upstream fails, the local models alone.
+fn is_paginated(uri: &Uri) -> bool {
+    uri.query().is_some_and(|q| {
+        q.split('&')
+            .any(|p| p.starts_with("after_id=") || p.starts_with("before_id="))
+    })
+}
+
+/// The Anthropic model list Claude Code asks for: the local models first (on page 1), then the
+/// upstream's (fetched with the client's own headers). If the upstream fails or times out, the
+/// local models alone.
 async fn anthropic_models(
     up: &Upstream,
     names: &[String],
     uri: &Uri,
     headers: &HeaderMap,
+    limit: Duration,
 ) -> Response {
-    let mut data: Vec<Value> = names
-        .iter()
-        .map(|n| json!({"type": "model", "id": n, "display_name": n, "created_at": "1970-01-01T00:00:00Z"}))
-        .collect();
+    let mut data: Vec<Value> = if is_paginated(uri) {
+        Vec::new()
+    } else {
+        names
+            .iter()
+            .map(|n| json!({"type": "model", "id": n, "display_name": n, "created_at": "1970-01-01T00:00:00Z"}))
+            .collect()
+    };
     let mut has_more = false;
     // This answer is read here, and the client has no decompression: ask for it plain.
     let mut h = headers.clone();
     h.remove(header::ACCEPT_ENCODING);
-    if let Ok(r) = up
-        .send(Method::GET, path_and_query(uri), &h, Bytes::new())
-        .await
-        && r.status().is_success()
-        && let Ok(bytes) = r.bytes().await
-        && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+    let fetch = async {
+        let r = up
+            .send(Method::GET, path_and_query(uri), &h, Bytes::new())
+            .await
+            .ok()?;
+        if !r.status().is_success() {
+            return None;
+        }
+        let bytes = r.bytes().await.ok()?;
+        serde_json::from_slice::<Value>(&bytes).ok()
+    };
+    if let Ok(Some(v)) = tokio::time::timeout(limit, fetch).await
         && let Some(theirs) = v["data"].as_array()
     {
         data.extend(theirs.iter().cloned());
@@ -440,13 +481,27 @@ async fn routed(
     method: Method,
     uri: &Uri,
     headers: &HeaderMap,
-    body: Result<Bytes, BytesRejection>,
+    body: Body,
 ) -> Result<Bytes, Response> {
     #[derive(Deserialize)]
     struct Pick {
         model: Option<String>,
     }
-    let body = body.map_err(|e| AnthropicError::invalid(e.body_text()).into_response())?;
+    let limit = if s.forwarding().is_some() {
+        usize::MAX
+    } else {
+        BODY_LIMIT
+    };
+    let body = match axum::body::to_bytes(body, limit).await {
+        Ok(b) => b,
+        Err(e) if limit == BODY_LIMIT && e.to_string().contains("length limit exceeded") => {
+            return Err(AnthropicError::from(ApiError::too_large(format!(
+                "the request body is over the {BODY_LIMIT_TEXT} limit"
+            )))
+            .into_response());
+        }
+        Err(e) => return Err(AnthropicError::invalid(e.to_string()).into_response()),
+    };
     let pick: Pick = serde_json::from_slice(&body)
         .map_err(|e| AnthropicError::invalid(format!("bad JSON: {e}")).into_response())?;
     let Some(model) = pick.model else {
@@ -520,7 +575,7 @@ async fn messages(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    body: Result<Bytes, BytesRejection>,
+    body: Body,
 ) -> Response {
     let body = match routed(&s, method, &uri, &headers, body).await {
         Ok(b) => b,
@@ -573,7 +628,7 @@ async fn count_tokens(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    body: Result<Bytes, BytesRejection>,
+    body: Body,
 ) -> Response {
     let body = match routed(&s, method, &uri, &headers, body).await {
         Ok(b) => b,

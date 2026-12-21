@@ -203,3 +203,68 @@ async fn a_ping_arrives_while_the_engine_is_busy() {
     assert!(rest[..start_at].iter().all(|(n, _)| n == "ping"));
     assert_eq!(rest.last().unwrap().0, "message_stop");
 }
+
+#[tokio::test]
+async fn claude_code_coder_fixture_runs_end_to_end() {
+    let addr = start(config(8192), None).await;
+    let raw = include_str!("fixtures/claude_code_coder.json");
+    let exact: Value = serde_json::from_str(raw).unwrap();
+    // Exact fixture passes through to_chat, check(), chat template rendering and tokenization.
+    let (status, c) = post_json(addr, "/v1/messages/count_tokens", &exact).await;
+    assert_eq!(status, 200, "{c}");
+    assert!(c["input_tokens"].as_u64().unwrap() > 0, "{c}");
+    // The toy engine's 64-token vocabulary is lowercase without '&' (and `is_error` adds "Error:").
+    let mut lower: Value =
+        serde_json::from_str(&raw.to_ascii_lowercase().replace('&', " ")).unwrap();
+    lower["messages"][6]["content"][0]["is_error"] = json!(false);
+    lower["max_tokens"] = json!(4);
+    let (status, j) = post_json(addr, "/v1/messages", &lower).await;
+    assert_eq!(status, 200, "{j}");
+    assert_eq!(j["type"], "message");
+    assert_eq!(j["role"], "assistant");
+    assert_eq!(j["model"], "toy-a");
+}
+
+#[tokio::test]
+async fn guard_errors_on_messages_are_anthropic_shaped() {
+    let addr = start(config(8192), None).await;
+    let host = addr.to_string();
+    let r = request_with(
+        addr,
+        "POST",
+        "/v1/messages",
+        Some("hi"),
+        Some(&host),
+        Some("text/plain"),
+    )
+    .await;
+    assert_eq!(r.status, 415);
+    let j = r.json().await;
+    assert_eq!(j["type"], "error", "{j}");
+    assert_eq!(j["error"]["type"], "invalid_request_error", "{j}");
+
+    let r = request_with(
+        addr,
+        "POST",
+        "/v1/messages",
+        Some("{}"),
+        Some("evil.example"),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    let j = r.json().await;
+    assert_eq!(j["type"], "error", "{j}");
+    assert_eq!(j["error"]["type"], "permission_error", "{j}");
+}
+
+#[tokio::test]
+async fn large_body_without_forwarding_is_rejected_with_413() {
+    let addr = start(config(8192), None).await;
+    let body = json!({"model": "toy-a", "max_tokens": 4, "pad": "a".repeat(3 << 20),
+                      "messages": [{"role": "user", "content": "hi"}]});
+    let (status, j) = post_json(addr, "/v1/messages", &body).await;
+    assert_eq!(status, 413, "{j}");
+    assert_eq!(j["type"], "error", "{j}");
+    assert_eq!(j["error"]["type"], "request_too_large", "{j}");
+}

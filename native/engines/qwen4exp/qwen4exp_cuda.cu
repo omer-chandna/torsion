@@ -2059,8 +2059,15 @@ torsion_status q_create(const char* gguf, int32_t max_seq, const int32_t* tunabl
         if (!g_live.compare_exchange_strong(expect, true)) {
             return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: one instance per process; destroy the live one first");
         }
+        // Released unless create succeeds, also when create_impl throws (torsion_guard catches it above us).
+        struct Release {
+            bool keep = false;
+            ~Release() {
+                if (!keep) g_live = false;
+            }
+        } release;
         const torsion_status st = create_impl(gguf, max_seq, tunables, placement, io, out, info);
-        if (st != TORSION_OK) g_live = false;
+        release.keep = st == TORSION_OK;
         return st;
     });
 }

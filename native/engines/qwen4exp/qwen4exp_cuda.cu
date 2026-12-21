@@ -984,10 +984,13 @@ struct ExpertManager {
     cudaEvent_t ev_fstage_done[kFileStage] = {};
     int fstage_next = 0;
 
-    // Per-layer H2D copy timing on copy_stream.
-    std::vector<cudaEvent_t> ev_copy_t0;
-    std::vector<cudaEvent_t> ev_copy_t1;
-    std::vector<uint8_t> copy_timed;
+    // Compute-stream stall timing: a pool of timing events recorded on the compute stream around each
+    // cudaStreamWaitEvent(ev_slot_ready) and around the gap while the host schedules a wave's misses. Pairs
+    // (start, end) are read once the compute stream has passed them (after the next ev_ids sync, or at the end
+    // of a pass) and the pool is reused.
+    std::vector<cudaEvent_t> ev_stall;
+    std::vector<std::pair<int, int>> stall_pairs;  // recorded, not yet read
+    int stall_next = 0;
     int n_demoted = 0;  // RAM-tier experts left to the file tier because pinning was refused
 
     void release() {
@@ -1005,15 +1008,11 @@ struct ExpertManager {
                 ev = nullptr;
             }
         }
-        for (cudaEvent_t& ev : ev_copy_t0) {
+        for (cudaEvent_t& ev : ev_stall) {
             if (ev) cudaEventDestroy(ev);
         }
-        ev_copy_t0.clear();
-        for (cudaEvent_t& ev : ev_copy_t1) {
-            if (ev) cudaEventDestroy(ev);
-        }
-        ev_copy_t1.clear();
-        copy_timed.clear();
+        ev_stall.clear();
+        stall_pairs.clear();
         if (vram_blob) {
             cudaFree(vram_blob);
             vram_blob = nullptr;
@@ -1267,13 +1266,10 @@ ak_status init_experts(Q4Engine* e, const torsion_placement* pl, uint64_t engine
         ex.h_fstage[i] = static_cast<uint8_t*>(q);
         TRY(ck(cudaEventCreateWithFlags(&ex.ev_fstage_done[i], cudaEventDisableTiming)));
     }
-    ex.ev_copy_t0.resize(NL, nullptr);
-    ex.ev_copy_t1.resize(NL, nullptr);
-    ex.copy_timed.assign(NL, 0);
-    for (int l = 0; l < NL; ++l) {
-        TRY(ck(cudaEventCreate(&ex.ev_copy_t0[l])));
-        TRY(ck(cudaEventCreate(&ex.ev_copy_t1[l])));
-    }
+    // One layer's worth of stall pairs: a wait per missed expert plus the scheduling gap of each wave (at most
+    // kNExp waves of one expert each).
+    ex.ev_stall.resize(4 * kNExp, nullptr);
+    for (cudaEvent_t& ev : ex.ev_stall) TRY(ck(cudaEventCreate(&ev)));
 
     // 4. Allocate the pinned RAM tier in chunks, halving the chunk when the driver refuses one. When it refuses
     //    even a single expert, pinning stops and the remaining RAM-tier experts are demoted to the file tier: they
@@ -1425,15 +1421,17 @@ ak_status init_experts(Q4Engine* e, const torsion_placement* pl, uint64_t engine
     return AK_OK;
 }
 
-ak_status flush_copy_timers(Q4Engine& e) {
+// Adds the recorded stall pairs to stall_ms. Only call it once the compute stream has passed every recorded event
+// (after an ev_ids sync or a stream sync).
+ak_status flush_stall(Q4Engine& e) {
     ExpertManager& ex = e.ex;
-    for (int l = 0; l < e.m.cfg.n_layers; ++l) {
-        if (!ex.copy_timed[l]) continue;
+    for (const auto& [a, z] : ex.stall_pairs) {
         float ms = 0.f;
-        TRY(ck(cudaEventElapsedTime(&ms, ex.ev_copy_t0[l], ex.ev_copy_t1[l])));
+        TRY(ck(cudaEventElapsedTime(&ms, ex.ev_stall[a], ex.ev_stall[z])));
         e.stall_ms += static_cast<double>(ms);
-        ex.copy_timed[l] = 0;
     }
+    ex.stall_pairs.clear();
+    ex.stall_next = 0;
     return AK_OK;
 }
 
@@ -1579,6 +1577,8 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
     k_swiglu<<<dim3(kFf / 256, T), 256, 0, s>>>(b.gs, b.us, b.swq, b.swd, kFf);
     TRY(gemv(e, L.sh_down, b.swq, b.swd, b.sh, kD, T));
     TRY(ck(cudaEventSynchronize(e.ev_ids)));
+    // The compute stream has passed the previous layer's stall events (they precede ev_ids on it).
+    TRY(flush_stall(e));
 
     // Columns per expert, experts in ascending id order.
     std::array<int, kNExp> count{};
@@ -1632,21 +1632,19 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
         return AK_OK;
     }
 
-    // Flush any prior pass's copy timer for this layer before reusing its events.
-    if (ex.copy_timed[layer]) {
-        TRY(ck(cudaEventSynchronize(ex.ev_copy_t1[layer])));
-        float ms = 0.f;
-        TRY(ck(cudaEventElapsedTime(&ms, ex.ev_copy_t0[layer], ex.ev_copy_t1[layer])));
-        e.stall_ms += static_cast<double>(ms);
-        ex.copy_timed[layer] = 0;
-    }
-
-    bool layer_copied = false;
     const size_t wave_cap = static_cast<size_t>(ex.n_slots);
     std::vector<int> wave_slot;
     std::vector<uint8_t> wave_copied;
     wave_slot.reserve(wave_cap);
     wave_copied.reserve(wave_cap);
+    // Records a timing event on the compute stream for the stall measurement; returns its pool index.
+    auto stall_mark = [&](int* at) -> ak_status {
+        if (ex.stall_next >= static_cast<int>(ex.ev_stall.size())) {
+            return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: stall event pool exhausted");
+        }
+        *at = ex.stall_next++;
+        return ck(cudaEventRecord(ex.ev_stall[*at], s));
+    };
 
     auto pick_victim = [&]() -> int {
         int best = -1;
@@ -1679,6 +1677,10 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
                 wave_slot[k] = sl;
             }
         }
+        // Stall, part 1: from here until the wave's work reaches the compute stream, the stream idles once it has
+        // finished the shared expert (the host is scheduling misses and reading files).
+        int gap0 = -1;
+        TRY(stall_mark(&gap0));
 
         // Resolve hits and schedule misses on copy_stream.
         for (size_t k = 0; k < wn; ++k) {
@@ -1718,10 +1720,6 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
             h_ptrs[w0 + k] = dst;
             // Do not overwrite this VRAM slot until the compute stream finishes any earlier read from it.
             TRY(ck(cudaStreamWaitEvent(cs, ex.ev_slot_used[sl], 0)));
-            if (!layer_copied) {
-                TRY(ck(cudaEventRecord(ex.ev_copy_t0[layer], cs)));
-                layer_copied = true;
-            }
             if (ex.ram_ptr[key]) {
                 TRY(ck(cudaMemcpyAsync(dst, ex.ram_ptr[key], eb, cudaMemcpyHostToDevice, cs)));
                 e.hits[TORSION_TIER_RAM] += static_cast<uint64_t>(count[x]);
@@ -1730,10 +1728,8 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
             } else {
                 const int fi = ex.fstage_next;
                 ex.fstage_next = (ex.fstage_next + 1) % kFileStage;
-                const auto t0 = std::chrono::steady_clock::now();
                 TRY(ck(cudaEventSynchronize(ex.ev_fstage_done[fi])));
                 TRY(read_expert(e, L, x, ex.h_fstage[fi]));
-                e.stall_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 TRY(ck(cudaMemcpyAsync(dst, ex.h_fstage[fi], eb, cudaMemcpyHostToDevice, cs)));
                 TRY(ck(cudaEventRecord(ex.ev_fstage_done[fi], cs)));
                 e.hits[TORSION_TIER_FILE] += static_cast<uint64_t>(count[x]);
@@ -1745,11 +1741,20 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
 
         // Publish this wave's GPU indirection entries and execute expert GEMVs on compute stream.
         TRY(ck(cudaMemcpyAsync(d_ptrs + w0, h_ptrs + w0, sizeof(const uint8_t*) * wn, cudaMemcpyHostToDevice, s)));
+        int gap1 = -1;
+        TRY(stall_mark(&gap1));
+        ex.stall_pairs.emplace_back(gap0, gap1);
         for (size_t k = 0; k < wn; ++k) {
             const int x = used[w0 + k];
             const int n = count[x];
             const int sl = wave_slot[k];
-            if (wave_copied[k]) TRY(ck(cudaStreamWaitEvent(s, ex.ev_slot_ready[sl], 0)));
+            if (wave_copied[k]) {  // stall, part 2: the compute stream waits for this expert's copy
+                int w_a = -1, w_z = -1;
+                TRY(stall_mark(&w_a));
+                TRY(ck(cudaStreamWaitEvent(s, ex.ev_slot_ready[sl], 0)));
+                TRY(stall_mark(&w_z));
+                ex.stall_pairs.emplace_back(w_a, w_z);
+            }
             k_gather_q8<<<n, 256, 0, s>>>(b.cq, b.cd, b.idx + start[x], b.xgq, b.xgd, kD);
             TRY(gemv_ind(e, L.e_gate.code, d_ptrs, static_cast<int>(w0 + k), og, b.xgq, b.xgd, b.eg, kFf, kFf, kD, n));
             TRY(gemv_ind(e, L.e_up.code, d_ptrs, static_cast<int>(w0 + k), ou, b.xgq, b.xgd, b.eu, kFf, kFf, kD, n));
@@ -1759,10 +1764,6 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
             TRY(ck(cudaEventRecord(ex.ev_slot_used[sl], s)));
         }
         for (int sl : wave_slot) ex.slot_pinned[sl] = 0;
-    }
-    if (layer_copied) {
-        TRY(ck(cudaEventRecord(ex.ev_copy_t1[layer], cs)));
-        ex.copy_timed[layer] = 1;
     }
     k_moe_reduce<<<dim3(kD / 256, T), 256, 0, s>>>(b.ybuf, b.wts, b.sh, b.sg, b.blk);
     return AK_OK;
@@ -2124,7 +2125,7 @@ torsion_status q_prefill(torsion_engine* eng, const int32_t* tokens, int32_t n, 
         }
         if (st == AK_OK) st = ck(cudaStreamSynchronize(e.stream));
         if (st == AK_OK) st = ck(cudaStreamSynchronize(e.copy_stream));
-        if (st == AK_OK) st = flush_copy_timers(e);
+        if (st == AK_OK) st = flush_stall(e);
         if (st != AK_OK) return st;
         e.p = n;
         e.ready = true;
@@ -2153,7 +2154,7 @@ torsion_status q_forward(torsion_engine* eng, const int32_t* tokens, int32_t n, 
         if (st == AK_OK) st = ck(cudaMemcpyAsync(argmax, e.b.arg, sizeof(int32_t) * n, cudaMemcpyDeviceToHost, e.stream));
         if (st == AK_OK) st = ck(cudaStreamSynchronize(e.stream));
         if (st == AK_OK) st = ck(cudaStreamSynchronize(e.copy_stream));
-        if (st == AK_OK) st = flush_copy_timers(e);
+        if (st == AK_OK) st = flush_stall(e);
         if (st != AK_OK) return st;
         e.seq_tokens.insert(e.seq_tokens.end(), tokens, tokens + n);
         e.p += n;

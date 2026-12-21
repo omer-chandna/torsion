@@ -127,7 +127,7 @@ typedef struct {
  * count and, when layer_hits is non-NULL, fills min(capacity, count) layers. */
 typedef struct {
     uint64_t hits[3], bytes_in[3]; /* by tier the expert was found in (TORSION_TIER_*) */
-    double stall_ms;               /* time waiting for RAM->VRAM copies and file reads */
+    double stall_ms;               /* time the compute stream waited for experts (copies, file reads) */
     int32_t n_layers;
     uint64_t *layer_hits; /* [n_layers * 3] */
 } torsion_expert_stats;

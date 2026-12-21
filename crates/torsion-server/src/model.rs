@@ -94,6 +94,9 @@ pub struct ServerConfig {
     /// A streaming Messages response sends a `ping` event when nothing else was sent for this long.
     #[doc(hidden)]
     pub ping_every: Duration,
+    /// How long `GET /v1/models` waits for the upstream list before returning local models alone.
+    #[doc(hidden)]
+    pub models_timeout: Duration,
     /// Where Messages requests for models this server does not run, and paths it does not serve,
     /// are forwarded unchanged: a base URL such as `https://api.anthropic.com`, with no trailing
     /// slash. `None` turns forwarding off; so does a bind that is not a loopback address.
@@ -109,6 +112,7 @@ impl Default for ServerConfig {
             kv: KvMode::Fp16,
             idle_unload: Duration::from_secs(3600),
             ping_every: Duration::from_secs(10),
+            models_timeout: Duration::from_secs(5),
             upstream: None,
         }
     }

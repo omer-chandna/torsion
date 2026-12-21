@@ -497,3 +497,69 @@ async fn a_large_local_request_is_413() {
     assert_eq!(j["error"]["type"], "request_too_large");
     assert!(!saw_more(&seen));
 }
+
+#[tokio::test]
+async fn models_merge_does_not_repeat_local_on_paginated_page() {
+    let (base, seen) = upstream(answer(
+        "200 OK",
+        &[("content-type", "application/json")],
+        r#"{"data":[{"type":"model","id":"claude-sonnet-5-5","display_name":"Claude Sonnet 5.5","created_at":"2026-01-01T00:00:00Z"}],"has_more":false,"first_id":"claude-sonnet-5-5","last_id":"claude-sonnet-5-5"}"#,
+    ));
+    let addr = start(with_upstream(&base), None).await;
+    let r = request_headers(
+        addr,
+        "GET",
+        "/v1/models?limit=1000&after_id=claude-opus-5-5",
+        "",
+        &[("anthropic-version", "2023-06-01")],
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let j: Value = serde_json::from_slice(&r.body().await).unwrap();
+    let ids: Vec<&str> = j["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["claude-sonnet-5-5"]);
+    let s = seen.recv_timeout(deadline()).unwrap();
+    assert_eq!(s.target, "/v1/models?limit=1000&after_id=claude-opus-5-5");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn models_merge_times_out_and_returns_local_models() {
+    let (release_tx, release_rx) = channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let (base, _seen) = upstream(Arc::new(move |_: &Seen, _sock: &mut TcpStream| {
+        let _ = release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5));
+    }));
+    let mut cfg = with_upstream(&base);
+    cfg.models_timeout = Duration::from_millis(150);
+    let addr = start(cfg, None).await;
+    let r = timeout(
+        Duration::from_secs(2),
+        request_headers(
+            addr,
+            "GET",
+            "/v1/models",
+            "",
+            &[("anthropic-version", "2023-06-01")],
+        ),
+    )
+    .await
+    .expect("GET /v1/models did not time out");
+    let _ = release_tx.send(());
+    assert_eq!(r.status, 200);
+    let j: Value = serde_json::from_slice(&r.body().await).unwrap();
+    let ids: Vec<&str> = j["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["toy-a", "toy-b", "toy-think", "toy-cut"]);
+}

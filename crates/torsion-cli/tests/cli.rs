@@ -1231,3 +1231,35 @@ fn serve_reads_a_context_with_a_suffix() {
         .failure()
         .stderr(predicate::str::contains("invalid context length"));
 }
+
+#[test]
+fn connect_claude_code_reconnect_omits_restart_hint() {
+    let (e, home) = connect_env();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let first = stdout(
+        &connect(
+            &e,
+            &home,
+            &["claude-code", "--model", "m1", "--port", &port, "--yes"],
+        )
+        .success(),
+    );
+    assert!(
+        first.contains("restart torsion serve so it starts forwarding"),
+        "{first}"
+    );
+    let second = stdout(
+        &connect(
+            &e,
+            &home,
+            &["claude-code", "--model", "m2", "--port", &port, "--yes"],
+        )
+        .success(),
+    );
+    assert!(
+        !second.contains("restart torsion serve"),
+        "reconnect should not ask to restart serve: {second}"
+    );
+    drop(listener);
+}

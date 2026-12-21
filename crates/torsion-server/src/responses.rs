@@ -6,7 +6,9 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
 use crate::anthropic::OUTPUT_FLOOR;
+use crate::model::Msg;
 use crate::openai::{ApiError, ChatRequest, Completion};
+use crate::render::Rendered;
 use crate::usage::Agent;
 
 /// An OpenAI Responses error: `{"error": {"message", "type", "param", "code"}}`.
@@ -369,6 +371,308 @@ pub(crate) fn response_json(c: &Completion) -> Value {
     })
 }
 
+/// One frame on a Responses API SSE stream: either a named JSON event or a comment keepalive.
+pub(crate) enum SseFrame {
+    Event(&'static str, Value),
+    Keepalive,
+}
+
+/// Streaming OpenAI Responses API state machine: turns engine [`Msg`]s into ordered SSE frames
+/// with strictly monotonic `sequence_number`s.
+pub(crate) struct SseState {
+    seq: u64,
+    output_index: usize,
+    resp_id: String,
+    msg_id: String,
+    created: u64,
+    model: String,
+    text_open: bool,
+}
+
+impl SseState {
+    pub fn new() -> Self {
+        Self {
+            seq: 0,
+            output_index: 0,
+            resp_id: String::new(),
+            msg_id: String::new(),
+            created: 0,
+            model: String::new(),
+            text_open: false,
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        let s = self.seq;
+        self.seq += 1;
+        s
+    }
+
+    fn in_progress_response(&self) -> Value {
+        json!({
+            "id": self.resp_id,
+            "object": "response",
+            "created_at": self.created,
+            "status": "in_progress",
+            "error": null,
+            "incomplete_details": null,
+            "model": self.model,
+            "output": [],
+            "usage": null,
+        })
+    }
+
+    pub fn on(&mut self, m: Msg) -> Rendered<SseFrame> {
+        let mut items = Vec::new();
+        let mut end = false;
+        match m {
+            Msg::Started {
+                id, created, model, ..
+            } => {
+                self.resp_id = response_id(&id);
+                self.msg_id = message_item_id(&id);
+                self.created = created;
+                self.model = model;
+                let base = self.in_progress_response();
+                let s0 = self.next_seq();
+                items.push(SseFrame::Event(
+                    "response.created",
+                    json!({
+                        "type": "response.created",
+                        "sequence_number": s0,
+                        "response": base,
+                    }),
+                ));
+                let s1 = self.next_seq();
+                items.push(SseFrame::Event(
+                    "response.in_progress",
+                    json!({
+                        "type": "response.in_progress",
+                        "sequence_number": s1,
+                        "response": self.in_progress_response(),
+                    }),
+                ));
+            }
+            Msg::Delta(d) => {
+                if !d.content.is_empty() {
+                    if !self.text_open {
+                        self.text_open = true;
+                        self.output_index = 1;
+                        let s_item = self.next_seq();
+                        items.push(SseFrame::Event(
+                            "response.output_item.added",
+                            json!({
+                                "type": "response.output_item.added",
+                                "sequence_number": s_item,
+                                "output_index": 0,
+                                "item": {
+                                    "id": self.msg_id,
+                                    "type": "message",
+                                    "status": "in_progress",
+                                    "role": "assistant",
+                                    "content": [],
+                                },
+                            }),
+                        ));
+                        let s_part = self.next_seq();
+                        items.push(SseFrame::Event(
+                            "response.content_part.added",
+                            json!({
+                                "type": "response.content_part.added",
+                                "sequence_number": s_part,
+                                "item_id": self.msg_id,
+                                "output_index": 0,
+                                "content_index": 0,
+                                "part": {
+                                    "type": "output_text",
+                                    "text": "",
+                                    "annotations": [],
+                                },
+                            }),
+                        ));
+                    }
+                    let s_delta = self.next_seq();
+                    items.push(SseFrame::Event(
+                        "response.output_text.delta",
+                        json!({
+                            "type": "response.output_text.delta",
+                            "sequence_number": s_delta,
+                            "item_id": self.msg_id,
+                            "output_index": 0,
+                            "content_index": 0,
+                            "delta": d.content,
+                        }),
+                    ));
+                }
+            }
+            Msg::Done(c) => {
+                let incomplete = c.finish == "length";
+                let item_status = if incomplete {
+                    "incomplete"
+                } else {
+                    "completed"
+                };
+                if self.text_open {
+                    let s_tdone = self.next_seq();
+                    items.push(SseFrame::Event(
+                        "response.output_text.done",
+                        json!({
+                            "type": "response.output_text.done",
+                            "sequence_number": s_tdone,
+                            "item_id": self.msg_id,
+                            "output_index": 0,
+                            "content_index": 0,
+                            "text": c.content,
+                        }),
+                    ));
+                    let s_pdone = self.next_seq();
+                    items.push(SseFrame::Event(
+                        "response.content_part.done",
+                        json!({
+                            "type": "response.content_part.done",
+                            "sequence_number": s_pdone,
+                            "item_id": self.msg_id,
+                            "output_index": 0,
+                            "content_index": 0,
+                            "part": {
+                                "type": "output_text",
+                                "text": c.content,
+                                "annotations": [],
+                            },
+                        }),
+                    ));
+                    let s_idone = self.next_seq();
+                    items.push(SseFrame::Event(
+                        "response.output_item.done",
+                        json!({
+                            "type": "response.output_item.done",
+                            "sequence_number": s_idone,
+                            "output_index": 0,
+                            "item": {
+                                "id": self.msg_id,
+                                "type": "message",
+                                "status": item_status,
+                                "role": "assistant",
+                                "content": [{
+                                    "type": "output_text",
+                                    "text": c.content,
+                                    "annotations": [],
+                                }],
+                            },
+                        }),
+                    ));
+                }
+                for call in &c.tool_calls {
+                    let idx = self.output_index;
+                    self.output_index += 1;
+                    let item_id = fc_item_id(&call.id);
+                    let args = call.arguments_json();
+                    let s_added = self.next_seq();
+                    items.push(SseFrame::Event(
+                        "response.output_item.added",
+                        json!({
+                            "type": "response.output_item.added",
+                            "sequence_number": s_added,
+                            "output_index": idx,
+                            "item": {
+                                "id": item_id,
+                                "type": "function_call",
+                                "status": "in_progress",
+                                "call_id": call.id,
+                                "name": call.name,
+                                "arguments": "",
+                            },
+                        }),
+                    ));
+                    let s_delta = self.next_seq();
+                    items.push(SseFrame::Event(
+                        "response.function_call_arguments.delta",
+                        json!({
+                            "type": "response.function_call_arguments.delta",
+                            "sequence_number": s_delta,
+                            "item_id": item_id,
+                            "output_index": idx,
+                            "delta": args,
+                        }),
+                    ));
+                    let s_done = self.next_seq();
+                    items.push(SseFrame::Event(
+                        "response.function_call_arguments.done",
+                        json!({
+                            "type": "response.function_call_arguments.done",
+                            "sequence_number": s_done,
+                            "item_id": item_id,
+                            "output_index": idx,
+                            "name": call.name,
+                            "arguments": args,
+                        }),
+                    ));
+                    let s_item_done = self.next_seq();
+                    items.push(SseFrame::Event(
+                        "response.output_item.done",
+                        json!({
+                            "type": "response.output_item.done",
+                            "sequence_number": s_item_done,
+                            "output_index": idx,
+                            "item": {
+                                "id": item_id,
+                                "type": "function_call",
+                                "status": "completed",
+                                "call_id": call.id,
+                                "name": call.name,
+                                "arguments": args,
+                            },
+                        }),
+                    ));
+                }
+                let final_event = if incomplete {
+                    "response.incomplete"
+                } else {
+                    "response.completed"
+                };
+                let s_final = self.next_seq();
+                items.push(SseFrame::Event(
+                    final_event,
+                    json!({
+                        "type": final_event,
+                        "sequence_number": s_final,
+                        "response": response_json(&c),
+                    }),
+                ));
+                end = true;
+            }
+            Msg::Fail(e) => {
+                let err = ResponsesError::from(e);
+                let s_fail = self.next_seq();
+                items.push(SseFrame::Event(
+                    "response.failed",
+                    json!({
+                        "type": "response.failed",
+                        "sequence_number": s_fail,
+                        "response": {
+                            "id": self.resp_id,
+                            "object": "response",
+                            "created_at": self.created,
+                            "status": "failed",
+                            "error": {
+                                "code": err.0.code.unwrap_or(err.0.kind),
+                                "message": err.0.message,
+                            },
+                            "incomplete_details": null,
+                            "model": self.model,
+                            "output": [],
+                            "usage": null,
+                        },
+                    }),
+                ));
+                end = true;
+            }
+            Msg::Count(_) => {}
+        }
+        Rendered { items, end }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,5 +903,122 @@ mod tests {
             json!({"reason": "max_output_tokens"})
         );
         assert_eq!(j["output"][0]["status"], "incomplete");
+    }
+
+    fn started() -> Msg {
+        Msg::Started {
+            id: "chatcmpl-0123456789abcdef01234567".into(),
+            created: 1700000000,
+            model: "toy-a".into(),
+            prompt_tokens: 100,
+        }
+    }
+
+    fn delta(content: &str, reasoning: &str) -> Msg {
+        Msg::Delta(crate::parse::Delta {
+            content: content.into(),
+            reasoning: reasoning.into(),
+            tool_text: String::new(),
+        })
+    }
+
+    fn run_sse(msgs: Vec<Msg>) -> (Vec<(&'static str, Value)>, bool) {
+        let mut st = SseState::new();
+        let mut out = Vec::new();
+        let mut end = false;
+        for m in msgs {
+            let r = st.on(m);
+            for frame in r.items {
+                if let SseFrame::Event(name, data) = frame {
+                    out.push((name, data));
+                }
+            }
+            end = r.end;
+        }
+        (out, end)
+    }
+
+    #[test]
+    fn sse_text_and_tools_have_monotonic_sequence_numbers() {
+        let call = ToolCall {
+            id: "call_abcdefabcdefabcdefabcdef".into(),
+            name: "read".into(),
+            arguments: json!({"filePath": "a"}),
+        };
+        let (ev, end) = run_sse(vec![
+            started(),
+            delta("", "secret thought"),
+            delta("he", ""),
+            delta("llo", ""),
+            Msg::Done(Box::new(completion("hello", vec![call], "tool_calls"))),
+        ]);
+        assert!(end);
+        let names: Vec<&str> = ev.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            names,
+            [
+                "response.created",
+                "response.in_progress",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+                "response.output_text.delta",
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.output_item.added",
+                "response.function_call_arguments.delta",
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+                "response.completed",
+            ]
+        );
+        for (i, (name, data)) in ev.iter().enumerate() {
+            assert_eq!(data["type"], *name);
+            assert_eq!(data["sequence_number"], i as u64);
+        }
+        assert_eq!(ev[9].1["output_index"], 1);
+        assert_eq!(ev[9].1["item"]["id"], "fc_abcdefabcdefabcdefabcdef");
+        assert_eq!(ev[9].1["item"]["call_id"], "call_abcdefabcdefabcdefabcdef");
+        assert_eq!(ev[10].1["delta"], "{\"filePath\":\"a\"}");
+        assert_eq!(ev[13].1["response"]["usage"]["input_tokens"], 100);
+        assert_eq!(
+            ev[13].1["response"]["usage"]["input_tokens_details"]["cached_tokens"],
+            60
+        );
+    }
+
+    #[test]
+    fn sse_length_emits_incomplete_and_fail_emits_failed() {
+        let (ev, end) = run_sse(vec![
+            started(),
+            delta("", "only thinking"),
+            Msg::Done(Box::new(completion("", vec![], "length"))),
+        ]);
+        assert!(end);
+        let names: Vec<&str> = ev.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            names,
+            [
+                "response.created",
+                "response.in_progress",
+                "response.incomplete"
+            ]
+        );
+        assert_eq!(ev[2].1["response"]["status"], "incomplete");
+
+        let (ev, end) = run_sse(vec![started(), Msg::Fail(ApiError::server("boom"))]);
+        assert!(end);
+        let names: Vec<&str> = ev.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            names,
+            [
+                "response.created",
+                "response.in_progress",
+                "response.failed"
+            ]
+        );
+        assert_eq!(ev[2].1["response"]["status"], "failed");
+        assert_eq!(ev[2].1["response"]["error"]["message"], "boom");
     }
 }

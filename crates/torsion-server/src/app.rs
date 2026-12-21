@@ -753,14 +753,34 @@ async fn serve_responses_local(s: &AppState, body: &[u8], agent: Agent) -> Respo
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
-    if stream {
-        return ResponsesError::invalid("streaming is not yet enabled on this endpoint")
-            .into_response();
-    }
     let mut rx = match enqueue(s, req) {
         Ok(rx) => rx,
         Err(e) => return ResponsesError::from(e).into_response(),
     };
+    if stream {
+        let first = match tokio::time::timeout(s.ping_every, rx.recv()).await {
+            Ok(Some(Msg::Fail(e))) => return ResponsesError::from(e).into_response(),
+            Ok(Some(m)) => Some(m),
+            Ok(None) => {
+                return ResponsesError::from(ApiError::server("the request was dropped"))
+                    .into_response();
+            }
+            Err(_) => None,
+        };
+        let mut state = responses::SseState::new();
+        let events = MsgStream::new(first, rx, move |m| state.on(m))
+            .with_ping(s.ping_every, || responses::SseFrame::Keepalive)
+            .map(|frame| {
+                let ev = match frame {
+                    responses::SseFrame::Event(name, data) => {
+                        SseEvent::default().event(name).data(data.to_string())
+                    }
+                    responses::SseFrame::Keepalive => SseEvent::default().comment("keepalive"),
+                };
+                Ok::<_, Infallible>(ev)
+            });
+        return Sse::new(events).into_response();
+    }
     loop {
         match rx.recv().await {
             Some(Msg::Done(c)) => return axum::Json(responses::response_json(&c)).into_response(),

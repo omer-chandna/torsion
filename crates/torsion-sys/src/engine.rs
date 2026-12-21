@@ -564,9 +564,9 @@ impl EngineDesc {
         let max_seq = to_i32(max_seq, "max_seq")?;
         let tunables = self.tunables_ptr(tunables)?;
         let backing = placement.map(RawPlacementBacking::new).transpose()?;
-        let io_ctx = io.map(|io| Box::new(IoCtx { io }));
+        let io_ctx = io.map(IoCtxOwner::new);
         let raw_io = io_ctx.as_ref().map(|c| RawHostIo {
-            ctx: (&raw const **c).cast_mut().cast(),
+            ctx: c.as_ptr(),
             read_at: read_at_trampoline,
         });
         let mut raw: *mut RawEngine = ptr::null_mut();
@@ -617,6 +617,28 @@ struct IoCtx {
     io: Arc<dyn HostIo>,
 }
 
+/// Owns the [`IoCtx`] an engine's host io points at. It holds the pointer `Box::leak` gave, not
+/// the `Box`, so moving the owner (into [`NativeEngine`]) never invalidates the pointer the engine
+/// keeps; it frees the context on drop, after the engine is destroyed.
+struct IoCtxOwner(ptr::NonNull<IoCtx>);
+
+impl IoCtxOwner {
+    fn new(io: Arc<dyn HostIo>) -> Self {
+        Self(ptr::NonNull::from(Box::leak(Box::new(IoCtx { io }))))
+    }
+
+    fn as_ptr(&self) -> *mut c_void {
+        self.0.as_ptr().cast()
+    }
+}
+
+impl Drop for IoCtxOwner {
+    fn drop(&mut self) {
+        // SAFETY: the pointer came from `Box::leak` in `new` and is freed exactly once, here.
+        drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+    }
+}
+
 /// `torsion_host_io.read_at`. Never unwinds into the engine: a panic is a `TORSION_ERR_IO`.
 unsafe extern "C" fn read_at_trampoline(
     ctx: *mut c_void,
@@ -632,6 +654,10 @@ unsafe extern "C" fn read_at_trampoline(
         let Ok(len) = usize::try_from(len) else {
             return 1;
         };
+        // `from_raw_parts_mut` needs the byte length to fit an isize.
+        if len > isize::MAX as usize {
+            return 1;
+        }
         if len == 0 {
             return 0;
         }
@@ -777,7 +803,7 @@ pub struct NativeEngine {
     raw: *mut RawEngine,
     info: ModelInfo,
     /// What the engine's host io points at; dropped after `destroy`.
-    _io: Option<Box<IoCtx>>,
+    _io: Option<IoCtxOwner>,
     /// The placement's arrays (the engine copies what it keeps during create; held anyway).
     _placement: Option<RawPlacementBacking>,
     _not_sync: PhantomData<Cell<()>>,

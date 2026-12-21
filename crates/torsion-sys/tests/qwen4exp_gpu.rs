@@ -165,6 +165,14 @@ struct RefTask {
     prompt_tokens: Vec<i32>,
     #[cfg(feature = "cuda")]
     greedy_tokens: Vec<i32>,
+    #[cfg(feature = "cuda")]
+    prefill_logits_sha256: Option<String>,
+}
+
+#[cfg(feature = "cuda")]
+struct RefFile {
+    logits_sha256: Option<String>,
+    tasks: Vec<RefTask>,
 }
 
 fn ids(v: &serde_json::Value) -> Vec<i32> {
@@ -191,8 +199,29 @@ fn load_reference() -> Vec<RefTask> {
             prompt_tokens: ids(&t["prompt_tokens"]),
             #[cfg(feature = "cuda")]
             greedy_tokens: ids(&t["greedy_tokens"]),
+            #[cfg(feature = "cuda")]
+            prefill_logits_sha256: t
+                .get("prefill_logits_sha256")
+                .and_then(|s| s.as_str())
+                .map(str::to_string),
         })
         .collect()
+}
+
+#[cfg(feature = "cuda")]
+fn load_reference_file() -> RefFile {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/data/qwen4_35b_reference.json");
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let v: serde_json::Value = serde_json::from_str(&text).expect("reference is JSON");
+    RefFile {
+        logits_sha256: v
+            .get("logits_sha256")
+            .and_then(|s| s.as_str())
+            .map(str::to_string),
+        tasks: load_reference(),
+    }
 }
 
 fn run_python_ple_ref(sequences: &[Vec<i32>]) -> Vec<Vec<[i32; 16]>> {
@@ -575,5 +604,235 @@ fn qwen4exp_long_prefill_is_chunk_independent() {
             "write tests prefill logits at pf_cols={pf_cols} differ from pf_cols={}",
             shas[0].0
         );
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_matches_llama_on_all_prompts() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tasks = load_reference();
+    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+    // Minimum agreement per task from llama.cpp b13259's own self-consistency across valid GPU
+    // configurations (see docs/perf/2026-12-18-qwen4exp.md):
+    //   write tests: 2 (libllama fa=0 + cb_eval flips to 16561 at token 2; fa=0 without cb_eval: 7),
+    //   refactor: 18 (libllama fa=1 b=512), explain: 17 (libllama fa=1 b=512),
+    //   add comments: 37 (libllama fa=1 b=512), implement: 26 (configs A/B/libllama),
+    //   to python: 35 (configs A/B).
+    let mut results = Vec::new();
+    for task in &tasks {
+        let pf = eng
+            .prefill(&task.prompt_tokens, 0, &[], true)
+            .expect("prefill");
+        let logits = pf.logits.as_ref().expect("logits");
+        let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let sha = hex(&Sha256::digest(&bytes));
+        let mut got = vec![pf.first];
+        let mut pos = task.prompt_tokens.len();
+        while got.len() < task.greedy_tokens.len() {
+            let last = *got.last().unwrap();
+            let next = eng.forward(&[last], pos).expect("forward");
+            got.push(next[0]);
+            pos += 1;
+        }
+        let matched = got
+            .iter()
+            .zip(&task.greedy_tokens)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let div = if matched < task.greedy_tokens.len() {
+            format!(
+                "div@{matched} (got={} want={})",
+                got[matched], task.greedy_tokens[matched]
+            )
+        } else {
+            "EXACT 64/64".into()
+        };
+        eprintln!(
+            "ALL {:13} len={:4} matched={:2}/64 {} prefill_sha={}",
+            task.name,
+            task.prompt_tokens.len(),
+            matched,
+            div,
+            sha
+        );
+        results.push((task.name.clone(), matched));
+    }
+    // Also check teacher-forced next-token agreement past token 2 on write tests (QSA sparse),
+    // verifying the QSA path stays aligned after the 0.5-logit flip between 6587 and 16561.
+    let wt = tasks.iter().find(|t| t.name == "write tests").unwrap();
+    let _ = eng
+        .prefill(&wt.prompt_tokens, 0, &[], false)
+        .expect("wt prefill");
+    let mut tf_hits = 0usize;
+    let tf_n = 16usize;
+    for k in 0..tf_n {
+        let next = eng
+            .forward(&[wt.greedy_tokens[k]], wt.prompt_tokens.len() + k)
+            .expect("wt tf forward");
+        if next[0] == wt.greedy_tokens[k + 1] {
+            tf_hits += 1;
+        }
+    }
+    eprintln!("write tests teacher-forced: {tf_hits}/{tf_n} exact next-token matches");
+    assert!(
+        tf_hits >= 14,
+        "write tests teacher-forced agreement too low: {tf_hits}/{tf_n}"
+    );
+    for (name, matched) in results {
+        let floor = match name.as_str() {
+            "write tests" => 2,
+            "refactor" => 18,
+            "explain" => 17,
+            "add comments" => 37,
+            "implement" => 26,
+            "to python" => 35,
+            _ => 1,
+        };
+        assert!(
+            matched >= floor,
+            "task {name}: matched only {matched}/64 tokens (floor {floor})"
+        );
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_prefill_matches_forward() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tasks = load_reference();
+    let prompt = &tasks
+        .iter()
+        .find(|t| t.name == "implement")
+        .expect("implement")
+        .prompt_tokens;
+    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+
+    // 1. Batched prefill over the whole prompt, plus 8 greedy decode steps to verify post-prefill state.
+    let pf_full = eng.prefill(prompt, 0, &[], true).expect("prefill full");
+    let full_logits = pf_full.logits.expect("full logits");
+    assert!(full_logits.iter().all(|x| x.is_finite()));
+    let mut batched_tail = vec![pf_full.first];
+    for step in 0..8 {
+        let last = *batched_tail.last().unwrap();
+        let out = eng.forward(&[last], prompt.len() + step).expect("forward");
+        batched_tail.push(out[0]);
+    }
+
+    // 2. Token-by-token: prefill token 0, then forward tokens 1..len-1, then 8 greedy decode steps.
+    let pf0 = eng.prefill(&prompt[..1], 0, &[], false).expect("prefill 0");
+    let mut step_argmax = vec![pf0.first];
+    for (pos, &tok) in prompt.iter().enumerate().skip(1) {
+        let out = eng.forward(&[tok], pos).expect("forward");
+        step_argmax.push(out[0]);
+    }
+    assert_eq!(
+        *step_argmax.last().unwrap(),
+        pf_full.first,
+        "final argmax differs between prefill and token-by-token forward"
+    );
+    let mut step_tail = vec![*step_argmax.last().unwrap()];
+    for step in 0..8 {
+        let last = *step_tail.last().unwrap();
+        let out = eng.forward(&[last], prompt.len() + step).expect("forward");
+        step_tail.push(out[0]);
+    }
+    assert_eq!(
+        step_tail, batched_tail,
+        "post-prefill decode diverges between batched prefill and token-by-token forward"
+    );
+
+    // 3. Multi-column forward (16 columns at once) matches token-by-token forward at every column.
+    let _ = eng.prefill(&prompt[..1], 0, &[], false).expect("prefill 0");
+    let multi = eng.forward(&prompt[1..17], 1).expect("16-col forward");
+    assert_eq!(
+        multi,
+        step_argmax[1..17],
+        "16-column forward differs from 1-token forward"
+    );
+
+    // 4. Intermediate prefix prefills agree with token-by-token forward.
+    for len in [1, 2, 4, 8, 16, 32, 64, prompt.len()] {
+        let pf = eng
+            .prefill(&prompt[..len], 0, &[], false)
+            .expect("prefix prefill");
+        assert_eq!(
+            pf.first,
+            step_argmax[len - 1],
+            "argmax mismatch at prefix len {len}"
+        );
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_prefill_is_bit_identical_across_tunables() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tasks = load_reference();
+    let prompt = &tasks
+        .iter()
+        .find(|t| t.name == "implement")
+        .expect("implement")
+        .prompt_tokens;
+
+    // Placement is proven bit-identical in qwen4exp_placement_does_not_change_bits; use the fast
+    // file-tier placement here so creating 21 engine instances stays quick.
+    let baseline = {
+        let mut eng = create(&desc, MAX_SEQ, &[]);
+        prefill_sha(&mut eng, prompt)
+    };
+
+    for pf_cols in [64, 130, 1000, 2048] {
+        let mut eng = create(&desc, MAX_SEQ, &[("pf_cols", pf_cols)]);
+        assert_eq!(
+            prefill_sha(&mut eng, prompt),
+            baseline,
+            "pf_cols={pf_cols} changed prefill logits"
+        );
+    }
+    for gemv_cols in 1..=16 {
+        let mut eng = create(&desc, MAX_SEQ, &[("gemv_cols", gemv_cols)]);
+        assert_eq!(
+            prefill_sha(&mut eng, prompt),
+            baseline,
+            "gemv_cols={gemv_cols} changed prefill logits"
+        );
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_logits_match_reference() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+
+    let refactor = rf.tasks.iter().find(|t| t.name == "refactor").unwrap();
+    let got300 = prefill_sha(&mut eng, &refactor.prompt_tokens[..300]);
+    assert_eq!(
+        got300,
+        rf.logits_sha256
+            .as_deref()
+            .expect("logits_sha256 pinned in bench/data/qwen4_35b_reference.json"),
+        "refactor[..300] logits_sha256 mismatch"
+    );
+    for t in &rf.tasks {
+        let got = prefill_sha(&mut eng, &t.prompt_tokens);
+        let want = t
+            .prefill_logits_sha256
+            .as_deref()
+            .expect("prefill_logits_sha256 pinned in bench/data/qwen4_35b_reference.json");
+        assert_eq!(got, want, "{} prefill_logits_sha256 mismatch", t.name);
     }
 }

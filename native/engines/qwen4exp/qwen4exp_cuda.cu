@@ -1390,6 +1390,12 @@ ak_status init_experts(Q4Engine* e, const torsion_placement* pl, uint64_t engine
             TRY(ck(cudaEventCreateWithFlags(&ex.ev_slot_ready[s], cudaEventDisableTiming)));
             TRY(ck(cudaEventCreateWithFlags(&ex.ev_slot_used[s], cudaEventDisableTiming)));
         }
+        if (n_vram_pre > static_cast<size_t>(ex.n_slots)) {
+            std::fprintf(stderr,
+                         "qwen4exp: %zu experts start in VRAM but the cache has %d slots; the other %zu start in the "
+                         "file tier\n",
+                         n_vram_pre, ex.n_slots, n_vram_pre - static_cast<size_t>(ex.n_slots));
+        }
         int next_slot = 0;
         for (int l = 0; l < NL && next_slot < ex.n_slots; ++l) {
             const Layer& L = e->m.layers[l];
@@ -1409,6 +1415,9 @@ ak_status init_experts(Q4Engine* e, const torsion_placement* pl, uint64_t engine
                 ex.slot_freq[next_slot] = 1;
                 ++next_slot;
             }
+        }
+        for (size_t i = 0; i < total_ex; ++i) {  // the VRAM-tier experts that found no slot
+            if (ex.home_tier[i] == TORSION_TIER_VRAM && ex.slot_of[i] < 0) ex.home_tier[i] = TORSION_TIER_FILE;
         }
         TRY(ck(cudaStreamSynchronize(e->copy_stream)));
     }

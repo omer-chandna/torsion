@@ -245,7 +245,14 @@ ak_status parse_one(const char* path, int file, Header* h) {
 ak_status parse_all(const char* gguf, const torsion_placement* pl, Header* h) {
     std::vector<const char*> files{gguf};
     if (pl && pl->n_files > 0) {
-        if (!pl->files) return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: placement.files is NULL");
+        if (!pl->files || !pl->files[0]) return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: placement.files is NULL");
+        // The header comes from gguf, the data through files[0]: they must be the same file.
+        std::error_code ec;
+        if (std::strcmp(pl->files[0], gguf) != 0 &&
+            !std::filesystem::equivalent(utf8_path(pl->files[0]), utf8_path(gguf), ec)) {
+            return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: placement.files[0] (%s) is not the gguf passed to create (%s)",
+                                pl->files[0], gguf);
+        }
         for (int32_t i = 1; i < pl->n_files; ++i) files.push_back(pl->files[i]);
     }
     for (size_t i = 0; i < files.size(); ++i) TRY(parse_one(files[i], static_cast<int>(i), h));

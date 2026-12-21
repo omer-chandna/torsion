@@ -24,8 +24,12 @@ serde_json = { version = "1", features = ["preserve_order"] }
 # Forwarding to Anthropic. No decompression: bytes pass unchanged. Both the bundled roots and the OS store are
 # trusted, so a corporate TLS-inspecting proxy or gateway CA that Claude Code trusts works here too.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "stream"] }
+# Side-copy decompression for metering compressed upstream responses without altering client bytes.
+flate2 = "1"
+brotli-decompressor = "6"
 
 [dev-dependencies]
 torsion-gguf = { path = "../torsion-gguf", features = ["testutil"] }
 tempfile = "3"
 tokio = { version = "1", features = ["io-util"] }
+brotli = "9"

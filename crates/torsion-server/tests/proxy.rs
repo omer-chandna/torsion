@@ -563,3 +563,300 @@ async fn models_merge_times_out_and_returns_local_models() {
         .collect();
     assert_eq!(ids, ["toy-a", "toy-b", "toy-think", "toy-cut"]);
 }
+
+// ----------------------------------------------------------------------------- frontier usage
+
+async fn wait_usage(path: &std::path::Path, want: usize) -> Vec<torsion_server::Record> {
+    let end = std::time::Instant::now() + deadline();
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            let recs: Vec<torsion_server::Record> = text
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            if recs.len() >= want {
+                return recs;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "timed out waiting for {want} usage records"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn with_upstream_and_usage(base: &str, log: std::path::PathBuf) -> ServerConfig {
+    let mut cfg = with_upstream(base);
+    cfg.usage_log = Some(log);
+    cfg
+}
+
+const METER_SSE_START: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":500,\"cache_creation_input_tokens\":25,\"output_tokens\":1}}}\n\n";
+const METER_SSE_DELTA: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":77}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forwarded_stream_usage_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("usage.jsonl");
+    let (base, _seen) = upstream(Arc::new(|_: &Seen, sock: &mut TcpStream| {
+        sock.write_all(SSE_HEAD.as_bytes()).unwrap();
+        chunk(sock, METER_SSE_START).unwrap();
+        chunk(sock, METER_SSE_DELTA).unwrap();
+        sock.write_all(b"0\r\n\r\n").unwrap();
+    }));
+    let addr = start(with_upstream_and_usage(&base, log.clone()), None).await;
+    let r = request(
+        addr,
+        "POST",
+        "/v1/messages",
+        Some(&claude(json!({"stream": true}))),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let body = r.body().await;
+    let expected_body = format!("{METER_SSE_START}{METER_SSE_DELTA}");
+    assert_eq!(body, expected_body.as_bytes());
+
+    let recs = wait_usage(&log, 1).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].agent, torsion_server::Agent::ClaudeCode);
+    assert_eq!(recs[0].model, "claude-opus-5-5");
+    assert_eq!(recs[0].served, torsion_server::Served::Upstream);
+    assert_eq!(
+        (
+            recs[0].input,
+            recs[0].cache_read,
+            recs[0].cache_write,
+            recs[0].output
+        ),
+        (100, 500, 25, 77)
+    );
+}
+
+#[tokio::test]
+async fn forwarded_json_usage_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("usage.jsonl");
+    const BODY: &str = r#"{"id":"msg_2","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":12,"cache_read_input_tokens":34,"cache_creation_input_tokens":56,"output_tokens":78}}"#;
+    let (base, _seen) = upstream(answer(
+        "200 OK",
+        &[("content-type", "application/json")],
+        BODY,
+    ));
+    let addr = start(with_upstream_and_usage(&base, log.clone()), None).await;
+    let r = request(addr, "POST", "/v1/messages", Some(&claude(json!({})))).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body().await, BODY.as_bytes());
+
+    let recs = wait_usage(&log, 1).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].agent, torsion_server::Agent::ClaudeCode);
+    assert_eq!(recs[0].model, "claude-opus-5-5");
+    assert_eq!(recs[0].served, torsion_server::Served::Upstream);
+    assert_eq!(
+        (
+            recs[0].input,
+            recs[0].cache_read,
+            recs[0].cache_write,
+            recs[0].output
+        ),
+        (12, 34, 56, 78)
+    );
+}
+
+#[tokio::test]
+async fn a_gzip_stream_is_metered_and_passed_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("usage.jsonl");
+    let plain = format!("{METER_SSE_START}{METER_SSE_DELTA}");
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(plain.as_bytes()).unwrap();
+    let compressed = Arc::new(gz.finish().unwrap());
+    let payload = compressed.clone();
+    let (base, _seen) = upstream(Arc::new(move |_: &Seen, sock: &mut TcpStream| {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            payload.len()
+        );
+        sock.write_all(head.as_bytes()).unwrap();
+        sock.write_all(&payload).unwrap();
+    }));
+    let addr = start(with_upstream_and_usage(&base, log.clone()), None).await;
+    let r = request(
+        addr,
+        "POST",
+        "/v1/messages",
+        Some(&claude(json!({"stream": true}))),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-encoding"), Some("gzip"));
+    assert_eq!(r.body().await, *compressed);
+
+    let recs = wait_usage(&log, 1).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(
+        (
+            recs[0].input,
+            recs[0].cache_read,
+            recs[0].cache_write,
+            recs[0].output
+        ),
+        (100, 500, 25, 77)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_stream_records_what_it_saw() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("usage.jsonl");
+    let (base, _seen) = upstream(Arc::new(|_: &Seen, sock: &mut TcpStream| {
+        sock.write_all(SSE_HEAD.as_bytes()).unwrap();
+        if chunk(sock, METER_SSE_START).is_err() {
+            return;
+        }
+        for _ in 0..2000 {
+            if chunk(sock, "event: ping\ndata: {\"type\":\"ping\"}\n\n").is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }));
+    let addr = start(with_upstream_and_usage(&base, log.clone()), None).await;
+    let mut r = request(
+        addr,
+        "POST",
+        "/v1/messages",
+        Some(&claude(json!({"stream": true}))),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let first = timeout(deadline(), r.next_chunk()).await.unwrap().unwrap();
+    assert_eq!(first, METER_SSE_START.as_bytes());
+    drop(r);
+
+    let recs = wait_usage(&log, 1).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(
+        (
+            recs[0].input,
+            recs[0].cache_read,
+            recs[0].cache_write,
+            recs[0].output
+        ),
+        (100, 500, 25, 1)
+    );
+}
+
+#[tokio::test]
+async fn an_upstream_error_records_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("usage.jsonl");
+    let (base, _seen) = upstream(Arc::new(|seen: &Seen, sock: &mut TcpStream| {
+        let (status, headers, body) = if seen.method == "HEAD" {
+            ("200 OK", vec![], "")
+        } else if seen.target.contains("count_tokens") {
+            (
+                "200 OK",
+                vec![("content-type", "application/json")],
+                r#"{"input_tokens":999,"usage":{"input_tokens":999,"output_tokens":1}}"#,
+            )
+        } else if seen.all("x-case") == ["429"] {
+            (
+                "429 Too Many Requests",
+                vec![("content-type", "application/json")],
+                r#"{"type":"error","usage":{"input_tokens":5,"output_tokens":5}}"#,
+            )
+        } else if seen.all("x-case") == ["zstd"] {
+            (
+                "200 OK",
+                vec![
+                    ("content-type", "application/json"),
+                    ("content-encoding", "zstd"),
+                ],
+                r#"{"usage":{"input_tokens":5,"output_tokens":5}}"#,
+            )
+        } else {
+            (
+                "200 OK",
+                vec![("content-type", "application/json")],
+                r#"{"usage":{"input_tokens":1,"output_tokens":2}}"#,
+            )
+        };
+        let mut out = format!("HTTP/1.1 {status}\r\n");
+        for (n, v) in headers {
+            out.push_str(&format!("{n}: {v}\r\n"));
+        }
+        out.push_str(&format!(
+            "content-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        ));
+        if seen.method != "HEAD" {
+            out.push_str(body);
+        }
+        let _ = sock.write_all(out.as_bytes());
+    }));
+    let addr = start(with_upstream_and_usage(&base, log.clone()), None).await;
+
+    // 1. 429 JSON with usage-looking body
+    let r = request_headers(
+        addr,
+        "POST",
+        "/v1/messages",
+        &claude(json!({})),
+        &[("x-case", "429")],
+    )
+    .await;
+    assert_eq!(r.status, 429);
+    let _ = r.body().await;
+
+    // 2. 200 with unsupported content-encoding: zstd
+    let r = request_headers(
+        addr,
+        "POST",
+        "/v1/messages",
+        &claude(json!({})),
+        &[("x-case", "zstd")],
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-encoding"), Some("zstd"));
+    assert_eq!(
+        r.body().await,
+        br#"{"usage":{"input_tokens":5,"output_tokens":5}}"#
+    );
+
+    // 3. HEAD /api/hello
+    let r = request_with(
+        addr,
+        "HEAD",
+        "/api/hello",
+        None,
+        Some(&addr.to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+
+    // 4. Forwarded count_tokens
+    let r = request(
+        addr,
+        "POST",
+        "/v1/messages/count_tokens",
+        Some(&claude(json!({}))),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let _ = r.body().await;
+
+    // 5. One valid /v1/messages at the end: must be the only record written.
+    let r = request(addr, "POST", "/v1/messages", Some(&claude(json!({})))).await;
+    assert_eq!(r.status, 200);
+    let _ = r.body().await;
+
+    let recs = wait_usage(&log, 1).await;
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!((recs[0].input, recs[0].output), (1, 2));
+}

@@ -26,7 +26,7 @@ use tokio_stream::StreamExt;
 use crate::anthropic::{AnthropicError, SseState, message_json, to_chat};
 use crate::model::{Event, Hook, Job, ModelSource, Msg, Route, ServeError, ServerConfig, spawn};
 use crate::openai::{ApiError, ChatRequest, openai_render};
-use crate::proxy::Upstream;
+use crate::proxy::{Meter, Upstream};
 use crate::render::MsgStream;
 use crate::usage::{Agent, UsageLog};
 
@@ -49,7 +49,6 @@ pub struct AppState {
     /// Where requests for other models go; used only on a loopback bind (see [`AppState::forwarding`]).
     upstream: Option<Arc<Upstream>>,
     /// Background JSONL usage logger (no-op when disabled).
-    #[allow(dead_code)]
     usage: UsageLog,
     /// Set when shutdown begins: the engine thread stops the request in progress.
     stopping: Arc<AtomicBool>,
@@ -361,6 +360,7 @@ async fn fallback(State(s): State<AppState>, req: Request) -> Response {
         path_and_query(&parts.uri),
         &parts.headers,
         body,
+        None,
     )
     .await
 }
@@ -517,6 +517,7 @@ async fn routed(
     uri: &Uri,
     headers: &HeaderMap,
     body: Body,
+    meter: bool,
 ) -> Result<Bytes, Response> {
     #[derive(Deserialize)]
     struct Pick {
@@ -550,7 +551,14 @@ async fn routed(
     match (route, &s.upstream, s.forwarding()) {
         (Route::Local, _, _) => local_body(body),
         (Route::Upstream, _, Some(up)) => {
-            Err(up.forward(method, path_and_query(uri), headers, body).await)
+            let m = meter.then(|| Meter {
+                agent: Agent::ClaudeCode,
+                model,
+                log: s.usage.clone(),
+            });
+            Err(up
+                .forward(method, path_and_query(uri), headers, body, m)
+                .await)
         }
         (Route::Upstream, Some(_), None) => Err(AnthropicError {
             status: StatusCode::FORBIDDEN,
@@ -613,7 +621,7 @@ async fn messages(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let body = match routed(&s, method, &uri, &headers, body).await {
+    let body = match routed(&s, method, &uri, &headers, body, true).await {
         Ok(b) => b,
         Err(r) => return r,
     };
@@ -666,7 +674,7 @@ async fn count_tokens(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let body = match routed(&s, method, &uri, &headers, body).await {
+    let body = match routed(&s, method, &uri, &headers, body, false).await {
         Ok(b) => b,
         Err(r) => return r,
     };

@@ -72,7 +72,6 @@ impl UsageLog {
     }
 
     /// Whether a usage log is configured.
-    #[allow(dead_code)]
     pub(crate) fn is_enabled(&self) -> bool {
         self.tx.is_some()
     }

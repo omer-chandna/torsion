@@ -121,6 +121,18 @@ Every request goes to `torsion serve`. The coder's run on the local model; every
 
 Behind a gateway, Claude Code turns off a few account features that Torsion cannot turn back on. Today that is settings sync: your Claude Code settings do not sync to your other devices while connected. Connect lists them and asks whether to go on: `y`es, `n`o (the default; nothing changes), or `a`lways (go on, and stop asking: it sets `connect.accept_feature_loss`). Without a terminal, pass `--yes`. `--undo` puts the three files back as they were, as for OpenCode.
 
+### Usage
+
+`torsion serve` appends one JSON line per completed request to `usage.jsonl` in the data directory (beside `connect/`). Each line stores only timestamp, agent, model, local/upstream and token counts — never prompts, completions, headers or credentials.
+
+```bash
+torsion usage --since 7d          # summary per agent (units: s, m, h, d, w)
+torsion usage --since 1h --models # split by model to compare with Claude Code's /cost
+torsion usage --json              # raw counts (input, cache_read, cache_write, output)
+```
+
+`LOCAL IN` / `FRONTIER IN` show non-cached input tokens (for frontier models, `input_tokens + cache_creation_input_tokens`); `LOCAL CACHED` / `FRONTIER CACHED` show cache reads (`cache_read_input_tokens`). OpenCode talks to its frontier provider directly, so its frontier columns stay `-`. If you connected OpenCode before `torsion usage` landed, run `torsion connect opencode` once more so OpenCode sends `X-Torsion-Agent: opencode` (otherwise its requests count under `other`, unless its `User-Agent` names OpenCode).
+
 `torsion bench` runs six coding prompts (warm-up, then the best of `--reps` runs of 256 tokens each), prints decode and prompt tokens per second per task and their geometric mean, and with `--output` saves those numbers and the generated tokens as JSON.
 
-On Linux and macOS everything lives in `~/.torsion` (`config.toml`, `hw.json`, `models/`). On Windows the config file is `%APPDATA%\torsion\config.toml`, while the large data goes to `%LOCALAPPDATA%\torsion` (`models\` and `hw.json`), so roaming profiles never sync model files. `TORSION_HOME` overrides all of it: with it set, everything lives under that one directory.
+On Linux and macOS everything lives in `~/.torsion` (`config.toml`, `hw.json`, `models/`, `connect/`, `usage.jsonl`). On Windows the config file is `%APPDATA%\torsion\config.toml`, while the large data goes to `%LOCALAPPDATA%\torsion` (`models\`, `hw.json`, `connect\`, `usage.jsonl`), so roaming profiles never sync model files. `TORSION_HOME` overrides all of it: with it set, everything lives under that one directory.

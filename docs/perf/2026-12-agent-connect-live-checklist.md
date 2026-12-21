@@ -58,6 +58,16 @@ delegated and reviewed, and the tests pass.
    by connect)? ______
 7. `torsion connect claude-code --undo`, restart `torsion serve`, then the baseline run.
 
+## C3: Usage accounting
+
+1. After a Claude Code session with the coder connected, run `torsion usage --since 1h --models` and compare each
+   frontier model's `FRONTIER OUT`, `FRONTIER IN` (`input + cache_write`) and `FRONTIER CACHED` (`cache_read`)
+   against Claude Code's `/cost` (gate: within 1% per model and count): ______
+2. Confirm the coder's work shows under `LOCAL OUT` / `LOCAL IN` / `LOCAL CACHED` for `claude-code`: ______
+3. Run `torsion connect opencode` (to write `X-Torsion-Agent: opencode`), run a quick OpenCode coder turn, and
+   confirm `torsion usage --since 1h` attributes it to `opencode` (not `other`) with `-` in the frontier columns:
+   ______
+
 ## Anything that broke
 
 ______

@@ -1263,3 +1263,163 @@ fn connect_claude_code_reconnect_omits_restart_hint() {
     );
     drop(listener);
 }
+
+#[test]
+fn usage_table_and_json() {
+    let e = Env::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let lines = [
+        serde_json::json!({
+            "ts": now - 60,
+            "agent": "claude-code",
+            "model": "qwen35-9b:q4_k_m",
+            "served": "local",
+            "input": 10_000,
+            "cache_read": 50_000,
+            "cache_write": 0,
+            "output": 4_200
+        }),
+        serde_json::json!({
+            "ts": now - 30,
+            "agent": "claude-code",
+            "model": "claude-opus-5-5",
+            "served": "upstream",
+            "input": 500,
+            "cache_read": 20_000,
+            "cache_write": 1_500,
+            "output": 800
+        }),
+        serde_json::json!({
+            "ts": now - 20,
+            "agent": "claude-code",
+            "model": "claude-sonnet-5-5",
+            "served": "upstream",
+            "input": 100,
+            "cache_read": 1_000,
+            "cache_write": 200,
+            "output": 50
+        }),
+        serde_json::json!({
+            "ts": now - 10,
+            "agent": "opencode",
+            "model": "qwen35-9b:q4_k_m",
+            "served": "local",
+            "input": 3_000,
+            "cache_read": 1_000,
+            "cache_write": 0,
+            "output": 900
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    fs::create_dir_all(&e.home).unwrap();
+    fs::write(e.home.join("usage.jsonl"), format!("{lines}\n")).unwrap();
+
+    let out = stdout(&e.cmd().args(["usage", "--since", "1h"]).assert().success());
+    let header = out.lines().next().unwrap();
+    for col in [
+        "AGENT",
+        "LOCAL OUT",
+        "LOCAL IN",
+        "LOCAL CACHED",
+        "FRONTIER OUT",
+        "FRONTIER IN",
+        "FRONTIER CACHED",
+    ] {
+        assert!(header.contains(col), "missing {col} in {header}");
+    }
+    let cc_row = out
+        .lines()
+        .find(|l| l.starts_with("claude-code"))
+        .unwrap_or_else(|| panic!("{out}"));
+    let cc_cells: Vec<&str> = cc_row.split_whitespace().collect();
+    assert_eq!(
+        cc_cells,
+        [
+            "claude-code",
+            "4,200",
+            "10,000",
+            "50,000",
+            "850",
+            "2,300",
+            "21,000"
+        ]
+    );
+    let oc_row = out
+        .lines()
+        .find(|l| l.starts_with("opencode"))
+        .unwrap_or_else(|| panic!("{out}"));
+    let oc_cells: Vec<&str> = oc_row.split_whitespace().collect();
+    assert_eq!(
+        oc_cells,
+        ["opencode", "900", "3,000", "1,000", "-", "-", "-"]
+    );
+
+    let raw_json = stdout(
+        &e.cmd()
+            .args(["usage", "--since", "1h", "--json"])
+            .assert()
+            .success(),
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+    let arr = parsed.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["agent"], "claude-code");
+    assert_eq!(arr[0]["local"]["output"], 4_200);
+    assert_eq!(arr[0]["frontier"]["output"], 850);
+    assert_eq!(arr[0]["frontier"]["input"], 600);
+    assert_eq!(arr[0]["frontier"]["cache_write"], 1_700);
+    assert_eq!(arr[0]["frontier"]["cache_read"], 21_000);
+    assert_eq!(arr[1]["agent"], "opencode");
+    assert!(arr[1]["frontier"].is_null());
+
+    let by_model = stdout(&e.cmd().args(["usage", "--models"]).assert().success());
+    assert!(by_model.lines().next().unwrap().contains("MODEL"));
+    assert_eq!(by_model.lines().count(), 5); // header + 3 claude-code models + 1 opencode model
+    assert!(by_model.contains("claude-opus-5-5"));
+    assert!(by_model.contains("claude-sonnet-5-5"));
+}
+
+#[test]
+fn connect_opencode_sends_the_agent_header() {
+    let (e, home) = connect_env();
+    connect(&e, &home, &["opencode", "--model", "m"]).success();
+    let path = home.join(".config/opencode/opencode.json");
+    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        v["provider"]["torsion"]["options"]["headers"],
+        serde_json::json!({"X-Torsion-Agent": "opencode"})
+    );
+    connect(&e, &home, &["opencode", "--undo"]).success();
+    assert!(!path.exists());
+}
+
+#[test]
+fn usage_with_no_log_says_so() {
+    let e = Env::new();
+    let out = stdout(&e.cmd().args(["usage"]).assert().success());
+    assert_eq!(out.trim(), "no usage recorded");
+    let since_out = stdout(&e.cmd().args(["usage", "--since", "7d"]).assert().success());
+    assert_eq!(since_out.trim(), "no usage recorded in the last 7d");
+    let json_out = stdout(&e.cmd().args(["usage", "--json"]).assert().success());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json_out).unwrap(),
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn usage_rejects_a_bad_since() {
+    let e = Env::new();
+    e.cmd()
+        .args(["usage", "--since", "7y"])
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(predicate::str::contains("s, m, h, d or w"));
+}

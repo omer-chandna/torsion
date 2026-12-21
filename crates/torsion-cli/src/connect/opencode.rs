@@ -32,7 +32,10 @@ pub fn edits(scope: &Scope, model: &str, port: u16, ctx: u64) -> Vec<Edit> {
     let provider = json!({
         "name": "Torsion",
         "npm": "@ai-sdk/openai-compatible",
-        "options": { "baseURL": format!("http://127.0.0.1:{port}/v1") },
+        "options": {
+            "baseURL": format!("http://127.0.0.1:{port}/v1"),
+            "headers": { "X-Torsion-Agent": "opencode" },
+        },
         "models": {
             model: {
                 "name": format!("{model} (Torsion)"),
@@ -104,6 +107,10 @@ mod tests {
         assert_eq!(value["npm"], "@ai-sdk/openai-compatible");
         assert_eq!(value["name"], "Torsion");
         assert_eq!(value["options"]["baseURL"], "http://127.0.0.1:8090/v1");
+        assert_eq!(
+            value["options"]["headers"],
+            json!({"X-Torsion-Agent": "opencode"})
+        );
         assert_eq!(
             value["models"]["qwen35-9b:q4_k_m"]["name"],
             "qwen35-9b:q4_k_m (Torsion)"

@@ -646,12 +646,15 @@ ak_status describe(const Header& h, Model* m, WeightPlan* wp) {
 // Tunables
 // ------------------------------------------------------------------------------------------------
 
-enum { kTPfCols, kTGemvCols, kTLfuAge, kTCount };
+enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTCount };
 
+// pin_limit_mib is a test hook: the RAM tier behaves as if the driver refused pinned memory past that many MiB
+// (0 = no limit), so the demotion of RAM-tier experts to the file tier can be tested on any machine.
 const torsion_tunable kTunables[kTCount] = {
     {"pf_cols", 0, 16, 4096, kPfColsDefault, nullptr},
     {"gemv_cols", 0, 1, kMaxCols, kGemvColsDefault, nullptr},
     {"lfu_age", 0, 0, 65536, kLfuAgeDefault, nullptr},
+    {"pin_limit_mib", 0, 0, 1 << 20, 0, nullptr},
 };
 
 torsion_status read_tunables(const int32_t* in, std::array<int32_t, kTCount>* out) {
@@ -984,6 +987,7 @@ struct ExpertManager {
     std::vector<cudaEvent_t> ev_copy_t0;
     std::vector<cudaEvent_t> ev_copy_t1;
     std::vector<uint8_t> copy_timed;
+    int n_demoted = 0;  // RAM-tier experts left to the file tier because pinning was refused
 
     void release() {
         for (cudaEvent_t& ev : ev_slot_ready) {
@@ -1040,6 +1044,7 @@ struct Q4Engine {
     int pf_cols = 0;
     int gemv_nc = 0;
     int lfu_age = kLfuAgeDefault;
+    uint64_t pin_limit = 0;              // test hook (bytes): the RAM tier's simulated pinning ceiling, 0 = none
     uint64_t vram = 0;
     cudaStream_t stream = nullptr;
     cudaStream_t copy_stream = nullptr;
@@ -1269,7 +1274,11 @@ ak_status init_experts(Q4Engine* e, const torsion_placement* pl, uint64_t engine
         TRY(ck(cudaEventCreate(&ex.ev_copy_t1[l])));
     }
 
-    // 4. Allocate pinned RAM tier in chunks (falling back to smaller chunks, then TORSION_ERR_OOM naming sizes).
+    // 4. Allocate the pinned RAM tier in chunks, halving the chunk when the driver refuses one. When it refuses
+    //    even a single expert, pinning stops and the remaining RAM-tier experts are demoted to the file tier: they
+    //    keep a null ram_ptr, which moe_block reads as a file-tier miss (every expert is readable from the files,
+    //    so this changes no bit). The allocations that are required (token_embd, staging, host buffers) were made
+    //    before and still fail with TORSION_ERR_OOM.
     if (needed_ram > 0) {
         struct RamItem {
             int l, x;
@@ -1286,6 +1295,7 @@ ak_status init_experts(Q4Engine* e, const torsion_placement* pl, uint64_t engine
         uint64_t chunk_cap = kRamChunkMax;
         size_t idx = 0;
         uint64_t pinned_so_far = 0;
+        uint64_t refused = 0;
         while (idx < items.size()) {
             uint64_t want = 0;
             size_t end = idx;
@@ -1294,13 +1304,12 @@ ak_status init_experts(Q4Engine* e, const torsion_placement* pl, uint64_t engine
                 ++end;
             }
             void* chunk = nullptr;
-            if (cudaHostAlloc(&chunk, want, cudaHostAllocDefault) != cudaSuccess) {
-                cudaGetLastError();
+            const bool injected = e->pin_limit > 0 && pinned_so_far + want > e->pin_limit;
+            if (injected || cudaHostAlloc(&chunk, want, cudaHostAllocDefault) != cudaSuccess) {
+                if (!injected) cudaGetLastError();
                 if (end == idx + 1 || chunk_cap <= e->eset) {
-                    return torsion_fail(TORSION_ERR_OOM,
-                                        "qwen4exp: cannot pin %.1f MiB for RAM expert tier (pinned %.1f MiB so far; "
-                                        "refused %.1f MiB chunk)",
-                                        needed_ram / kMiB, pinned_so_far / kMiB, want / kMiB);
+                    refused = want;
+                    break;
                 }
                 chunk_cap = std::max(e->eset, want / 2);
                 continue;
@@ -1316,6 +1325,17 @@ ak_status init_experts(Q4Engine* e, const torsion_placement* pl, uint64_t engine
             idx = end;
         }
         ex.ram_bytes = pinned_so_far;
+        if (idx < items.size()) {
+            for (size_t k = idx; k < items.size(); ++k) {
+                ex.home_tier[static_cast<size_t>(items[k].l) * kNExp + items[k].x] = TORSION_TIER_FILE;
+            }
+            ex.n_demoted = static_cast<int>(items.size() - idx);
+            std::fprintf(stderr,
+                         "qwen4exp: pinned %.1f of %.1f MiB for the RAM expert tier; %d experts demoted to the file "
+                         "tier (%s refused a %.1f MiB pinned chunk)\n",
+                         pinned_so_far / kMiB, needed_ram / kMiB, ex.n_demoted,
+                         e->pin_limit > 0 ? "the pin_limit_mib test hook" : "the driver", refused / kMiB);
+        }
         // Populate RAM-tier experts in sequential shard/tensor order (gate, then up, then down per layer).
         for (int l = 0; l < NL; ++l) {
             const Layer& L = e->m.layers[l];
@@ -1961,6 +1981,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     e->pf_cols = t[kTPfCols];
     e->gemv_nc = t[kTGemvCols];
     e->lfu_age = t[kTLfuAge];
+    e->pin_limit = static_cast<uint64_t>(t[kTPinLimit]) << 20;
     e->tc = std::max(e->pf_cols, kMaxCols);
     e->vram = pl->total;
     e->layer_hits.assign(static_cast<size_t>(e->m.cfg.n_layers) * 3, 0);

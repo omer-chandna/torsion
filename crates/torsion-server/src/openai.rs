@@ -150,6 +150,34 @@ impl Completion {
     }
 }
 
+/// One leading system message for the agent front doors: system messages before the first other turn join it,
+/// and a later one becomes a user turn wrapped in `<system-reminder>` where it stood. Agents send system messages
+/// mid-conversation (Claude Code's deferred tools and environment, Codex's developer messages), and chat
+/// templates that allow a system message only at the start would reject them.
+pub(crate) fn fold_system(messages: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    let mut leading: Vec<String> = Vec::new();
+    for m in messages {
+        if m["role"] != "system" {
+            if out.is_empty() && !leading.is_empty() {
+                out.push(json!({"role": "system", "content": leading.join("\n\n")}));
+            }
+            out.push(m);
+            continue;
+        }
+        let text = m["content"].as_str().unwrap_or_default().to_owned();
+        if out.is_empty() {
+            leading.push(text);
+        } else {
+            out.push(json!({"role": "user", "content": format!("<system-reminder>\n{text}\n</system-reminder>")}));
+        }
+    }
+    if out.is_empty() && !leading.is_empty() {
+        out.push(json!({"role": "system", "content": leading.join("\n\n")}));
+    }
+    out
+}
+
 pub fn tool_call_json(c: &ToolCall, index: Option<usize>) -> Value {
     let mut v = json!({
         "id": c.id,

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::anthropic::OUTPUT_FLOOR;
 use crate::model::Msg;
-use crate::openai::{ApiError, ChatRequest, Completion};
+use crate::openai::{ApiError, ChatRequest, Completion, fold_system};
 use crate::render::Rendered;
 use crate::usage::Agent;
 
@@ -122,7 +122,7 @@ pub(crate) fn to_chat(body: &[u8], agent: Agent) -> Result<(ChatRequest, bool), 
 
     let req = ChatRequest {
         model: v.get("model").and_then(Value::as_str).map(str::to_owned),
-        messages,
+        messages: fold_system(messages),
         tools: (!tools.is_empty()).then_some(tools),
         tool_choice: none.then(|| json!("none")),
         stream: Some(stream),
@@ -185,6 +185,11 @@ fn push_input_item(item: &Value, out: &mut Vec<Value>) -> Result<(), ResponsesEr
             let content = item_content(item.get("output").unwrap_or(&Value::Null));
             out.push(json!({"role": "tool", "tool_call_id": call_id, "content": content}));
         }
+        // Codex multi-agent v2: a task or message from another agent, for this agent to act on.
+        Some("agent_message") => {
+            let content = item_content(item.get("content").unwrap_or(&Value::Null));
+            out.push(json!({"role": "user", "content": content}));
+        }
         // Reasoning items (including encrypted summaries) and hosted server tool items are ignored.
         Some("reasoning") | Some(_) => {}
     }
@@ -226,6 +231,11 @@ fn part_text(p: &Value) -> Option<String> {
             p.get("text").and_then(Value::as_str).map(str::to_owned)
         }
         "refusal" => p.get("refusal").and_then(Value::as_str).map(str::to_owned),
+        // An `agent_message` payload: the Codex client sends the task text here as is.
+        "encrypted_content" => p
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         "input_image" | "image" => Some("[image omitted]".into()),
         "input_file" | "file" => Some("[file omitted]".into()),
         "input_audio" | "audio" => Some("[audio omitted]".into()),
@@ -732,6 +742,77 @@ mod tests {
     }
 
     #[test]
+    fn developer_messages_join_the_instructions_or_become_reminders_in_place() {
+        let (r, _) = chat(json!({
+            "model": "toy-a",
+            "instructions": "Be brief.",
+            "input": [
+                {"type": "message", "role": "developer", "content": "Sandbox: workspace-write."},
+                {"type": "message", "role": "user", "content": "task"},
+                {"type": "message", "role": "developer", "content": "Approvals changed."},
+            ],
+        }));
+        assert_eq!(
+            r.messages,
+            vec![
+                json!({"role": "system", "content": "Be brief.\n\nSandbox: workspace-write."}),
+                json!({"role": "user", "content": "task"}),
+                json!({"role": "user", "content": "<system-reminder>\nApprovals changed.\n</system-reminder>"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_agent_message_becomes_a_user_turn_with_its_payload() {
+        // Codex 0.179 multi-agent v2 hands a spawned agent its task as an `agent_message`, the task text in an
+        // `encrypted_content` part (plain text as the client sends it).
+        let (r, _) = chat(json!({
+            "model": "toy-a",
+            "input": [
+                {"type": "message", "role": "user", "content": "context"},
+                {"type": "agent_message", "id": "amsg_1", "author": "/root", "recipient": "/root/hello", "content": [
+                    {"type": "input_text", "text": "Message Type: NEW_TASK\nTask name: /root/hello\nSender: /root\nPayload:\n"},
+                    {"type": "encrypted_content", "encrypted_content": "Create hello.txt containing hi."},
+                ]},
+            ],
+        }));
+        assert_eq!(
+            r.messages[1],
+            json!({"role": "user", "content":
+                "Message Type: NEW_TASK\nTask name: /root/hello\nSender: /root\nPayload:\n\nCreate hello.txt containing hi."})
+        );
+    }
+
+    #[test]
+    fn a_real_codex_coder_request_reaches_the_model_with_its_task_and_tools() {
+        // Trimmed from Codex CLI 0.179.0 spawning the `torsion-coder` role (multi-agent v2).
+        let raw = include_str!("../tests/fixtures/codex_coder.json");
+        let (r, stream) = to_chat(raw.as_bytes(), Agent::Codex).unwrap();
+        assert!(!stream);
+        assert_eq!(r.messages[0]["role"], "system");
+        assert_eq!(
+            r.messages.iter().filter(|m| m["role"] == "system").count(),
+            1
+        );
+        let last = r.messages.last().unwrap();
+        assert_eq!(last["role"], "user");
+        let task = last["content"].as_str().unwrap();
+        assert!(task.starts_with("Message Type: NEW_TASK"), "{task}");
+        assert!(
+            task.ends_with("Create hello.txt containing the word hi. Report what you changed."),
+            "{task}"
+        );
+        let names: Vec<&str> = r
+            .tools
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["exec_command", "write_stdin"]);
+    }
+
+    #[test]
     fn hosted_server_tools_are_dropped_and_reasoning_items_ignored() {
         let schema = json!({"type": "object", "properties": {"p": {"type": "string"}}});
         let (r, _) = chat(json!({
@@ -803,8 +884,8 @@ mod tests {
     }
 
     #[test]
-    fn codex_coder_fixture_translates() {
-        let raw = include_bytes!("../tests/fixtures/codex_coder.json");
+    fn a_synthetic_codex_history_translates() {
+        let raw = include_bytes!("../tests/fixtures/codex_history.json");
         let (r, stream) = to_chat(raw, Agent::Codex).unwrap();
         assert!(!stream);
         let roles: Vec<&str> = r

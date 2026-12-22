@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
 use crate::model::Msg;
-use crate::openai::{ApiError, ChatRequest, Completion};
+use crate::openai::{ApiError, ChatRequest, Completion, fold_system};
 use crate::render::Rendered;
 
 /// Output tokens a Messages request must leave room for; past it the prompt is too long.
@@ -90,6 +90,9 @@ pub(crate) fn to_chat(body: &Value) -> Result<ChatRequest, AnthropicError> {
         match turn["role"].as_str() {
             Some("assistant") => messages.push(assistant(&turn["content"])),
             Some("user") => user(&turn["content"], &mut messages),
+            Some("system") => {
+                messages.push(json!({"role": "system", "content": joined(&turn["content"])}));
+            }
             other => {
                 return Err(AnthropicError::invalid(format!(
                     "unknown message role {}",
@@ -106,7 +109,7 @@ pub(crate) fn to_chat(body: &Value) -> Result<ChatRequest, AnthropicError> {
     let none = body.pointer("/tool_choice/type").and_then(Value::as_str) == Some("none");
     Ok(ChatRequest {
         model: body.get("model").and_then(Value::as_str).map(str::to_owned),
-        messages,
+        messages: fold_system(messages),
         tools: (!tools.is_empty()).then_some(tools),
         tool_choice: none.then(|| json!("none")),
         stream: body.get("stream").and_then(Value::as_bool),
@@ -390,6 +393,41 @@ mod tests {
         assert_eq!(
             r.messages[0],
             json!({"role": "system", "content": "One.\n\nTwo."})
+        );
+    }
+
+    #[test]
+    fn a_mid_conversation_system_message_becomes_a_reminder_in_place() {
+        // Claude Code 2.1 sends these to subagents (deferred tools, environment); templates that allow only a
+        // leading system message would reject them, so they become user turns where they stood.
+        let r = chat(json!({"system": "Be brief.", "messages": [
+            {"role": "user", "content": "task"},
+            {"role": "system", "content": [{"type": "text", "text": "Deferred tools: Monitor"}]},
+            {"role": "assistant", "content": "ok"},
+        ]}));
+        assert_eq!(
+            r.messages,
+            vec![
+                json!({"role": "system", "content": "Be brief."}),
+                json!({"role": "user", "content": "task"}),
+                json!({"role": "user", "content": "<system-reminder>\nDeferred tools: Monitor\n</system-reminder>"}),
+                json!({"role": "assistant", "content": "ok"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_leading_system_message_joins_the_system_prompt() {
+        let r = chat(json!({"system": "Be brief.", "messages": [
+            {"role": "system", "content": "Use tabs."},
+            {"role": "user", "content": "task"},
+        ]}));
+        assert_eq!(
+            r.messages,
+            vec![
+                json!({"role": "system", "content": "Be brief.\n\nUse tabs."}),
+                json!({"role": "user", "content": "task"}),
+            ]
         );
     }
 

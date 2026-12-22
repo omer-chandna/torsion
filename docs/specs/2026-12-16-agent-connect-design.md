@@ -459,3 +459,79 @@ limits, tool names) and script the frontier model to delegate once to `torsion-c
   directly. Tool search stayed on behind the gateway (the `ToolSearch` tool was offered). No inference feature
   was seen turned off. C2 maps the four call sites exactly and fills the 5.9 table; until then connect's warning
   list for Claude Code is: settings sync.
+
+## 11. Simulation findings: real clients, fake upstreams (2026-12-21)
+
+The real Claude Code 2.1.354 and Codex CLI 0.179.0 binaries ran in a dev container against the real `torsion serve`
+built from `main`, after `torsion connect claude-code` / `torsion connect codex` wrote their files into a fake home.
+Fake frontier servers stood in for Anthropic and ChatGPT/OpenAI, scripted to delegate once to `torsion-coder` and then
+review. A TLS stand-in answered the vendors' account hosts, and logging relays recorded every request in front of
+Torsion. The local model was a 4 KB toy GGUF (byte-level tokenizer) on the CPU toy engine, its vocabulary check
+widened in a throwaway build. So these runs prove routing, request shapes and accounting, not model quality, the
+real vendor backends or real logins. The live gates still stand.
+
+### Claude Code 2.1.354 (OAuth token login)
+
+- **End to end works:** main turn → `Agent(subagent_type: torsion-coder)` → the coder's `POST /v1/messages` reached
+  Torsion with `model: toy-coder` and was served locally → task notification → the main model's review turn.
+  `usage.jsonl` held `claude-code` rows `served: upstream` and `served: local`. The second local request showed a
+  prefix-cache hit (11,069 of 11,080 prompt tokens cached).
+- **Subscription headers pass through unchanged:** Claude Code sends `Authorization: Bearer sk-ant-oat01-…` and an
+  `anthropic-beta` list including `oauth-2025-04-20` to the custom base URL. Torsion forwarded every header except
+  `connection` byte for byte (`host` rewritten). Whether Anthropic accepts an OAuth token arriving through a
+  gateway is still the C2 live gate.
+- **Claude Code also calls `api.anthropic.com` directly** with the OAuth token, whatever the base URL: bootstrap,
+  plugin directory, eval and event logging. If those calls fail it **fails closed** at turn setup ("Claude couldn't
+  load your organization's settings"). Torsion does not sit in that path. A user whose network blocks
+  `api.anthropic.com` cannot use a subscription login behind Torsion either.
+- **Bug found and fixed (71dd314):** Claude Code now sends subagents a `role: "system"` message after the first user
+  turn (deferred tools list, environment block). The Messages front door answered 400 `unknown message role
+  system`. Claude Code then retried "with optional API features off" (plain mode), dropping the coder's
+  environment block and deferred tools. Torsion now folds system messages before the first turn into the system
+  prompt and turns later ones into `<system-reminder>` user turns. That keeps templates that allow only a leading
+  system message working. The Responses front door does the same for Codex `developer` messages.
+- `disallowedTools: Agent` works: the coder was offered `Bash, Edit, Read, Skill, ToolSearch,
+  DeferredToolPlaceholder, Write` (later turns add `EnterWorktree`, `Monitor`, `SendMessage`, `WebFetch`, ...),
+  never `Agent`. The coder still gets `max_tokens: 32000`.
+- Claude Code prints `[claude-code:unrecognized_model] {"model":"toy-coder",...}` to stderr for a non-Claude
+  subagent model. It is a notice only; the request goes out.
+
+### Codex CLI 0.179.0 (ChatGPT login and API key login)
+
+- **Codex runs every current model over "Responses-lite":** header `x-openai-internal-codex-responses-lite: true`,
+  `x-codex-exclude: tools`, no top-level `tools`; the tools arrive as an `additional_tools` input item of
+  `namespace` groups (`functions`: `exec` (custom, JavaScript "code mode"), `wait`, ...; `collaboration`:
+  `spawn_agent`, `wait_agent`, `send_message`, `followup_task`, ...). The bundled catalog marks every listed model
+  `tool_mode: code_mode_only`, `multi_agent_version: v2`, `prefer_websockets: true`. Forwarded unchanged; Torsion
+  never parses these.
+- **Subagent routing works:** `spawn_agent` lists the role as "torsion-coder: … This role's model is set to
+  `toy-coder` and cannot be changed". A `spawn_agent(agent_type: "torsion-coder")` call (namespace
+  `collaboration`) made Codex send the coder's turn to `POST /codex/responses` with `model: toy-coder` and header
+  `x-openai-subagent`, served locally. `wait_agent` returned its result to the main model. Usage rows: `codex`
+  `served: local` and `served: upstream`. Same with API key login (`Bearer sk-…`, no `ChatGPT-Account-ID`, no
+  `/models` fetch, frontier turns to `{upstream}/responses`).
+- **Headers pass through unchanged** (ChatGPT login): `Authorization: Bearer <JWT>`, `ChatGPT-Account-ID`,
+  `originator`, `session-id`, `thread-id`, `x-codex-*`. Only `host` changes.
+- **The coder's request** (now `crates/torsion-server/tests/fixtures/codex_coder.json`, trimmed) is plain Responses:
+  real `tools` (`exec_command`, `write_stdin`, MCP resource tools, `view_image`, three `namespace` groups, a hosted
+  `web_search`), no `apply_patch` (a model missing from the catalog gets generic settings), and input = parent's
+  GPT base instructions (~18 KB) + a `<model_switch>` developer message (~19 KB) + multi-agent role text + AGENTS.md
+  + the task. Expect a ~10K-token fixed prefix on a real tokenizer. Torsion drops the `namespace` groups
+  (`message_user`, `goals`, `image_gen`) and hosted `web_search`; the coder keeps the shell tools.
+- **Bug found and fixed (e4d874f):** the task arrives as an `agent_message` input item ("Message Type: NEW_TASK …
+  Payload:" + an `encrypted_content` part holding the spawn `message`). The Responses front door ignored the item,
+  so the local coder ran without its task. It is now a user turn. **Open:** the client copied the plain spawn
+  message into `encrypted_content`. Verify on the live gate that the real backend's spawn arguments are not
+  ciphertext, which a local model cannot read.
+- **Bug found and fixed (e4d874f):** Codex parses every `/models` catalog entry strictly ("failed to decode models
+  response"), so the merged catalog with minimal local entries was dropped whole, three times per start. A ChatGPT
+  `{"models": [...]}` catalog now passes through unchanged. **Open:** Codex therefore does not know the local
+  model's context window. The coder's oversized first request got 400 `context_length_exceeded` and Codex ended
+  the subagent without compacting (a one-exchange conversation). Try `model_context_window` /
+  `model_auto_compact_token_limit` in the role file on the live gate.
+- **Delegation is opt-in in multi-agent v2:** Codex tells the main model "Do not spawn sub-agents unless the user or
+  applicable AGENTS.md/skill instructions explicitly ask for sub-agents, delegation, or parallel agent work". The
+  scripted fake cannot show whether connect's AGENTS.md block counts as that explicit ask for a real model. Check
+  on the live gate.
+- Codex also calls `chatgpt.com/backend-api/...` directly (plugins, `wham` account and settings, analytics, apps MCP)
+  with the ChatGPT token; failures there only warn.

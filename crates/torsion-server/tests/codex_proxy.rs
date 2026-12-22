@@ -490,8 +490,10 @@ async fn codex_without_upstream_says_to_restart_torsion_serve() {
     );
 }
 
+const CATALOG: &str = r#"{"models":[{"slug":"gpt-5.2-codex","display_name":"GPT-5.2 Codex","context_window":272000}]}"#;
+
 #[tokio::test(flavor = "multi_thread")]
-async fn codex_models_merges_local_ahead_of_upstream_and_survives_timeout() {
+async fn codex_models_merges_openai_lists_passes_chatgpt_catalogs_and_survives_timeout() {
     // 1. OpenAI {"object":"list","data":[...]} shape.
     let (base, seen) = upstream(answer(
         "200 OK",
@@ -524,26 +526,18 @@ async fn codex_models_merges_local_ahead_of_upstream_and_survives_timeout() {
         "/models?client_version=0.1"
     );
 
-    // 2. ChatGPT {"models":[...]} catalog shape.
+    // 2. ChatGPT {"models":[...]} catalog shape: passed through unchanged. Codex 0.179 parses every entry
+    // strictly and drops the whole catalog over one entry missing its fields; an agent role pins the local
+    // model, and Codex runs a model missing from the catalog with generic settings.
     let (base2, _seen2) = upstream(answer(
         "200 OK",
         &[("content-type", "application/json")],
-        r#"{"models":[{"slug":"gpt-5.2-codex","display_name":"GPT-5.2 Codex"}]}"#,
+        CATALOG,
     ));
     let addr2 = start(with_codex(&base2), None).await;
     let r2 = request(addr2, "GET", "/codex/models", None).await;
     assert_eq!(r2.status, 200);
-    let j2: Value = serde_json::from_slice(&r2.body().await).unwrap();
-    let slugs: Vec<&str> = j2["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m["slug"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        slugs,
-        ["toy-a", "toy-b", "toy-think", "toy-cut", "gpt-5.2-codex"]
-    );
+    assert_eq!(r2.body().await, CATALOG.as_bytes());
 
     // 3. Upstream timeout falls back to local models only.
     let (release_tx, release_rx) = channel::<()>();

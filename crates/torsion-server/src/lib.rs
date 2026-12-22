@@ -24,9 +24,10 @@
 //! Independently, with [`ServerConfig::codex_upstream`] set and a loopback bind, `/codex/*` routes
 //! Codex traffic: `POST /codex/responses` runs local models through `responses.rs` and forwards
 //! non-local models to `{codex_upstream}/responses` unchanged (metered under [`Agent::Codex`]),
-//! `GET /codex/models` merges local models ahead of `{codex_upstream}/models`, and any other
-//! `/codex/<path>` forwards to `{codex_upstream}/<path>`. Claude Code and Codex can both be
-//! connected to one `torsion serve` instance without route collisions.
+//! `GET /codex/models` passes a ChatGPT catalog from `{codex_upstream}/models` through unchanged
+//! (local models go ahead of an OpenAI list), and any other `/codex/<path>` forwards to
+//! `{codex_upstream}/<path>`. Claude Code and Codex can both be connected to one `torsion serve`
+//! instance without route collisions.
 //!
 //! # Web pages
 //!

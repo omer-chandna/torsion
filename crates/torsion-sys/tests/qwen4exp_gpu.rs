@@ -851,9 +851,10 @@ const TEACHER_FORCED_FLOOR: [usize; 6] = [57, 61, 58, 60, 61, 59];
 /// Prompts on which Torsion's greedy agreement with the frozen reference is below the llama floor,
 /// pinned at the measured value so that any change shows. "write tests" diverges at token 2 (16561,
 /// " asks", for C's 6587); every recorded llama.cpp configuration agrees for at least 7 tokens. The
-/// flip does not come from the QSA selection (with dense attention everywhere Torsion picks the same
-/// token) nor from llama.cpp's bf16 rounding of prompt activations into the BF16 products (rounding
-/// them in Torsion changes nothing there); see docs/perf/2026-12-18-qwen4exp.md.
+/// two tokens are nearly tied there: C's margin is 0.34 in logits, about the size of llama.cpp's own
+/// spread between configurations, and toggling `--use_fast_math` alone flips Torsion's choice without
+/// bringing its logits closer to llama.cpp overall (docs/perf/2026-12-18-qwen4exp.md, "Distance from
+/// llama.cpp in logits"). A correct arithmetic change may therefore move this count.
 #[cfg(feature = "cuda")]
 const BELOW_LLAMA_FLOOR: &[(&str, usize)] = &[("write tests", 2)];
 

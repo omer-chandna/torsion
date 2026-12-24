@@ -873,3 +873,47 @@ async fn binds_localhost_by_default() {
     let addr = listener.local_addr().unwrap();
     assert!(addr.ip().is_loopback() && addr.is_ipv4(), "{addr}");
 }
+
+/// The order of a streamed tool-call answer: role, content (if any), the call, the finish, the usage, `[DONE]`.
+#[tokio::test]
+async fn stream_with_tool_call_keeps_chunk_order() {
+    let addr = start(config(8192), None).await;
+    let tools = read_tool();
+    let user = prompt_giving_tool_call(addr, &tools).await;
+    let body = json!({"model": "toy-a", "max_tokens": 1, "tools": tools, "stream": true,
+                      "stream_options": {"include_usage": true},
+                      "messages": [{"role": "user", "content": user}]});
+    let r = request(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&body.to_string()),
+    )
+    .await;
+    let events = r.events().await;
+    let kinds: Vec<&str> = events
+        .iter()
+        .map(|e| {
+            if e == "[DONE]" {
+                return "done";
+            }
+            let c: Value = serde_json::from_str(e).unwrap();
+            let ch = &c["choices"][0];
+            if c["choices"] == json!([]) {
+                "usage"
+            } else if !ch["finish_reason"].is_null() {
+                "finish"
+            } else if ch["delta"]["tool_calls"].is_array() {
+                "tool_calls"
+            } else if ch["delta"]["role"] == "assistant" {
+                "role"
+            } else {
+                "content"
+            }
+        })
+        .collect();
+    let mut want = vec!["role"];
+    want.extend(kinds.iter().skip(1).take_while(|k| **k == "content"));
+    want.extend(["tool_calls", "finish", "usage", "done"]);
+    assert_eq!(kinds, want, "{events:?}");
+}

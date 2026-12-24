@@ -2,11 +2,13 @@
 
 pub mod bench;
 pub mod config;
+pub mod connect;
 pub mod hw;
 pub mod models;
 pub mod pull;
 pub mod recommend;
 pub mod serve;
+pub mod usage;
 
 use crate::{config::Config, paths};
 use anyhow::{Context, Result};

@@ -833,3 +833,871 @@ fn bench_help_lists_flags() {
         .stdout(predicate::str::contains("--reps"))
         .stdout(predicate::str::contains("--output"));
 }
+
+// ------------------------------------------------------------------------------- torsion connect
+
+/// An `Env` plus a home for agent configs whose path has a space and a non-ASCII letter.
+fn connect_env() -> (Env, PathBuf) {
+    let e = Env::new();
+    e.isolate_model_roots("");
+    let home = e.tmp.path().join("agent Hé");
+    fs::create_dir_all(&home).unwrap();
+    (e, home)
+}
+
+fn connect(e: &Env, home: &Path, args: &[&str]) -> assert_cmd::assert::Assert {
+    e.cmd()
+        .env("TORSION_AGENT_HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .arg("connect")
+        .args(args)
+        .assert()
+}
+
+fn stderr(a: &assert_cmd::assert::Assert) -> String {
+    String::from_utf8_lossy(&a.get_output().stderr).into_owned()
+}
+
+fn stdout(a: &assert_cmd::assert::Assert) -> String {
+    String::from_utf8_lossy(&a.get_output().stdout).into_owned()
+}
+
+#[test]
+fn connect_opencode_writes_three_files_and_undo_removes_them() {
+    let (e, home) = connect_env();
+    let a = connect(&e, &home, &["opencode", "--model", "qwen35-9b:q4_k_m"]).success();
+    let out = stdout(&a);
+    let conf = home.join(".config/opencode");
+    for f in ["opencode.json", "agents/torsion-coder.md", "AGENTS.md"] {
+        assert!(conf.join(f).is_file(), "{f} missing");
+    }
+    assert_eq!(out.matches('✓').count(), 3, "{out}");
+    assert!(out.contains("torsion connect opencode --undo"), "{out}");
+    let json = fs::read_to_string(conf.join("opencode.json")).unwrap();
+    assert!(
+        json.contains("\"baseURL\": \"http://127.0.0.1:8090/v1\""),
+        "{json}"
+    );
+    connect(&e, &home, &["opencode", "--undo"]).success();
+    for f in ["opencode.json", "agents/torsion-coder.md", "AGENTS.md"] {
+        assert!(!conf.join(f).exists(), "{f} still there");
+    }
+    assert!(!e.home.join("connect").join("opencode").exists());
+}
+
+#[test]
+fn connect_undo_jsonc_roundtrip() {
+    let (e, home) = connect_env();
+    let conf = home.join(".config/opencode");
+    fs::create_dir_all(&conf).unwrap();
+    let jsonc = "{\n  // my settings\n  \"theme\": \"dark\", /* keep */\n}\n";
+    fs::write(conf.join("opencode.jsonc"), jsonc).unwrap();
+    fs::write(conf.join("AGENTS.md"), "# My rules\r\nBe brief.").unwrap();
+    connect(&e, &home, &["opencode", "--model", "m"]).success();
+    let during = fs::read_to_string(conf.join("opencode.jsonc")).unwrap();
+    assert!(
+        during.contains("// my settings") && during.contains("\"torsion\""),
+        "{during}"
+    );
+    assert!(!conf.join("opencode.json").exists());
+    connect(&e, &home, &["opencode", "--undo"]).success();
+    assert_eq!(
+        fs::read_to_string(conf.join("opencode.jsonc")).unwrap(),
+        jsonc
+    );
+    assert_eq!(
+        fs::read(conf.join("AGENTS.md")).unwrap(),
+        b"# My rules\r\nBe brief."
+    );
+}
+
+#[test]
+fn connect_twice_says_already_connected() {
+    let (e, home) = connect_env();
+    connect(&e, &home, &["opencode", "--model", "m"]).success();
+    let a = connect(&e, &home, &["opencode", "--model", "m"]).success();
+    assert!(stdout(&a).contains("already connected"), "{}", stdout(&a));
+}
+
+#[test]
+fn connect_conflict_exits_1_and_names_force() {
+    let (e, home) = connect_env();
+    let agents = home.join(".config/opencode/agents");
+    fs::create_dir_all(&agents).unwrap();
+    fs::write(agents.join("torsion-coder.md"), "mine\n").unwrap();
+    connect(&e, &home, &["opencode", "--model", "m"])
+        .failure()
+        .code(1)
+        .stderr(
+            predicate::str::contains("torsion-coder.md").and(predicate::str::contains("--force")),
+        );
+    assert_eq!(
+        fs::read_to_string(agents.join("torsion-coder.md")).unwrap(),
+        "mine\n"
+    );
+    connect(&e, &home, &["opencode", "--model", "m", "--force"]).success();
+    connect(&e, &home, &["opencode", "--undo"]).success();
+    assert_eq!(
+        fs::read_to_string(agents.join("torsion-coder.md")).unwrap(),
+        "mine\n"
+    );
+}
+
+#[test]
+fn connect_without_a_model_says_what_to_do() {
+    let (e, home) = connect_env();
+    connect(&e, &home, &["opencode"])
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("torsion pull").and(predicate::str::contains("--model")));
+    assert!(!home.join(".config").exists());
+}
+
+#[test]
+fn connect_status_lists_opencode() {
+    let (e, home) = connect_env();
+    let before = stdout(&connect(&e, &home, &["--status"]).success());
+    assert!(
+        before.contains("opencode") && before.contains("not connected"),
+        "{before}"
+    );
+    connect(
+        &e,
+        &home,
+        &["opencode", "--model", "qwen35-9b:q4_k_m", "--port", "1"],
+    )
+    .success();
+    let after = stdout(&connect(&e, &home, &["--status"]).success());
+    let row = after
+        .lines()
+        .find(|l| l.starts_with("opencode"))
+        .unwrap_or_else(|| panic!("{after}"));
+    for cell in ["user", "qwen35-9b:q4_k_m", "32768", "down"] {
+        assert!(row.contains(cell), "{cell} not in {row}");
+    }
+    assert!(row.split_whitespace().any(|c| c == "1"), "{row}");
+}
+
+#[test]
+fn connect_uses_serve_config_defaults() {
+    let (e, home) = connect_env();
+    e.cmd()
+        .args(["config", "set", "serve.port", "8123"])
+        .assert()
+        .success();
+    e.cmd()
+        .args(["config", "set", "serve.ctx", "80K"])
+        .assert()
+        .success();
+    e.cmd()
+        .args(["config", "set", "serve.kv", "kv8"])
+        .assert()
+        .success();
+    e.cmd()
+        .args(["config", "get", "serve.kv"])
+        .assert()
+        .success()
+        .stdout("kv8\n");
+    e.cmd()
+        .args(["config", "set", "serve.kv", "kv3"])
+        .assert()
+        .failure();
+    connect(&e, &home, &["opencode", "--model", "m"]).success();
+    let json = fs::read_to_string(home.join(".config/opencode/opencode.json")).unwrap();
+    assert!(json.contains("127.0.0.1:8123/v1"), "{json}");
+    assert!(json.contains("\"context\": 81920"), "{json}");
+}
+
+#[test]
+fn connect_project_scope_writes_into_the_current_dir() {
+    let (e, home) = connect_env();
+    let proj = e.empty_dir("my proj");
+    e.cmd()
+        .env("TORSION_AGENT_HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .current_dir(&proj)
+        .args(["connect", "opencode", "--model", "m", "--project"])
+        .assert()
+        .success();
+    assert!(proj.join("opencode.json").is_file());
+    assert!(proj.join(".opencode/agents/torsion-coder.md").is_file());
+    assert!(!home.join(".config").exists());
+    e.cmd()
+        .env("TORSION_AGENT_HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .current_dir(&proj)
+        .args(["connect", "opencode", "--undo", "--project"])
+        .assert()
+        .success();
+    assert!(!proj.join("opencode.json").exists());
+}
+
+#[test]
+fn undo_when_not_connected_exits_1() {
+    let (e, home) = connect_env();
+    connect(&e, &home, &["opencode", "--undo"])
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("opencode is not connected"));
+}
+
+#[test]
+fn connect_follows_xdg_config_home() {
+    let (e, home) = connect_env();
+    let xdg = e.empty_dir("xdg cfg");
+    e.cmd()
+        .env("TORSION_AGENT_HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args(["connect", "opencode", "--model", "m"])
+        .assert()
+        .success();
+    assert!(xdg.join("opencode/opencode.json").is_file());
+    assert!(xdg.join("opencode/agents/torsion-coder.md").is_file());
+    assert!(!home.join(".config").exists());
+}
+
+#[test]
+fn connect_refuses_a_context_too_small_for_the_coder() {
+    let (e, home) = connect_env();
+    connect(&e, &home, &["opencode", "--model", "m", "--ctx", "0"])
+        .failure()
+        .stderr(predicate::str::contains("too small"));
+    assert!(!home.join(".config").exists());
+}
+
+#[test]
+fn connect_claude_code_writes_three_files_and_undo_restores() {
+    let (e, home) = connect_env();
+    let a = connect(
+        &e,
+        &home,
+        &["claude-code", "--model", "qwen35-9b:q4_k_m", "--yes"],
+    )
+    .success();
+    let (out, err) = (stdout(&a), stderr(&a));
+    let claude = home.join(".claude");
+    for f in ["settings.json", "agents/torsion-coder.md", "CLAUDE.md"] {
+        assert!(claude.join(f).is_file(), "{f} missing");
+    }
+    assert_eq!(out.matches('✓').count(), 3, "{out}");
+    assert!(out.contains("torsion connect claude-code --undo"), "{out}");
+    assert!(out.contains("pass through to Anthropic unchanged"), "{out}");
+    assert!(err.contains("settings sync"), "{err}");
+    let settings: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(claude.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(
+        settings,
+        serde_json::json!({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8090",
+                                   "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "32768"}})
+    );
+    let agent = fs::read_to_string(claude.join("agents/torsion-coder.md")).unwrap();
+    assert!(agent.contains("\nmodel: \"qwen35-9b:q4_k_m\"\n"), "{agent}");
+    connect(&e, &home, &["claude-code", "--undo"]).success();
+    for f in ["settings.json", "agents/torsion-coder.md", "CLAUDE.md"] {
+        assert!(!claude.join(f).exists(), "{f} still there");
+    }
+}
+
+#[test]
+fn connect_claude_code_keeps_existing_settings() {
+    let (e, home) = connect_env();
+    let claude = home.join(".claude");
+    fs::create_dir_all(&claude).unwrap();
+    let mine = "{\n  \"env\": {\n    \"MY_VAR\": \"1\"\n  },\n  \"permissions\": {\"allow\": [\"Bash(ls:*)\"]},\n  \
+                \"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"echo hi\"}]}]}\n}\n";
+    fs::write(claude.join("settings.json"), mine).unwrap();
+    fs::write(claude.join("CLAUDE.md"), "# Mine\r\nBe brief.").unwrap();
+    connect(&e, &home, &["claude-code", "--model", "m", "--yes"]).success();
+    let during: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(claude.join("settings.json")).unwrap()).unwrap();
+    let before: serde_json::Value = serde_json::from_str(mine).unwrap();
+    assert_eq!(during["env"]["MY_VAR"], "1");
+    assert_eq!(during["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8090");
+    assert_eq!(during["permissions"], before["permissions"]);
+    assert_eq!(during["hooks"], before["hooks"]);
+    assert_eq!(during["env"].as_object().unwrap().len(), 3);
+    connect(&e, &home, &["claude-code", "--undo"]).success();
+    assert_eq!(
+        fs::read_to_string(claude.join("settings.json")).unwrap(),
+        mine
+    );
+    assert_eq!(
+        fs::read(claude.join("CLAUDE.md")).unwrap(),
+        b"# Mine\r\nBe brief."
+    );
+}
+
+#[test]
+fn connect_claude_code_refuses_a_foreign_base_url() {
+    let (e, home) = connect_env();
+    let claude = home.join(".claude");
+    fs::create_dir_all(&claude).unwrap();
+    let mine = r#"{"env": {"ANTHROPIC_BASE_URL": "https://llm.corp.example"}}"#;
+    fs::write(claude.join("settings.json"), mine).unwrap();
+    connect(&e, &home, &["claude-code", "--model", "m", "--yes"])
+        .failure()
+        .code(1)
+        .stderr(
+            predicate::str::contains("--force")
+                .and(predicate::str::contains("connect.anthropic_upstream"))
+                .and(predicate::str::contains("ANTHROPIC_BASE_URL")),
+        );
+    assert_eq!(
+        fs::read_to_string(claude.join("settings.json")).unwrap(),
+        mine
+    );
+    assert!(!claude.join("agents").exists());
+}
+
+#[test]
+fn connect_claude_code_without_a_terminal_needs_yes() {
+    let (e, home) = connect_env();
+    connect(&e, &home, &["claude-code", "--model", "m"])
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("settings sync").and(predicate::str::contains("--yes")));
+    assert!(!home.join(".claude").exists());
+}
+
+#[test]
+fn accept_feature_loss_skips_the_question() {
+    let (e, home) = connect_env();
+    e.cmd()
+        .args(["config", "set", "connect.accept_feature_loss", "true"])
+        .assert()
+        .success();
+    let a = connect(&e, &home, &["claude-code", "--model", "m"]).success();
+    let err = stderr(&a);
+    assert!(err.contains("settings sync"), "{err}");
+    assert!(!err.contains("Continue without them?"), "{err}");
+    assert!(home.join(".claude/settings.json").is_file());
+}
+
+#[test]
+fn connect_claude_code_follows_claude_config_dir() {
+    let (e, home) = connect_env();
+    let dir = e.empty_dir("claude cfg");
+    e.cmd()
+        .env("TORSION_AGENT_HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("CLAUDE_CONFIG_DIR", &dir)
+        .args(["connect", "claude-code", "--model", "m", "--yes"])
+        .assert()
+        .success();
+    assert!(dir.join("settings.json").is_file());
+    assert!(dir.join("agents/torsion-coder.md").is_file());
+    assert!(dir.join("CLAUDE.md").is_file());
+    assert!(!home.join(".claude").exists());
+}
+
+#[test]
+fn status_lists_both_agents() {
+    let (e, home) = connect_env();
+    let before = stdout(&connect(&e, &home, &["--status"]).success());
+    for agent in ["opencode", "claude-code"] {
+        let row = before
+            .lines()
+            .find(|l| l.starts_with(agent))
+            .unwrap_or_else(|| panic!("{before}"));
+        assert!(row.contains("not connected"), "{row}");
+    }
+    connect(
+        &e,
+        &home,
+        &["claude-code", "--model", "m", "--yes", "--port", "1"],
+    )
+    .success();
+    let after = stdout(&connect(&e, &home, &["--status"]).success());
+    let row = after
+        .lines()
+        .find(|l| l.starts_with("claude-code"))
+        .unwrap_or_else(|| panic!("{after}"));
+    assert!(row.contains("user") && row.contains(" m "), "{row}");
+    assert!(
+        after
+            .lines()
+            .any(|l| l.starts_with("opencode") && l.contains("not connected")),
+        "{after}"
+    );
+}
+
+#[test]
+fn serve_reads_a_context_with_a_suffix() {
+    let e = Env::new();
+    e.cmd()
+        .args(["serve", "--ctx", "80Q", "--port", "1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("invalid context length"));
+}
+
+#[test]
+fn connect_claude_code_reconnect_omits_restart_hint() {
+    let (e, home) = connect_env();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let first = stdout(
+        &connect(
+            &e,
+            &home,
+            &["claude-code", "--model", "m1", "--port", &port, "--yes"],
+        )
+        .success(),
+    );
+    assert!(
+        first.contains("restart torsion serve so it starts forwarding"),
+        "{first}"
+    );
+    let second = stdout(
+        &connect(
+            &e,
+            &home,
+            &["claude-code", "--model", "m2", "--port", &port, "--yes"],
+        )
+        .success(),
+    );
+    assert!(
+        !second.contains("restart torsion serve"),
+        "reconnect should not ask to restart serve: {second}"
+    );
+    drop(listener);
+}
+
+#[test]
+fn usage_table_and_json() {
+    let e = Env::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let lines = [
+        serde_json::json!({
+            "ts": now - 60,
+            "agent": "claude-code",
+            "model": "qwen35-9b:q4_k_m",
+            "served": "local",
+            "input": 10_000,
+            "cache_read": 50_000,
+            "cache_write": 0,
+            "output": 4_200
+        }),
+        serde_json::json!({
+            "ts": now - 30,
+            "agent": "claude-code",
+            "model": "claude-opus-5-5",
+            "served": "upstream",
+            "input": 500,
+            "cache_read": 20_000,
+            "cache_write": 1_500,
+            "output": 800
+        }),
+        serde_json::json!({
+            "ts": now - 20,
+            "agent": "claude-code",
+            "model": "claude-sonnet-5-5",
+            "served": "upstream",
+            "input": 100,
+            "cache_read": 1_000,
+            "cache_write": 200,
+            "output": 50
+        }),
+        serde_json::json!({
+            "ts": now - 10,
+            "agent": "opencode",
+            "model": "qwen35-9b:q4_k_m",
+            "served": "local",
+            "input": 3_000,
+            "cache_read": 1_000,
+            "cache_write": 0,
+            "output": 900
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    fs::create_dir_all(&e.home).unwrap();
+    fs::write(e.home.join("usage.jsonl"), format!("{lines}\n")).unwrap();
+
+    let out = stdout(&e.cmd().args(["usage", "--since", "1h"]).assert().success());
+    let header = out.lines().next().unwrap();
+    for col in [
+        "AGENT",
+        "LOCAL OUT",
+        "LOCAL IN",
+        "LOCAL CACHED",
+        "FRONTIER OUT",
+        "FRONTIER IN",
+        "FRONTIER CACHED",
+    ] {
+        assert!(header.contains(col), "missing {col} in {header}");
+    }
+    let cc_row = out
+        .lines()
+        .find(|l| l.starts_with("claude-code"))
+        .unwrap_or_else(|| panic!("{out}"));
+    let cc_cells: Vec<&str> = cc_row.split_whitespace().collect();
+    assert_eq!(
+        cc_cells,
+        [
+            "claude-code",
+            "4,200",
+            "10,000",
+            "50,000",
+            "850",
+            "2,300",
+            "21,000"
+        ]
+    );
+    let oc_row = out
+        .lines()
+        .find(|l| l.starts_with("opencode"))
+        .unwrap_or_else(|| panic!("{out}"));
+    let oc_cells: Vec<&str> = oc_row.split_whitespace().collect();
+    assert_eq!(
+        oc_cells,
+        ["opencode", "900", "3,000", "1,000", "-", "-", "-"]
+    );
+
+    let raw_json = stdout(
+        &e.cmd()
+            .args(["usage", "--since", "1h", "--json"])
+            .assert()
+            .success(),
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+    let arr = parsed.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["agent"], "claude-code");
+    assert_eq!(arr[0]["local"]["output"], 4_200);
+    assert_eq!(arr[0]["frontier"]["output"], 850);
+    assert_eq!(arr[0]["frontier"]["input"], 600);
+    assert_eq!(arr[0]["frontier"]["cache_write"], 1_700);
+    assert_eq!(arr[0]["frontier"]["cache_read"], 21_000);
+    assert_eq!(arr[1]["agent"], "opencode");
+    assert!(arr[1]["frontier"].is_null());
+
+    let by_model = stdout(&e.cmd().args(["usage", "--models"]).assert().success());
+    assert!(by_model.lines().next().unwrap().contains("MODEL"));
+    assert_eq!(by_model.lines().count(), 5); // header + 3 claude-code models + 1 opencode model
+    assert!(by_model.contains("claude-opus-5-5"));
+    assert!(by_model.contains("claude-sonnet-5-5"));
+}
+
+#[test]
+fn connect_opencode_sends_the_agent_header() {
+    let (e, home) = connect_env();
+    connect(&e, &home, &["opencode", "--model", "m"]).success();
+    let path = home.join(".config/opencode/opencode.json");
+    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        v["provider"]["torsion"]["options"]["headers"],
+        serde_json::json!({"X-Torsion-Agent": "opencode"})
+    );
+    connect(&e, &home, &["opencode", "--undo"]).success();
+    assert!(!path.exists());
+}
+
+#[test]
+fn usage_with_no_log_says_so() {
+    let e = Env::new();
+    let out = stdout(&e.cmd().args(["usage"]).assert().success());
+    assert_eq!(out.trim(), "no usage recorded");
+    let since_out = stdout(&e.cmd().args(["usage", "--since", "7d"]).assert().success());
+    assert_eq!(since_out.trim(), "no usage recorded in the last 7d");
+    let json_out = stdout(&e.cmd().args(["usage", "--json"]).assert().success());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json_out).unwrap(),
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn usage_rejects_a_bad_since() {
+    let e = Env::new();
+    e.cmd()
+        .args(["usage", "--since", "7y"])
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(predicate::str::contains("s, m, h, d or w"));
+}
+
+#[test]
+fn connect_codex_writes_provider_agent_and_block_preserving_comments() {
+    let (e, home) = connect_env();
+    let codex = home.join(".codex");
+    fs::create_dir_all(&codex).unwrap();
+    let mine = "# Personal Codex config\nmodel = \"gpt-5.2-codex\" # keep this comment\n\n[features]\nmulti_agent = true\n\n[mcp_servers.docs]\ncommand = \"npx\"\n";
+    fs::write(codex.join("config.toml"), mine).unwrap();
+    fs::write(codex.join("AGENTS.md"), "# Mine\nKeep diffs small.\n").unwrap();
+
+    let a = connect(&e, &home, &["codex", "--model", "qwen35-9b:q4_k_m"]).success();
+    let out = stdout(&a);
+    assert_eq!(out.matches('✓').count(), 3, "{out}");
+    assert!(out.contains("torsion connect codex --undo"), "{out}");
+    assert!(
+        out.contains("https://chatgpt.com/backend-api/codex"),
+        "{out}"
+    );
+
+    let cfg_text = fs::read_to_string(codex.join("config.toml")).unwrap();
+    assert!(cfg_text.contains("# Personal Codex config"), "{cfg_text}");
+    assert!(cfg_text.contains("# keep this comment"), "{cfg_text}");
+    let parsed: toml::Value = toml::from_str(&cfg_text).unwrap();
+    assert_eq!(parsed["model"].as_str(), Some("gpt-5.2-codex"));
+    assert_eq!(parsed["model_provider"].as_str(), Some("torsion"));
+    assert_eq!(parsed["features"]["multi_agent"].as_bool(), Some(true));
+    assert_eq!(
+        parsed["mcp_servers"]["docs"]["command"].as_str(),
+        Some("npx")
+    );
+    let prov = &parsed["model_providers"]["torsion"];
+    assert_eq!(prov["name"].as_str(), Some("Torsion"));
+    assert_eq!(
+        prov["base_url"].as_str(),
+        Some("http://127.0.0.1:8090/codex")
+    );
+    assert_eq!(prov["wire_api"].as_str(), Some("responses"));
+    assert_eq!(prov["requires_openai_auth"].as_bool(), Some(true));
+    assert_eq!(prov["supports_websockets"].as_bool(), Some(false));
+
+    let agent_text = fs::read_to_string(codex.join("agents/torsion-coder.toml")).unwrap();
+    let agent: toml::Value = toml::from_str(&agent_text).unwrap();
+    assert_eq!(agent["name"].as_str(), Some("torsion-coder"));
+    assert_eq!(agent["model"].as_str(), Some("qwen35-9b:q4_k_m"));
+    assert!(
+        agent["developer_instructions"]
+            .as_str()
+            .unwrap()
+            .contains("torsion-coder")
+    );
+
+    let agents_md = fs::read_to_string(codex.join("AGENTS.md")).unwrap();
+    assert!(
+        agents_md.contains("# Mine\nKeep diffs small."),
+        "{agents_md}"
+    );
+    assert!(
+        agents_md.contains("<!-- torsion-connect:begin codex -->")
+            && agents_md.contains("<!-- torsion-connect:end codex -->"),
+        "{agents_md}"
+    );
+}
+
+#[test]
+fn connect_codex_undo_is_byte_identical() {
+    // 1. Pre-existing config.toml (with CRLF and comments) + AGENTS.md.
+    let (e, home) = connect_env();
+    let codex = home.join(".codex");
+    fs::create_dir_all(&codex).unwrap();
+    let orig_cfg = b"# Mine\r\nmodel_provider = \"openai\"\r\n\r\n[features]\r\nx = 1\r\n";
+    let orig_md = b"# Notes\r\nBe careful.";
+    fs::write(codex.join("config.toml"), orig_cfg).unwrap();
+    fs::write(codex.join("AGENTS.md"), orig_md).unwrap();
+
+    connect(&e, &home, &["codex", "--model", "m"]).success();
+    connect(&e, &home, &["codex", "--undo"]).success();
+    assert_eq!(fs::read(codex.join("config.toml")).unwrap(), orig_cfg);
+    assert_eq!(fs::read(codex.join("AGENTS.md")).unwrap(), orig_md);
+    assert!(!codex.join("agents/torsion-coder.toml").exists());
+
+    // 2. Clean home where no files existed before connect.
+    let (e2, home2) = connect_env();
+    let codex2 = home2.join(".codex");
+    connect(&e2, &home2, &["codex", "--model", "m"]).success();
+    assert!(codex2.join("config.toml").is_file());
+    assert!(codex2.join("agents/torsion-coder.toml").is_file());
+    assert!(codex2.join("AGENTS.md").is_file());
+    connect(&e2, &home2, &["codex", "--undo"]).success();
+    assert!(!codex2.join("config.toml").exists());
+    assert!(!codex2.join("agents/torsion-coder.toml").exists());
+    assert!(!codex2.join("AGENTS.md").exists());
+}
+
+#[test]
+fn connect_codex_refuses_foreign_model_provider_naming_codex_upstream() {
+    let (e, home) = connect_env();
+    let codex = home.join(".codex");
+    fs::create_dir_all(&codex).unwrap();
+    let mine = "model_provider = \"corp-gateway\"\n\n[model_providers.corp-gateway]\nbase_url = \"https://llm.corp.example/v1\"\n";
+    fs::write(codex.join("config.toml"), mine).unwrap();
+
+    connect(&e, &home, &["codex", "--model", "m"])
+        .failure()
+        .code(1)
+        .stderr(
+            predicate::str::contains("--force")
+                .and(predicate::str::contains("connect.codex_upstream"))
+                .and(predicate::str::contains("model_provider")),
+        );
+    assert_eq!(fs::read_to_string(codex.join("config.toml")).unwrap(), mine);
+    assert!(!codex.join("agents").exists());
+
+    // --force overwrites, and --undo restores byte-identically.
+    connect(&e, &home, &["codex", "--model", "m", "--force"]).success();
+    let after: toml::Value =
+        toml::from_str(&fs::read_to_string(codex.join("config.toml")).unwrap()).unwrap();
+    assert_eq!(after["model_provider"].as_str(), Some("torsion"));
+    connect(&e, &home, &["codex", "--undo"]).success();
+    assert_eq!(fs::read_to_string(codex.join("config.toml")).unwrap(), mine);
+}
+
+#[test]
+fn connect_codex_api_key_flag_selects_openai_api_upstream() {
+    let (e, home) = connect_env();
+    let a = connect(&e, &home, &["codex", "--model", "m", "--api-key"]).success();
+    let out = stdout(&a);
+    assert!(out.contains("https://api.openai.com/v1"), "{out}");
+
+    // Manifest records the OpenAI API upstream so `torsion serve` selects it automatically.
+    let manifest: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(e.home.join("connect/codex/manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        manifest["meta"]["upstream"].as_str(),
+        Some("https://api.openai.com/v1")
+    );
+
+    // CODEX_HOME override is also respected.
+    let (e2, home2) = connect_env();
+    let custom = e2.empty_dir("codex cfg");
+    e2.cmd()
+        .env("TORSION_AGENT_HOME", &home2)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("CODEX_HOME", &custom)
+        .args(["connect", "codex", "--model", "m", "--api-key"])
+        .assert()
+        .success();
+    assert!(custom.join("config.toml").is_file());
+    assert!(custom.join("agents/torsion-coder.toml").is_file());
+    assert!(custom.join("AGENTS.md").is_file());
+    assert!(!home2.join(".codex").exists());
+}
+
+#[test]
+fn connect_codex_project_writes_project_agent_and_agents_md() {
+    let (e, home) = connect_env();
+    let proj = e.empty_dir("my repo");
+    e.cmd()
+        .current_dir(&proj)
+        .env("TORSION_AGENT_HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .args(["connect", "codex", "--model", "m", "--project"])
+        .assert()
+        .success();
+
+    // User-level config.toml holds model_providers.torsion (Codex ignores model_provider in project config).
+    assert!(home.join(".codex/config.toml").is_file());
+    assert!(!proj.join(".codex/config.toml").exists());
+    // Agent and AGENTS.md are project-local.
+    assert!(proj.join(".codex/agents/torsion-coder.toml").is_file());
+    assert!(proj.join("AGENTS.md").is_file());
+    assert!(!home.join(".codex/agents/torsion-coder.toml").exists());
+    assert!(!home.join(".codex/AGENTS.md").exists());
+
+    // Undo restores everything cleanly.
+    e.cmd()
+        .current_dir(&proj)
+        .env("TORSION_AGENT_HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .args(["connect", "codex", "--project", "--undo"])
+        .assert()
+        .success();
+    assert!(!home.join(".codex/config.toml").exists());
+    assert!(!proj.join(".codex/agents/torsion-coder.toml").exists());
+    assert!(!proj.join("AGENTS.md").exists());
+}
+
+#[test]
+fn connect_status_lists_codex_alongside_claude_code_and_opencode() {
+    let (e, home) = connect_env();
+    let before = stdout(&connect(&e, &home, &["--status"]).success());
+    for agent in ["opencode", "claude-code", "codex"] {
+        let row = before
+            .lines()
+            .find(|l| l.starts_with(agent))
+            .unwrap_or_else(|| panic!("{before}"));
+        assert!(row.contains("not connected"), "{row}");
+    }
+    connect(&e, &home, &["codex", "--model", "m", "--port", "1"]).success();
+    let after = stdout(&connect(&e, &home, &["--status"]).success());
+    let row = after
+        .lines()
+        .find(|l| l.starts_with("codex"))
+        .unwrap_or_else(|| panic!("{after}"));
+    assert!(row.contains("user") && row.contains(" m "), "{row}");
+    assert!(
+        after
+            .lines()
+            .any(|l| l.starts_with("claude-code") && l.contains("not connected")),
+        "{after}"
+    );
+    assert!(
+        after
+            .lines()
+            .any(|l| l.starts_with("opencode") && l.contains("not connected")),
+        "{after}"
+    );
+}
+
+#[test]
+fn usage_reports_codex_local_and_frontier_rows() {
+    let e = Env::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let lines = [
+        serde_json::json!({
+            "ts": now - 60, "agent": "codex", "model": "gpt-5.2-codex",
+            "served": "upstream", "input": 350, "cache_read": 650, "cache_write": 0, "output": 90
+        }),
+        serde_json::json!({
+            "ts": now - 30, "agent": "codex", "model": "qwen35-9b:q4_k_m",
+            "served": "local", "input": 400, "cache_read": 1200, "cache_write": 0, "output": 500
+        }),
+    ];
+    let log: String = lines.iter().map(|v| format!("{v}\n")).collect();
+    fs::create_dir_all(&e.home).unwrap();
+    fs::write(e.home.join("usage.jsonl"), log).unwrap();
+
+    let table = stdout(&e.cmd().args(["usage", "--since", "1h"]).assert().success());
+    let row = table
+        .lines()
+        .find(|l| l.starts_with("codex"))
+        .unwrap_or_else(|| panic!("{table}"));
+    assert!(row.contains("500") && row.contains("90"), "{row}");
+
+    let json_out = stdout(
+        &e.cmd()
+            .args(["usage", "--since", "1h", "--models", "--json"])
+            .assert()
+            .success(),
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    let arr = parsed.as_array().unwrap();
+    assert_eq!(arr.len(), 2, "{parsed}");
+    assert!(
+        arr.iter().any(|r| r["agent"] == "codex"
+            && r["model"] == "gpt-5.2-codex"
+            && r["frontier"]["output"] == 90
+            && r["frontier"]["input"] == 350
+            && r["frontier"]["cache_read"] == 650),
+        "{parsed}"
+    );
+    assert!(
+        arr.iter().any(|r| r["agent"] == "codex"
+            && r["model"] == "qwen35-9b:q4_k_m"
+            && r["local"]["output"] == 500),
+        "{parsed}"
+    );
+}

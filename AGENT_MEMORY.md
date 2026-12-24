@@ -30,9 +30,9 @@
 ## 2. Current Status Snapshot (2026-12-24)
 
 - **State:** M3 is built, reviewed and GPU-tested on the author's RTX 4060 PC on `feat/m3-qwen4exp-engine-v2`, with `main`
-  merged in. Waiting for the author: the M3 gate decision (64/64 greedy tokens is not met, see Track B) and the M3 PR.
+  merged in. Waiting for the author: the M3 gate decision (64/64 greedy tokens is not met, see Track B) and review of PR #13.
   The Agent Connect live gates (C1–C4) are still open.
-- **Open PRs:** none (keep empty when handing off).
+- **Open PRs:** #13, M3 (`feat/m3-qwen4exp-engine-v2` into `main`): waiting for the author's review and gate decision.
 - **Active unmerged branches on `origin`:**
   - `feat/m3-qwen4exp-engine-v2` — **the M3 to continue from.** Tasks 1–10, review fixes, `main` merged in.
   - `feat/m3-qwen4exp-engine` (HEAD `15f4b57`) — the earlier cloud build of Tasks 6–9, superseded by `-v2`. On the
@@ -97,7 +97,7 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | **M1** | Hardware detection, catalog, recommend, pull, GGUF parser + hardening | Done | PR #1, PR #2 (`main`) |
 | **M2** | Engine ABI, `qwen35/cuda` port, `torsion-server` OpenAI API | Done | PR #2 (`main`) |
 | **M2.5 (on M3 branch)** | Exact prompt-reading speedups for `qwen35` (`docs/plans/2026-12-16-prompt-reading.md`) | Done (unmerged) | `feat/m3-qwen4exp-engine-v2` |
-| **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Done and GPU-tested; gate decision and PR open** | `feat/m3-qwen4exp-engine-v2` |
+| **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Done and GPU-tested; gate decision open** | PR #13 (`feat/m3-qwen4exp-engine-v2`) |
 | **M4** | SSD tier + 2-layer lookahead | Not started | — |
 | **M5** | Hybrid CPU expert compute (AVX-512/AVX2) + autotuner | Not started | — |
 | **M6** | Speculative decoding, prefix cache, `k8v4` tiered KV on `qwen4exp`, perf push → **v1.0** | Not started | — |
@@ -139,3 +139,4 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
     `/v1/messages`, `/v1/responses` and `/v1/chat/completions`. At `--ctx 262144` the planner loads 65536 tokens.
     The runtime suite's `decode_speed_close_to_qck` is borderline with desktop apps on the GPU: it failed once, then
     passed alone at 141.8 tok/s against a floor of 141.6. The merge changed no engine or runtime code.
+  - Opened PR #13 for M3.

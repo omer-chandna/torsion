@@ -31,9 +31,8 @@ Python 3 bench scripts, Nsight Compute 2025.1.1 for per-kernel timing.
   extend the `mmq_short` / `mmq_long` ranges, they do not add tunables. Every value in a tunable's range must be
   bit-identical (an autotuner may pick any).
 - Environment: `source .superpowers/sdd/2026-12-14-m2-qwen35-engine/env.sh` (CMake, Ninja, `TORSION_CUDA_PATH`,
-  `TORSION_QWEN35_GGUF`); llama.cpp at `C:\Users\OmerC\kernel-sanders\third_party\llama.cpp\build\bin` with
-  `C:\Users\OmerC\kernel-sanders\.conda-cuda\Library\bin` on PATH; `ncu.exe` at
-  `C:\Users\OmerC\kernel-sanders\.conda-ncu\Library\nsight-compute\2025.1.1\target\windows-desktop-win7-x64\ncu.exe`.
+  `TORSION_QWEN35_GGUF`); llama.cpp at `<llama.cpp>/build/bin` with the CUDA runtime's `bin` folder on
+  PATH; `ncu.exe` from Nsight Compute 2025.1.1.
 - Checks before every commit: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
   the same with `--features cuda`, `cargo test --workspace`. GPU suites per CONTRIBUTING.md
   (`--ignored --test-threads=1`) for any task touching native code.

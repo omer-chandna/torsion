@@ -6,6 +6,7 @@
 #include "qwen4exp_hybrid.cuh"
 
 #include "cpu/expert_pool.h"
+#include "host_reads.h"
 
 #include <cuda_runtime.h>
 
@@ -13,12 +14,14 @@
 #include <cstdint>
 #include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
 
 constexpr int kLfuAgeDefault = 1024;    // lookups between LFU counter halvings (0 = no aging)
 constexpr std::chrono::seconds kHostWait{5};            // for the GPU, before the call fails
+constexpr std::chrono::seconds kReadLimit{10};          // for any queued read to end, before the call fails
 
 struct Bufs {
     float *R, *xn, *y, *inj, *g, *cur, *qkvz, *ba, *conv, *o, *blk;
@@ -79,6 +82,7 @@ struct Hybrid {
 struct Q4Engine {
     Model m;
     torsion_host_io io{};
+    torsion::HostReads reads;  // through the queue of `io`
     int dev = 0;
     int max_seq = 0;
     int tc = 0;        // buffer columns: max(pf_cols, kMaxCols)
@@ -95,6 +99,7 @@ struct Q4Engine {
     PinnedRows embd;
     uint8_t* h_rows = nullptr;           // pinned [tc][kRowBytes]
     uint8_t* h_ple_raw = nullptr;        // pinned [tc][kPleHeads][ple_row_bytes]
+    std::vector<std::pair<size_t, size_t>> ple_repeats;  // rows of h_ple_raw to fill from an earlier one: (to, from)
     int* h_ids = nullptr;                // pinned [tc][8]
     int* h_idx = nullptr;                // pinned [tc * 8 * 2]
     const uint8_t** h_wave_ptrs = nullptr;  // pinned [n_layers * kNExp]

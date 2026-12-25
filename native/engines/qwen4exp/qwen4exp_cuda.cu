@@ -23,8 +23,8 @@
 // Memory: dense trunk weights in VRAM (one allocation), expert VRAM slot cache (LFU with aging, or full preload),
 // chunked RAM expert tier (pinned memory, then ordinary memory), token_embd (Q5_K, 1408 B per row) in pinned host
 // memory with one row copied per token, an fp16 KV cache and fp16 raw + pooled QSA indexer caches for the ten attention
-// layers, f32 GDN states, and a 9-token PLE conv history. Everything is read through torsion_host_io::read_at from the
-// shards placement->files names; the model is never mapped.
+// layers, f32 GDN states, and a 9-token PLE conv history. Everything is read through torsion_host_io from the shards
+// placement->files names, a pass's n-gram rows through its queue and the rest with read_at; the model is never mapped.
 //
 // This file and the headers of its folder are one translation unit: qwen4exp_model.cuh (GGUF headers, model
 // description), qwen4exp_experts.cuh (the experts' memory), qwen4exp_engine.cuh (the engine's state),
@@ -409,6 +409,7 @@ Q4Engine* E(torsion_engine* e) { return reinterpret_cast<Q4Engine*>(e); }
 
 void destroy_engine(Q4Engine* e) {
     if (!e) return;
+    e->reads.cancel();
     cudaSetDevice(e->dev);
     if (e->stuck || (e->stream && !wait_idle(e->stream)) || (e->copy_stream && !wait_idle(e->copy_stream))) {
         std::fprintf(stderr, "qwen4exp: the GPU does not finish its work; its memory is not freed\n");
@@ -1034,6 +1035,45 @@ ak_status launch_moe_hybrid(const Q4Engine& e, const Layer& L, const HybridPass&
     return AK_OK;
 }
 
+// §3.6: Asks the host for the 16 n-gram rows of each token, shard 2's, once per row. The rows of an earlier pass have
+// left h_ple_raw: they were uploaded ahead of a layer the host has since heard from.
+ak_status submit_ple_rows(Q4Engine& e, const int32_t* tokens, int T, int pos0) {
+    auto tok_at = [&](int rank) -> int32_t {
+        if (rank < 0) return -1;
+        if (rank < pos0) return e.seq_tokens[static_cast<size_t>(rank)];
+        return tokens[rank - pos0];
+    };
+    e.ple_repeats.clear();
+    std::unordered_map<int32_t, size_t> seen;
+    seen.reserve(static_cast<size_t>(T) * kPleHeads);
+    const uint64_t rb = e.m.ple_row_bytes;
+    for (int c = 0; c < T; ++c) {
+        const int rank = pos0 + c;
+        int32_t rows[kPleHeads];
+        torsion::ple_rows_for(e.m.cfg.ple, tok_at(rank), tok_at(rank - 1), tok_at(rank - 2), rows);
+        for (int h = 0; h < kPleHeads; ++h) {
+            const size_t to = static_cast<size_t>(c) * kPleHeads + h;
+            const auto [it, first] = seen.emplace(rows[h], to);
+            if (!first) {
+                e.ple_repeats.emplace_back(to, it->second);
+                continue;
+            }
+            const uint64_t row = static_cast<uint64_t>(rows[h]);
+            TRY(e.reads.submit(e.m.ple_file, e.m.ple_offset + row * rb, rb, e.h_ple_raw + to * rb, row));
+        }
+    }
+    return AK_OK;
+}
+
+// Waits for the rows and queues their copy to the GPU.
+ak_status upload_ple_rows(Q4Engine& e, int T) {
+    TRY(e.reads.finish());
+    const uint64_t rb = e.m.ple_row_bytes;
+    for (const auto& [to, from] : e.ple_repeats) std::memcpy(e.h_ple_raw + to * rb, e.h_ple_raw + from * rb, rb);
+    return ck(cudaMemcpyAsync(e.b.ple_raw, e.h_ple_raw, static_cast<size_t>(T) * kPleHeads * rb, cudaMemcpyHostToDevice,
+                              e.stream));
+}
+
 // §3.6: Per-layer n-gram embedding injection before layer 1's hc_attn mix.
 ak_status ple_block(const Q4Engine& e, int T) {
     const Bufs& b = e.b;
@@ -1090,35 +1130,9 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out) {
     const uint64_t erb = e.m.embd_row_bytes;
     for (int c = 0; c < T; ++c) std::memcpy(e.h_rows + static_cast<size_t>(c) * erb, e.embd.row(tokens[c]), erb);
     TRY(ck(cudaMemcpyAsync(b.rows, e.h_rows, static_cast<size_t>(T) * erb, cudaMemcpyHostToDevice, s)));
-    // §3.6: gather 16 PLE n-gram rows per token from shard 2 through host I/O (deduped within this chunk). Before the
-    // launches, so that no kernel waits for them.
-    {
-        auto tok_at = [&](int rank) -> int32_t {
-            if (rank < 0) return -1;
-            if (rank < pos0) return e.seq_tokens[static_cast<size_t>(rank)];
-            return tokens[rank - pos0];
-        };
-        std::unordered_map<int32_t, const uint8_t*> seen;
-        seen.reserve(static_cast<size_t>(T) * kPleHeads);
-        const uint64_t rb = e.m.ple_row_bytes;
-        for (int c = 0; c < T; ++c) {
-            const int rank = pos0 + c;
-            int32_t rows[kPleHeads];
-            torsion::ple_rows_for(e.m.cfg.ple, tok_at(rank), tok_at(rank - 1), tok_at(rank - 2), rows);
-            for (int h = 0; h < kPleHeads; ++h) {
-                uint8_t* dst = e.h_ple_raw + (static_cast<size_t>(c) * kPleHeads + h) * rb;
-                auto it = seen.find(rows[h]);
-                if (it != seen.end()) {
-                    std::memcpy(dst, it->second, rb);
-                } else {
-                    TRY(read_at(e.io, e.m.ple_file, e.m.ple_offset + static_cast<uint64_t>(rows[h]) * rb, rb, dst));
-                    seen.emplace(rows[h], dst);
-                }
-            }
-        }
-        TRY(ck(cudaMemcpyAsync(b.ple_raw, e.h_ple_raw, static_cast<size_t>(T) * kPleHeads * rb, cudaMemcpyHostToDevice,
-                               s)));
-    }
+    // Before the launches, so that no kernel waits for them.
+    TRY(submit_ple_rows(e, tokens, T, pos0));
+    TRY(upload_ple_rows(e, T));
     if (e.m.embd_code == akd::kQtQ5_K) {
         k_embed<akd::kQtQ5_K><<<T, 256, 0, s>>>(b.rows, erb, b.R);
     } else {
@@ -1312,7 +1326,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
                            torsion_model_info* info) {
     std::array<int32_t, kTCount> t{};
     TRY(read_tunables(tunables, &t));
-    if (!io || !io->read_at) {
+    if (!io || !io->read_at || !io->submit || !io->poll || !io->cancel) {
         return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: create needs the host I/O (it reads the model through it)");
     }
     if (!placement || placement->n_files < 1) {
@@ -1339,6 +1353,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     std::unique_ptr<Q4Engine, void (*)(Q4Engine*)> e(new Q4Engine(), destroy_engine);
     e->m = pl->m;
     e->io = *io;
+    e->reads.open(*io, kReadLimit);
     e->dev = dev;
     e->max_seq = max_seq;
     e->pf_cols = t[kTPfCols];

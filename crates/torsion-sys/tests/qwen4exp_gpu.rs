@@ -333,7 +333,7 @@ fn pinned_sha(name: &str) -> String {
 }
 
 /// A [`HostIo`] over the shards that fails or delays the Nth expert-sized read (64 KiB or more: an
-/// expert matrix, never a PLE row) once armed.
+/// expert matrix) once armed. The n-gram rows go through the queue and have faults of their own.
 #[cfg(feature = "cuda")]
 struct FailingIo {
     inner: ShardIo,
@@ -341,6 +341,19 @@ struct FailingIo {
     countdown: AtomicI64,
     /// 0: the read fails. Otherwise it succeeds after this many milliseconds.
     delay_ms: AtomicU64,
+    queue: Mutex<QueueFaults>,
+}
+
+#[cfg(feature = "cuda")]
+#[derive(Default)]
+struct QueueFaults {
+    /// The request after so many others reads past the end of its file, and fails.
+    fail_after: Option<usize>,
+    /// From the next request on, no completion comes for so long, then until `quiet_until`.
+    delay: Option<Duration>,
+    quiet_until: Option<Instant>,
+    accepted: usize,
+    reported: usize,
 }
 
 #[cfg(feature = "cuda")]
@@ -351,6 +364,7 @@ impl FailingIo {
             armed: AtomicBool::new(false),
             countdown: AtomicI64::new(0),
             delay_ms: AtomicU64::new(0),
+            queue: Mutex::default(),
         })
     }
 
@@ -366,6 +380,25 @@ impl FailingIo {
 
     fn disarm(&self) {
         self.armed.store(false, Ordering::SeqCst);
+    }
+
+    /// The queue's `nth` request from now on fails, and all completions come `delay` late.
+    fn arm_queue(&self, nth: Option<usize>, delay: Duration) {
+        let mut q = self.queue.lock().unwrap();
+        q.fail_after = nth.map(|n| n - 1);
+        q.delay = Some(delay);
+    }
+
+    /// Whether the armed request has come.
+    fn queue_fault_met(&self) -> bool {
+        let q = self.queue.lock().unwrap();
+        q.fail_after.is_none() && q.delay.is_none()
+    }
+
+    /// Requests whose completion the engine has not taken.
+    fn outstanding(&self) -> usize {
+        let q = self.queue.lock().unwrap();
+        q.accepted - q.reported
     }
 }
 
@@ -384,16 +417,37 @@ impl HostIo for FailingIo {
         self.inner.read_at(file, offset, dst)
     }
 
-    unsafe fn submit(&self, r: Request) -> std::io::Result<()> {
+    unsafe fn submit(&self, mut r: Request) -> std::io::Result<()> {
+        let mut q = self.queue.lock().unwrap();
+        if let Some(delay) = q.delay.take() {
+            q.quiet_until = Some(Instant::now() + delay);
+        }
+        q.fail_after = match q.fail_after {
+            Some(0) => {
+                r.offset = 1 << 50;
+                None
+            }
+            n => n.map(|n| n - 1),
+        };
         // SAFETY: the caller keeps the same contract.
-        unsafe { self.inner.submit(r) }
+        unsafe { self.inner.submit(r) }?;
+        q.accepted += 1;
+        Ok(())
     }
 
     fn poll(&self, out: &mut Vec<Completion>, max: usize, wait: Duration) -> usize {
-        self.inner.poll(out, max, wait)
+        let quiet = self.queue.lock().unwrap().quiet_until;
+        if let Some(left) = quiet.and_then(|t| t.checked_duration_since(Instant::now())) {
+            std::thread::sleep(wait.min(left));
+            return 0;
+        }
+        let n = self.inner.poll(out, max, wait);
+        self.queue.lock().unwrap().reported += n;
+        n
     }
 
     fn cancel(&self) {
+        self.queue.lock().unwrap().quiet_until = None;
         self.inner.cancel();
     }
 }
@@ -1151,6 +1205,82 @@ fn qwen4exp_failed_read_keeps_the_expert_cache_consistent() {
         .forward(&[task.greedy_tokens[0]], task.prompt_tokens.len())
         .expect("forward after recovery");
     assert_eq!(next[0], task.greedy_tokens[1]);
+}
+
+/// The n-gram rows of a pass are read through the host's queue. A read that fails ends the call at
+/// once and leaves nothing behind; one that is slow only delays it.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_failed_row_read_ends_the_call() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let task = load_reference()
+        .into_iter()
+        .find(|t| t.name == "implement")
+        .expect("implement");
+    let want = pinned_sha("implement");
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(0));
+    pl.vram_expert_bytes = 256 * LARGEST_EXPERT;
+    let io = FailingIo::open(&pl.files);
+    let mut eng = desc
+        .create_with(
+            &pl.files[0],
+            MAX_SEQ,
+            &tunables(&desc, &[]),
+            Some(&pl),
+            Some(io.clone()),
+        )
+        .expect("create");
+    let end = task.prompt_tokens.len();
+    let check = |err: EngineError, took: Duration, what: &str| {
+        assert!(io.queue_fault_met(), "{what}: the read was never asked for");
+        assert_eq!(err.status, Status::Io, "{what}: {err:?}");
+        assert!(err.message.contains("reading"), "{what}: {}", err.message);
+        assert!(took < Duration::from_secs(2), "{what}: took {took:?}");
+        assert_eq!(io.outstanding(), 0, "{what}");
+    };
+
+    let late = Duration::from_millis(500);
+    for (nth, delay) in [(1, Duration::ZERO), (1000, Duration::ZERO), (1000, late)] {
+        // 1. In a wide pass.
+        let what = format!("prefill, row {nth}, {delay:?} late");
+        io.arm_queue(Some(nth), delay);
+        let t0 = Instant::now();
+        let err = eng
+            .prefill(&task.prompt_tokens, 0, &[], false)
+            .expect_err("the failed row fails the prefill");
+        check(err, t0.elapsed(), &what);
+        let sha = prefill_sha(&mut eng, &task.prompt_tokens);
+        assert_eq!(sha, want, "after {what}");
+
+        // 2. In a decode step.
+        let nth = nth.min(9);
+        let what = format!("forward, row {nth}, {delay:?} late");
+        io.arm_queue(Some(nth), delay);
+        let t0 = Instant::now();
+        let err = eng
+            .forward(&task.greedy_tokens[..1], end)
+            .expect_err("the failed row fails the forward");
+        check(err, t0.elapsed(), &what);
+        let sha = prefill_sha(&mut eng, &task.prompt_tokens);
+        assert_eq!(sha, want, "after {what}");
+    }
+
+    // 3. Rows later than the 1 s that the GPU waits for the host: the step takes as long.
+    let late = Duration::from_millis(1500);
+    io.arm_queue(None, late);
+    let t0 = Instant::now();
+    let next = eng
+        .forward(&task.greedy_tokens[..1], end)
+        .expect("slow rows");
+    assert!(io.queue_fault_met() && t0.elapsed() >= late);
+    assert_eq!(next[0], task.greedy_tokens[1]);
+    let next = eng
+        .forward(&task.greedy_tokens[1..2], end + 1)
+        .expect("the step after");
+    assert_eq!(next[0], task.greedy_tokens[2]);
+    assert_eq!(io.outstanding(), 0);
 }
 
 /// The logits after prefilling `seq` up to its last token's column, `start` being the committed end.

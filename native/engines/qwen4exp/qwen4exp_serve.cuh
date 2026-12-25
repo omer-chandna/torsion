@@ -296,7 +296,8 @@ ak_status serve(Q4Engine& e, HybridPass& hp, int lead) {
 }
 
 // One prefill or forward call. However it ends, the pool's workers go to sleep. If it fails, every queued wait is
-// released and both streams run empty first, so that the next call finds the buffers unused.
+// released, the reads under way are ended and both streams run empty first, so that the next call finds the buffers
+// unused.
 class Call {
 public:
     explicit Call(Q4Engine& engine) : e(engine) { e.hy.call = e.hy.last_layer + 1; }
@@ -315,6 +316,7 @@ private:
     // Sets no error message: the caller has the one that matters.
     void abandon() {
         if (e.hy.h) hand_store(e.hy.h->aborted, e.hy.pass);
+        e.reads.cancel();
         if (!wait_idle(e.stream) || !wait_idle(e.copy_stream)) {
             e.stuck = true;
             return;

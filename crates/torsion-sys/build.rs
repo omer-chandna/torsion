@@ -162,7 +162,10 @@ fn main() {
     match (target_os.as_str(), target_env.as_str()) {
         (_, "msvc") => {}
         ("macos", _) | ("ios", _) => println!("cargo:rustc-link-lib=c++"),
-        _ => println!("cargo:rustc-link-lib=stdc++"),
+        _ => {
+            println!("cargo:rustc-link-lib=stdc++");
+            println!("cargo:rustc-link-lib=m");
+        }
     }
 
     println!("cargo:rerun-if-changed=../../native");

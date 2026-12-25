@@ -179,7 +179,7 @@ pub enum Status {
 }
 
 impl Status {
-    fn from_raw(raw: i32) -> Self {
+    pub(crate) fn from_raw(raw: i32) -> Self {
         match raw {
             1 => Self::Invalid,
             2 => Self::Oom,

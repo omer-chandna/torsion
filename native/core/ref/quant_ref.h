@@ -6,7 +6,8 @@
 // formulas are ports of llama.cpp b13259's vecdotq.cuh with the FMAs its -use_fast_math build emits, and the lane
 // partition, lane accumulation and xor-shuffle reduction are the kernels'. Type codes: native/cuda/qtypes.h.
 //
-// Not part of the plugin build; native/tools/qgemv_bitcheck compiles it in.
+// Part of the static library, as the oracle of the CPU expert kernels' tests (native/cpu), but not of the plugin;
+// native/tools/qgemv_bitcheck compiles it in.
 
 #include <cstdint>
 

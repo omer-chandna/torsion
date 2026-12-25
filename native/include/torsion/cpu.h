@@ -1,0 +1,33 @@
+#ifndef TORSION_CPU_H
+#define TORSION_CPU_H
+
+#include <stdint.h>
+
+#include "torsion/engine.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Entry points for testing the CPU expert kernels (native/cpu). Engines call the kernels directly. */
+
+/* The fastest instruction set the kernels can use on this CPU under this OS: 0 scalar, 1 AVX2 (with FMA3 and F16C),
+ * 2 AVX-512 (F, BW, DQ, VL, CD, VNNI). */
+int32_t torsion_cpu_best_isa(void);
+
+/* y[r] = row r of w times the activations, for r in [0, rows), on the calling thread.
+ *   isa   as above, or -1 for the scalar reference (akd::ref::qgemv_ll_dot, equal to the GPU bit for bit);
+ *         TORSION_ERR_UNSUPPORTED if this CPU lacks it.
+ *   code  weight format, a kQt* code of native/cuda/qtypes.h: 0 Q8_0, 1 Q4_K, 2 Q6_K, 3 Q5_K, 4 IQ4_XS.
+ *   w     rows * k weights in GGUF block layout, any alignment.
+ *   xq    k activations in [-127, 127]; xd: k / 32 scales, one per 32 activations.
+ *   k     a positive multiple of 256.
+ * TORSION_ERR_INVALID for a null pointer or an isa, code, rows or k out of range. */
+torsion_status torsion_cpu_gemv(int32_t isa, int32_t code, const uint8_t *w, const int8_t *xq, const float *xd,
+                                float *y, int32_t rows, int32_t k);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

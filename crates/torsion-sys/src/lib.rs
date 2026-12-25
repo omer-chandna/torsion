@@ -1,5 +1,6 @@
 //! Raw bindings to the Torsion native library (C ABI).
 
+pub mod cpu;
 pub mod engine;
 pub mod io;
 pub mod plugin;

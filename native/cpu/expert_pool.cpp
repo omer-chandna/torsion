@@ -34,7 +34,6 @@
 
 #include "core/error.h"
 #include "cpu/expert_kernels.h"
-#include "cuda/qtypes.h"
 #include "torsion/cpu.h"
 
 #if defined(_M_X64) || defined(__x86_64__)

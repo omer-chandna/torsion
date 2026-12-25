@@ -85,14 +85,15 @@ constexpr size_t kLoadChunk = 32ull << 20;    // pinned staging for loading dens
 // ------------------------------------------------------------------------------------------------
 
 enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads, kTPromoteMax, kTRamMargin,
-       kTRamAvailable, kTCount };
+       kTRamAvailable, kTRefuseVram, kTCount };
 
 // pf_cols 1 runs a prefill one column per pass, as token-by-token forward does (tests compare the two bitwise).
 // pin_limit_mib is a test hook: the RAM tier behaves as if the driver refused pinned memory past that many MiB
 // (0 = no limit), so that a refusal can be tested on any machine.
 // ram_margin_mib is the RAM the RAM tier leaves available when it is allocated, whatever the placement allows. The host
 // sets it to the margin it planned with. ram_available_mib is a test hook: that many MiB were available before the RAM
-// tier was allocated (0 = ask the system).
+// tier was allocated (0 = ask the system). refuse_vram is one too: after the n-th VRAM allocation of create (1 the
+// weights, 2 the buffers, 3 the experts) the host memory counts as used up, and create fails.
 // expert_compute says where passes of up to kMaxCols columns compute experts missing in VRAM: 0 on the GPU, after
 // copying them; 1 on the CPU; 2 on the CPU, along with a pseudo-random half of the uses found in VRAM (a test hook).
 // cpu_threads 0 is one per physical core, at most kCpuThreadsDefault. promote_max bounds the experts such a pass copies
@@ -111,6 +112,7 @@ const torsion_tunable kTunables[kTCount] = {
     {"promote_max", 0, 0, 256, kPromoteMaxDefault, nullptr},
     {"ram_margin_mib", 0, 0, 1 << 20, kRamMarginMibDefault, nullptr},
     {"ram_available_mib", 0, 0, 1 << 20, 0, nullptr},
+    {"refuse_vram", 0, 0, 3, 0, nullptr},
 };
 
 torsion_status read_tunables(const int32_t* in, std::array<int32_t, kTCount>* out) {
@@ -1245,9 +1247,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     TRY(ck(cudaEventCreateWithFlags(&e->ev_ids, cudaEventDisableTiming)));
     TRY(check_fast_math(e->stream));
     // Weights: Mats point into the blob (describe fills their offsets directly into e->m).
-    void* q = nullptr;
-    TRY(alloc_vram(pl->wp.bytes, &q));
-    e->wblob = static_cast<uint8_t*>(q);
+    TRY(alloc_vram(pl->wp.bytes, &e->wblob, t[kTRefuseVram] == 1));
     WeightPlan wp;
     TRY(describe(pl->h, &e->m, &wp));
     TRY(load_weights(e.get(), wp));
@@ -1270,14 +1270,14 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     }
     // Buffers, caches, states.
     const uint64_t bb = buffer_bytes(e->m, e->tc, max_seq);
-    TRY(alloc_vram(bb, &q));
-    e->arena = static_cast<char*>(q);
+    TRY(alloc_vram(bb, &e->arena, t[kTRefuseVram] == 2));
     Arena a{e->arena, 0};
     carve(a, e->m, e->tc, max_seq, &e->b, &e->m.layers);
     TRY(ck(cudaMemsetAsync(e->b.best, 0, sizeof(unsigned long long) * kMaxCols, e->stream)));
     // Pinned host memory + expert tiers.
     TRY(load_embd(e.get()));
     e->eset = expert_set_bytes(e->m);
+    void* q = nullptr;
     TRY(pin(static_cast<uint64_t>(e->tc) * e->m.embd_row_bytes, "embedding rows", &q));
     e->h_rows = static_cast<uint8_t*>(q);
     TRY(pin(static_cast<uint64_t>(e->tc) * kPleHeads * e->m.ple_row_bytes, "PLE rows", &q));
@@ -1290,7 +1290,8 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     e->h_wave_ptrs = static_cast<const uint8_t**>(q);
     TRY(pin(sizeof(const uint8_t*) * kMaxGroups * kMaxPairs, "expert pair tables", &q));
     e->h_pair_ptrs = static_cast<const uint8_t**>(q);
-    TRY(init_experts(e->ex, e->m, e->io, placement, e->eset, e->copy_stream, free_b, total_b));
+    TRY(init_experts(e->ex, e->m, e->io, placement, e->eset, e->copy_stream, free_b, total_b,
+                     t[kTRefuseVram] == 3));
     e->vram = pl->total + e->ex.vram_bytes;
     if (t[kTExpertCompute] != 0 && !e->ex.full_preload) {  // a full preload misses nothing
         TRY(pin(sizeof(Handoff), "the experts' handoff", &q));

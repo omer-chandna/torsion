@@ -27,8 +27,8 @@ constexpr uint64_t kRamChunkMax = 256ull << 20;  // the RAM tier is allocated in
 // engine take about 2 MiB (measured); the rest is for the host, whose needs differ, and its other threads.
 constexpr uint64_t kHostReserve = 512ull << 20;
 
-ak_status check_reserve() {
-    if (torsion::can_commit(kHostReserve)) return AK_OK;
+ak_status check_reserve(bool refuse = false) {
+    if (!refuse && torsion::can_commit(kHostReserve)) return AK_OK;
     return torsion_fail(TORSION_ERR_OOM, "qwen4exp: the system has less than %.0f MiB of memory left for this process",
                         kHostReserve / kMiB);
 }
@@ -50,10 +50,12 @@ ak_status pin(uint64_t bytes, const char* what, void** out) {
     return AK_OK;
 }
 
-// VRAM. Windows backs it with host memory.
-ak_status alloc_vram(uint64_t bytes, void** out) {
-    TRY(ck(cudaMalloc(out, bytes)));
-    return check_reserve();
+// VRAM. Windows backs it with host memory, so the reserve is checked again. `owner` is the field that release() or
+// destroy_engine frees: it has the memory also when the check fails. `refuse` makes it fail (test hook).
+template <class T>
+ak_status alloc_vram(uint64_t bytes, T** owner, bool refuse) {
+    TRY(ck(cudaMalloc(owner, bytes)));
+    return check_reserve(refuse);
 }
 
 ak_status read_at(const torsion_host_io& io, int file, uint64_t off, uint64_t len, void* dst) {
@@ -329,7 +331,7 @@ void stage_ram(ExpertManager& ex, size_t key, uint64_t bytes, int fi) {
 // Initializes the VRAM slot cache (or full VRAM preload) and the staging ring. The RAM tier is left to load_ram_tier:
 // until then its experts read as misses of the file tier.
 ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io& io, const torsion_placement* pl,
-                       uint64_t eset, cudaStream_t copy_stream, size_t free_b, size_t total_b) {
+                       uint64_t eset, cudaStream_t copy_stream, size_t free_b, size_t total_b, bool refuse_vram) {
     const int NL = m.cfg.n_layers;
     const size_t total_ex = static_cast<size_t>(NL) * kNExp;
     ex.home_tier.assign(total_ex, TORSION_TIER_FILE);
@@ -431,11 +433,10 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
                                 ex.vram_bytes / kMiB, usable_vram / kMiB);
         }
     }
-    void* q = nullptr;
-    TRY(alloc_vram(ex.vram_bytes, &q));
-    ex.vram_blob = static_cast<uint8_t*>(q);
+    TRY(alloc_vram(ex.vram_bytes, &ex.vram_blob, refuse_vram));
 
     // 3. Allocate the pinned staging ring + timing events.
+    void* q = nullptr;
     for (int i = 0; i < kFileStage; ++i) {
         TRY(pin(eset, "expert staging", &q));
         ex.h_fstage[i] = static_cast<uint8_t*>(q);

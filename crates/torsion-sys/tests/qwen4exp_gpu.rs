@@ -779,6 +779,71 @@ fn qwen4exp_ram_shortage_demotes_to_the_file_tier() {
     }
 }
 
+/// Free VRAM of the engine's GPU in bytes, of all processes.
+#[cfg(feature = "cuda")]
+fn free_vram() -> u64 {
+    let gpu = torsion_hw::detect().gpus.into_iter().next().expect("a GPU");
+    gpu.vram_free_bytes.expect("the driver tells the free VRAM")
+}
+
+/// `free_vram` after an engine was dropped: the driver's figure lags behind a little.
+#[cfg(feature = "cuda")]
+fn free_vram_after_drop() -> u64 {
+    std::thread::sleep(Duration::from_secs(1));
+    free_vram()
+}
+
+/// VRAM in MiB missing of the `before` bytes that were free, once the driver's figure has settled.
+/// Less than 128 MiB may be other programs' and count as 0: an engine's allocations are far larger.
+#[cfg(feature = "cuda")]
+fn vram_missing(before: u64) -> u64 {
+    let end = Instant::now() + Duration::from_secs(3);
+    loop {
+        let missing = before.saturating_sub(free_vram()) >> 20;
+        if missing < 128 {
+            return 0;
+        }
+        if Instant::now() >= end {
+            return missing;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A create that fails for want of host memory right after one of its VRAM allocations frees it: a
+/// server tries again in the same process, on the next request.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_failed_create_frees_its_vram() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tasks = load_reference();
+    let task = tasks.iter().find(|t| t.name == "implement").unwrap();
+    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(1 << 30));
+    // The first engine also creates the CUDA context, which stays.
+    let eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+    let vram = eng.info().vram_bytes;
+    drop(eng);
+    let mut kept = Vec::new();
+    for nth in 1..=3 {
+        let before = free_vram_after_drop();
+        let Err(e) = try_create(&desc, MAX_SEQ, &[("refuse_vram", nth)], &pl) else {
+            panic!("create succeeds without host memory");
+        };
+        assert_eq!(e.status, Status::Oom, "{e}");
+        assert!(e.message.contains("left for this process"), "{e}");
+        kept.push(vram_missing(before));
+    }
+    assert_eq!(kept, [0, 0, 0], "MiB of VRAM kept by the failed creates");
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+    assert_eq!(eng.info().vram_bytes, vram);
+    assert_eq!(
+        prefill_sha(&mut eng, &task.prompt_tokens),
+        pinned_sha("implement")
+    );
+}
+
 /// Windows' limit on what this process may commit, and what it has committed.
 #[cfg(all(windows, feature = "cuda"))]
 mod commit {
@@ -829,28 +894,39 @@ mod commit {
         c.sizes[6] as u64
     }
 
-    /// For the rest of this process's life.
-    pub fn limit(bytes: u64) {
-        const PROCESS_MEMORY: u32 = 0x100;
-        const EXTENDED_LIMIT_INFORMATION: i32 = 9;
-        let limits = JobLimits {
-            flags: PROCESS_MEMORY,
-            process_memory: bytes as usize,
-            ..Default::default()
-        };
-        // SAFETY: JOBOBJECT_EXTENDED_LIMIT_INFORMATION, with its size; the job is never closed.
-        unsafe {
-            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            assert!(!job.is_null());
-            assert!(
+    /// The job this process is in from now on.
+    pub struct Job(*mut c_void);
+
+    impl Job {
+        pub fn enter() -> Self {
+            // SAFETY: a new job of this process alone, never closed.
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                assert!(!job.is_null());
+                assert!(AssignProcessToJobObject(job, GetCurrentProcess()) != 0);
+                Self(job)
+            }
+        }
+
+        /// What this process may commit in all; `None` = as much as the system gives.
+        pub fn limit(&self, bytes: Option<u64>) {
+            const PROCESS_MEMORY: u32 = 0x100;
+            const EXTENDED_LIMIT_INFORMATION: i32 = 9;
+            let limits = JobLimits {
+                flags: bytes.map_or(0, |_| PROCESS_MEMORY),
+                process_memory: bytes.unwrap_or(0) as usize,
+                ..Default::default()
+            };
+            // SAFETY: JOBOBJECT_EXTENDED_LIMIT_INFORMATION, with its size.
+            let ok = unsafe {
                 SetInformationJobObject(
-                    job,
+                    self.0,
                     EXTENDED_LIMIT_INFORMATION,
                     (&raw const limits).cast(),
                     size_of::<JobLimits>() as u32,
-                ) != 0
-            );
-            assert!(AssignProcessToJobObject(job, GetCurrentProcess()) != 0);
+                )
+            };
+            assert!(ok != 0);
         }
     }
 }
@@ -941,13 +1017,23 @@ fn commit_limited_child() {
     let eng = create_with_placement(&desc, MAX_SEQ, &[], &no_tier);
     let needs = commit::used();
     drop(eng);
-    commit::limit(needs + room);
+    let free = free_vram_after_drop();
+    let job = commit::Job::enter();
+    job.limit(Some(needs + room));
 
     let mut eng = match try_create(&desc, MAX_SEQ, &[], &pl) {
         Ok(eng) => eng,
         Err(e) => {
             assert!(room < 256 << 20, "create: {e}");
             assert_eq!(e.status, Status::Oom, "{e}");
+            // The shortage passes: the same process can load the model.
+            job.limit(None);
+            assert_eq!(vram_missing(free), 0, "MiB of VRAM kept after: {e}");
+            let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+            assert_eq!(
+                prefill_sha(&mut eng, &task.prompt_tokens),
+                pinned_sha("implement")
+            );
             println!("child done: {e}");
             return;
         }

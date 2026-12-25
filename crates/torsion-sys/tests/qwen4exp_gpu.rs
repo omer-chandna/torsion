@@ -1082,7 +1082,7 @@ fn qwen4exp_prefill_is_bit_identical_across_tunables() {
         .prompt_tokens;
 
     // Placement is proven bit-identical in qwen4exp_placement_does_not_change_bits; use the fast
-    // file-tier placement here so creating 21 engine instances stays quick. Its 16-slot cache runs
+    // file-tier placement here so creating 23 engine instances stays quick. Its 16-slot cache runs
     // the multi-wave path (more experts per layer than slots), which must equal the planned
     // placement's pinned logits too.
     let baseline = {
@@ -1091,7 +1091,9 @@ fn qwen4exp_prefill_is_bit_identical_across_tunables() {
     };
     assert_eq!(baseline, pinned_sha("implement"), "multi-wave fallback");
 
-    for pf_cols in [64, 130, 1000, 2048] {
+    // Up to 16 columns the experts run in groups; 16 columns choose more experts than the 16 slots
+    // hold, so their groups take several waves too.
+    for pf_cols in [7, 16, 64, 130, 1000, 2048] {
         let mut eng = create(&desc, MAX_SEQ, &[("pf_cols", pf_cols)]);
         assert_eq!(
             prefill_sha(&mut eng, prompt),

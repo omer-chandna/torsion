@@ -116,7 +116,7 @@ impl DirectFile {
     }
 
     #[cfg(test)]
-    fn fail_next_direct_reads(&self, n: usize) {
+    pub(crate) fn fail_next_direct_reads(&self, n: usize) {
         // Treat the handle as direct even if the open already fell back, so the
         // injected error always reaches the fallback path.
         self.direct.store(true, Ordering::SeqCst);

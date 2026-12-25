@@ -12,7 +12,7 @@
 - **Specs:**
   - Main engine design: `docs/specs/2026-12-12-torsion-design.md`
   - Agent connect design: `docs/specs/2026-12-16-agent-connect-design.md`
-  - Qwen4Exp model facts (on `feat/m3-qwen4exp-engine-v2`): `docs/specs/2026-12-18-qwen4exp-facts.md`
+  - Qwen4Exp model facts: `docs/specs/2026-12-18-qwen4exp-facts.md`
 - **Workflow (`CONTRIBUTING.md`):**
   - Branch from `main` with prefix `feat/`, `fix/`, `docs/`, or `perf/`.
   - Conventional commits, one concern per commit, **no AI co-author trailers**.
@@ -29,15 +29,12 @@
 
 ## 2. Current Status Snapshot (2026-12-25)
 
-- **State:** M3 is built, reviewed and GPU-tested on the author's RTX 4060 PC on `feat/m3-qwen4exp-engine-v2`, with `main`
-  merged in. Its gate is met as changed on 2026-12-25 (see Track B). Waiting for the author: review and merge of PR #13.
-  The Agent Connect live gates (C1–C4) are still open.
-- **Open PRs:** #13, M3 (`feat/m3-qwen4exp-engine-v2` into `main`): waiting for the author's review and merge.
-- **Active unmerged branches on `origin`:**
-  - `feat/m3-qwen4exp-engine-v2` — **the M3 to continue from.** Tasks 1–10, review fixes, `main` merged in.
-  - `feat/m3-qwen4exp-engine` (HEAD `15f4b57`) — the earlier cloud build of Tasks 6–9, superseded by `-v2`. On the
-    author's PC its default placement runs out of pinned memory; its arithmetic is no closer to llama.cpp in any
-    systematic way (`docs/perf/2026-12-18-qwen4exp.md`, "Distance from llama.cpp in logits"). Do not build on it.
+- **State:** M3 is merged into `main` (PR #13, 2026-12-25). M5 and M4 are being built, M5 first, on
+  `feat/m5-qwen4exp-decode-speed`: design `docs/specs/2026-12-25-hybrid-experts-design.md`, plan
+  `docs/plans/2026-12-25-m5-m4-hybrid-experts.md`. The Agent Connect live gates (C1–C4) are still open.
+- **Open PRs:** none.
+- **Superseded branch on `origin`:** `feat/m3-qwen4exp-engine` (HEAD `15f4b57`), an earlier cloud build of M3's Tasks
+  6–9. Do not build on it.
 
 ---
 
@@ -96,10 +93,10 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | **M0** | Cargo workspace + CMake native lib + 3-OS CI | Done | PR #1 (`main`) |
 | **M1** | Hardware detection, catalog, recommend, pull, GGUF parser + hardening | Done | PR #1, PR #2 (`main`) |
 | **M2** | Engine ABI, `qwen35/cuda` port, `torsion-server` OpenAI API | Done | PR #2 (`main`) |
-| **M2.5 (on M3 branch)** | Exact prompt-reading speedups for `qwen35` (`docs/plans/2026-12-16-prompt-reading.md`) | Done (unmerged) | `feat/m3-qwen4exp-engine-v2` |
-| **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Done, gate met as changed (unmerged)** | PR #13 (`feat/m3-qwen4exp-engine-v2`) |
-| **M4** | SSD tier + 2-layer lookahead | Not started | — |
-| **M5** | Hybrid CPU expert compute (AVX-512/AVX2) + autotuner | Not started | — |
+| **M2.5 (on M3 branch)** | Exact prompt-reading speedups for `qwen35` (`docs/plans/2026-12-16-prompt-reading.md`) | Done | PR #13 (`main`) |
+| **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Done, gate met as changed** | PR #13 (`main`) |
+| **M4** | SSD tier + 2-layer lookahead (after M5) | Planned | `feat/m5-qwen4exp-decode-speed` |
+| **M5** | Hybrid CPU expert compute (AVX-512/AVX2) + autotuner | In progress | `feat/m5-qwen4exp-decode-speed` |
 | **M6** | Speculative decoding, prefix cache, `k8v4` tiered KV on `qwen4exp`, perf push → **v1.0** | Not started | — |
 | **M7 / M8** | Metal backend (Apple Silicon) / Optimized CPU-only engine | Not started | — |
 

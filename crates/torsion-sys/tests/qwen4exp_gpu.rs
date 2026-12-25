@@ -918,11 +918,10 @@ fn commit_limited_child() {
         prefill_sha(&mut eng, &task.prompt_tokens),
         pinned_sha("implement")
     );
-    let mut pos = task.prompt_tokens.len();
-    for next in task.greedy_tokens.windows(2).take(16) {
+    let steps = task.greedy_tokens.windows(2).take(16);
+    for (pos, next) in (task.prompt_tokens.len()..).zip(steps) {
         let got = eng.forward(&next[..1], pos).expect("forward");
         assert_eq!(got[0], next[1], "at {pos}");
-        pos += 1;
     }
     let st = eng.expert_stats().expect("expert_stats");
     let got = st.ram_pinned_bytes + st.ram_pageable_bytes;

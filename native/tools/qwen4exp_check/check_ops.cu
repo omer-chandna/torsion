@@ -18,6 +18,7 @@
 #include "cpu/expert_kernels.h"
 #include "torsion/cpu.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -659,6 +660,140 @@ static void check_expert_act(std::mt19937& rng) {
     check_expert_swiglu("special values", sg, su);
 }
 
+// rows x K random weights: random bytes with finite scales of a model's size.
+static std::vector<uint8_t> random_quant(int code, int rows, int K, std::mt19937& rng) {
+    const size_t bb = akd::qt_block_bytes(code);
+    std::vector<uint8_t> buf(static_cast<size_t>(rows) * akd::qt_bytes(code, static_cast<size_t>(K)));
+    std::uniform_int_distribution<int> byte(0, 255);
+    for (auto& b : buf) b = static_cast<uint8_t>(byte(rng));
+    for (size_t blk = 0; blk < buf.size() / bb; ++blk) {
+        const __half d = __float2half(std::ldexp(1.f + byte(rng) / 256.f, -9 - byte(rng) % 5));
+        std::memcpy(&buf[blk * bb + (code == akd::kQtQ6_K ? 208 : 0)], &d, 2);
+        if (code == akd::kQtQ5_K || code == akd::kQtQ4_K) {
+            const __half dm = __float2half(std::ldexp(1.f + byte(rng) / 256.f, -11 - byte(rng) % 5));
+            std::memcpy(&buf[blk * bb + 2], &dm, 2);
+        }
+    }
+    return buf;
+}
+
+// The grouped expert kernels against the per-expert ones, bitwise: T columns of 8 random experts out of 16 (columns
+// share experts), all of format `code`, a third of the pairs null. A null pair's outputs must keep what they held.
+template <int code>
+static void check_expert_group(const char* name, std::mt19937& rng) {
+    const int n_pool = 16;
+    const size_t g_sz = akd::qt_bytes(code, R::kD) * q4x::kFf, d_sz = akd::qt_bytes(code, q4x::kFf) * R::kD;
+    const size_t ou = (g_sz + 255) / 256 * 256, od = 2 * ou, stride = od + (d_sz + 255) / 256 * 256;
+    std::vector<uint8_t> pool(n_pool * stride);
+    for (int x = 0; x < n_pool; ++x) {
+        const std::vector<uint8_t> g = random_quant(code, q4x::kFf, R::kD, rng);
+        const std::vector<uint8_t> u = random_quant(code, q4x::kFf, R::kD, rng);
+        const std::vector<uint8_t> d = random_quant(code, R::kD, q4x::kFf, rng);
+        std::memcpy(&pool[x * stride], g.data(), g_sz);
+        std::memcpy(&pool[x * stride + ou], u.data(), g_sz);
+        std::memcpy(&pool[x * stride + od], d.data(), d_sz);
+    }
+    uint8_t* dpool = to_dev(pool);
+    std::vector<const uint8_t*> bases;
+    for (int x = 0; x < n_pool; ++x) bases.push_back(dpool + x * stride);
+    const uint8_t** dbases = to_dev(bases);
+    for (const int T : {1, 2, 7, 16}) {
+        const int P = T * R::kNUsed;
+        const std::vector<float> cur = randn(static_cast<size_t>(T) * R::kD, rng);
+        float *dcur = to_dev(cur), *dcd = dev_n<float>(cur.size() / 32);
+        int8_t* dcq = dev_n<int8_t>(cur.size());
+        q4x::k_quant<<<static_cast<unsigned>((cur.size() + 255) / 256), 256>>>(dcur, dcq, dcd, cur.size());
+
+        // Every column's 8 experts are distinct, as the router's are. Pair 0 is null and pair 1 is not.
+        std::vector<int> expert(P);
+        std::vector<const uint8_t*> ptrs(P);
+        for (int c = 0; c < T; ++c) {
+            std::vector<int> ids(n_pool);
+            for (int x = 0; x < n_pool; ++x) ids[x] = x;
+            std::shuffle(ids.begin(), ids.end(), rng);
+            for (int k = 0; k < R::kNUsed; ++k) {
+                const int p = c * R::kNUsed + k;
+                const bool null = p == 0 || (p != 1 && rng() % 3 == 0);
+                expert[p] = null ? -1 : ids[k];
+                ptrs[p] = null ? nullptr : bases[ids[k]];
+            }
+        }
+
+        // Per expert, as moe_block runs a prompt chunk. The intermediate columns are kept per pair as well.
+        const size_t nf = static_cast<size_t>(P) * q4x::kFf, ny = static_cast<size_t>(P) * R::kD;
+        std::vector<uint32_t> want_g(nf, 0xffffffffu), want_u(nf, 0xffffffffu), want_sd(nf / 32, 0xffffffffu);
+        std::vector<int8_t> want_sq(nf, -1);
+        float *dxgd = dev_n<float>(T * R::kD / 32), *deg = dev_n<float>(T * q4x::kFf),
+              *deu = dev_n<float>(T * q4x::kFf), *desd = dev_n<float>(T * q4x::kFf / 32),
+              *dedn = dev_n<float>(T * R::kD), *dwant = dev_n<float>(ny);
+        int8_t *dxgq = dev_n<int8_t>(T * R::kD), *desq = dev_n<int8_t>(T * q4x::kFf);
+        const int per_block = 4 * akd::qgemv_ll_rows_per_warp(code);
+        for (int x = 0; x < n_pool; ++x) {
+            std::vector<int> cols, slots;
+            for (int p = 0; p < P; ++p) {
+                if (expert[p] != x) continue;
+                cols.push_back(p / R::kNUsed);
+                slots.push_back(p);
+            }
+            const int n = static_cast<int>(cols.size());
+            if (n == 0) continue;
+            int *dcols = to_dev(cols), *dslots = to_dev(slots);
+            const dim3 ff_grid(q4x::kFf / per_block, (n + 3) / 4), d_grid(R::kD / per_block, (n + 3) / 4);
+            q4x::k_gather_q8<<<n, 256>>>(dcq, dcd, dcols, dxgq, dxgd, R::kD);
+            q4x::k_gemv_ll_ind<code, 4><<<ff_grid, 128>>>(dbases, x, 0, dxgq, dxgd, deg, q4x::kFf, q4x::kFf, R::kD, n);
+            q4x::k_gemv_ll_ind<code, 4><<<ff_grid, 128>>>(dbases, x, ou, dxgq, dxgd, deu, q4x::kFf, q4x::kFf, R::kD, n);
+            q4x::k_swiglu_expert<<<dim3(q4x::kFf / 256, n), 256>>>(deg, deu, desq, desd, q4x::kFf);
+            q4x::k_gemv_ll_ind<code, 4><<<d_grid, 128>>>(dbases, x, od, desq, desd, dedn, R::kD, R::kD, q4x::kFf, n);
+            q4x::k_scatter<<<n, 256>>>(dedn, dslots, dwant);
+            CK(cudaGetLastError());
+            const std::vector<float> g = to_host(deg, n * q4x::kFf), u = to_host(deu, n * q4x::kFf);
+            const std::vector<int8_t> sq = to_host(desq, n * q4x::kFf);
+            const std::vector<float> sd = to_host(desd, n * q4x::kFf / 32);
+            for (int i = 0; i < n; ++i) {
+                const size_t from = static_cast<size_t>(i) * q4x::kFf, to = static_cast<size_t>(slots[i]) * q4x::kFf;
+                std::memcpy(&want_g[to], &g[from], q4x::kFf * sizeof(float));
+                std::memcpy(&want_u[to], &u[from], q4x::kFf * sizeof(float));
+                std::memcpy(&want_sq[to], &sq[from], q4x::kFf);
+                std::memcpy(&want_sd[to / 32], &sd[from / 32], q4x::kFf / 32 * sizeof(float));
+            }
+            CK(cudaFree(dcols));
+            CK(cudaFree(dslots));
+        }
+
+        // Grouped.
+        const uint8_t** dptrs = to_dev(ptrs);
+        float *dgg = dev_n<float>(nf), *dgu = dev_n<float>(nf), *dg1 = dev_n<float>(nf), *dgsd = dev_n<float>(nf / 32),
+              *dgot = dev_n<float>(ny);
+        int8_t* dgsq = dev_n<int8_t>(nf);
+        q4x::k_expert_gemv_group<code, 2><<<q4x::expert_group_grid(code, 2, q4x::kFf, P), q4x::kExpertGroupThreads>>>(
+            dptrs, 0, ou, R::kNUsed, dcq, dcd, dgg, dgu, q4x::kFf, R::kD);
+        q4x::k_expert_gemv_group<code, 1><<<q4x::expert_group_grid(code, 1, q4x::kFf, P), q4x::kExpertGroupThreads>>>(
+            dptrs, 0, 0, R::kNUsed, dcq, dcd, dg1, nullptr, q4x::kFf, R::kD);
+        q4x::k_swiglu_expert_group<<<dim3(q4x::kFf / 256, P), 256>>>(dptrs, dgg, dgu, dgsq, dgsd);
+        q4x::k_expert_gemv_group<code, 1><<<q4x::expert_group_grid(code, 1, R::kD, P), q4x::kExpertGroupThreads>>>(
+            dptrs, od, 0, 1, dgsq, dgsd, dgot, nullptr, R::kD, q4x::kFf);
+        CK(cudaGetLastError());
+        const std::string what = std::string("expert group ") + name + " T " + std::to_string(T);
+        const auto bits = [](const float* d) { return reinterpret_cast<const uint32_t*>(d); };
+        expect_bits(what + " gate", to_host(bits(dgg), nf).data(), want_g.data(), nf);
+        expect_bits(what + " up", to_host(bits(dgu), nf).data(), want_u.data(), nf);
+        expect_bits(what + " gate alone", to_host(bits(dg1), nf).data(), want_g.data(), nf);
+        expect_bits(what + " activation values", to_host(dgsq, nf).data(), want_sq.data(), nf);
+        expect_bits(what + " activation scales", to_host(bits(dgsd), nf / 32).data(), want_sd.data(), nf / 32);
+        expect_bits(what + " ybuf", to_host(bits(dgot), ny).data(), to_host(bits(dwant), ny).data(), ny);
+        for (void* p : {static_cast<void*>(dcur), static_cast<void*>(dcd), static_cast<void*>(dcq),
+                        static_cast<void*>(dxgd), static_cast<void*>(deg), static_cast<void*>(deu),
+                        static_cast<void*>(desd), static_cast<void*>(dedn), static_cast<void*>(dwant),
+                        static_cast<void*>(dxgq), static_cast<void*>(desq), static_cast<void*>(dptrs),
+                        static_cast<void*>(dgg), static_cast<void*>(dgu), static_cast<void*>(dg1),
+                        static_cast<void*>(dgsd), static_cast<void*>(dgot), static_cast<void*>(dgsq)}) {
+            CK(cudaFree(p));
+        }
+    }
+    CK(cudaFree(dbases));
+    CK(cudaFree(dpool));
+}
+
 static void check_moe(std::mt19937& rng) {
     const int T = 5;
     // Router: random logits, plus a column with exact ties (lower expert wins) and one with a NaN.
@@ -744,22 +879,7 @@ static void check_moe(std::mt19937& rng) {
         const std::vector<float> cur = randn(static_cast<size_t>(M) * R::kD, rng, 1.f);
         const std::vector<float> router_w = randn(static_cast<size_t>(R::kNExp) * R::kD, rng, 0.05f);
         const std::vector<float> sh_gate_w = randn(R::kD, rng, 0.05f);
-        auto make_quant = [&](int code, int rows, int K) {
-            const size_t rb = akd::qt_bytes(code, static_cast<size_t>(K));
-            const size_t bb = akd::qt_block_bytes(code);
-            std::vector<uint8_t> buf(static_cast<size_t>(rows) * rb);
-            std::uniform_int_distribution<int> byte(0, 255);
-            for (auto& b : buf) b = static_cast<uint8_t>(byte(rng));
-            for (size_t blk = 0; blk < buf.size() / bb; ++blk) {
-                const __half d = __float2half(std::ldexp(1.f + byte(rng) / 256.f, -9 - byte(rng) % 5));
-                std::memcpy(&buf[blk * bb], &d, 2);
-                if (code == akd::kQtQ5_K || code == akd::kQtQ4_K) {
-                    const __half dm = __float2half(std::ldexp(1.f + byte(rng) / 256.f, -11 - byte(rng) % 5));
-                    std::memcpy(&buf[blk * bb + 2], &dm, 2);
-                }
-            }
-            return buf;
-        };
+        const auto make_quant = [&](int code, int rows, int K) { return random_quant(code, rows, K, rng); };
         // Shared expert (Q8_0) + 16 distinct experts (IQ4_XS gate/up, Q5_K down) backing all 256 ids mod 16.
         const std::vector<uint8_t> sh_g = make_quant(akd::kQtQ8_0, q4x::kFf, R::kD);
         const std::vector<uint8_t> sh_u = make_quant(akd::kQtQ8_0, q4x::kFf, R::kD);
@@ -1216,6 +1336,11 @@ int main() {
     check_expert_act(rng);
     check_ple(rng);
     check_qsa(rng);
+    check_expert_group<akd::kQtQ8_0>("Q8_0", rng);
+    check_expert_group<akd::kQtQ4_K>("Q4_K", rng);
+    check_expert_group<akd::kQtQ5_K>("Q5_K", rng);
+    check_expert_group<akd::kQtQ6_K>("Q6_K", rng);
+    check_expert_group<akd::kQtIQ4_XS>("IQ4_XS", rng);
     if (g_bad == 0) {
         std::printf("OK: 0 failures\n");
         return 0;

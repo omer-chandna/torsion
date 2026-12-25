@@ -898,18 +898,21 @@ __global__ void __launch_bounds__(256) k_swiglu(const float* gate, const float* 
     akd::q8_1_ll_lane(v, yq + b0, yd + b0 / 32, threadIdx.x & 31);
 }
 
-// k_swiglu for the routed experts, which may also run on the CPU: the arithmetic of core/expert_act.h, equal bit
-// for bit to torsion::cpu::expert_swiglu_quant (native/cpu). Same arguments and grid.
+// One block of k_swiglu for the routed experts, which may also run on the CPU: the arithmetic of core/expert_act.h,
+// equal bit for bit to torsion::cpu::expert_swiglu_quant (native/cpu). Warp w takes values [32 w, 32 w + 32).
+__device__ __forceinline__ void swiglu_expert_block(const float* gate, const float* up, int8_t* yq, float* yd) {
+    const int i = threadIdx.x;
+    const float v = torsion::expert::expert_swiglu(gate[i], up[i]);
+    const float d = torsion::expert::expert_quant_scale(akd::qg_warp_max(fabsf(v)));
+    yq[i] = torsion::expert::expert_quantize(v, d);
+    if ((i & 31) == 0) yd[i >> 5] = torsion::expert::expert_round_fp16(d);
+}
+
+// Same arguments and grid as k_swiglu.
 __global__ void __launch_bounds__(256)
     k_swiglu_expert(const float* gate, const float* up, int8_t* yq, float* yd, int n) {
-    const int i = blockIdx.x * 256 + threadIdx.x;
-    const size_t c = blockIdx.y;
-    const int lane = threadIdx.x & 31;
-    const size_t b0 = c * n + blockIdx.x * 256 + 32 * (threadIdx.x >> 5);
-    const float v = torsion::expert::expert_swiglu(gate[c * n + i], up[c * n + i]);
-    const float d = torsion::expert::expert_quant_scale(akd::qg_warp_max(fabsf(v)));
-    yq[b0 + lane] = torsion::expert::expert_quantize(v, d);
-    if (lane == 0) yd[b0 / 32] = torsion::expert::expert_round_fp16(d);
+    const size_t b0 = static_cast<size_t>(blockIdx.y) * n + blockIdx.x * 256;
+    swiglu_expert_block(gate + b0, up + b0, yq + b0, yd + b0 / 32);
 }
 
 // Expert sum and shared expert (moe-weighted-reduction.cu: sum = y_0 w_0, then sum += y_k w_k -> FMA, in selection
@@ -1106,6 +1109,53 @@ __global__ void __launch_bounds__(128) k_gemv_ll_ind(const uint8_t* const* ptrs,
                                     xq + static_cast<size_t>(c0) * K, xd + static_cast<size_t>(c0) * (K >> 5),
                                     y + static_cast<size_t>(c0) * ystride + row0, ystride, min(per_block, rows - row0),
                                     K, min(NC, ncols - c0));
+}
+
+// ---- Grouped expert kernels: one launch for all pairs of a layer, in passes of few columns. Pair p = column * 8 + k
+// is the k-th expert of a column. ptrs[p] is that expert's weights, read when the kernel runs: the table may be filled
+// after the launches are queued, but must stay as it is until the last of them has finished. Null skips the pair: its
+// outputs keep what they held.
+constexpr int kExpertGroupThreads = 128;
+
+// Rows of one block. Rows of the down matrix are a quarter as long as those of gate and up: two passes of the warps
+// are faster than one there (9 to 17% at 16 columns on an RTX 4060, equal at one).
+__host__ __device__ constexpr int expert_group_rows(int code, int n_mats) {
+    return (n_mats == 1 ? 2 : 1) * (kExpertGroupThreads / 32) * akd::qgemv_ll_rows_per_warp(code);
+}
+
+__host__ inline dim3 expert_group_grid(int code, int n_mats, int rows, int pairs) {
+    const int per_block = expert_group_rows(code, n_mats);
+    return dim3(n_mats * ((rows + per_block - 1) / per_block), pairs);
+}
+
+// N matrices of every pair's expert, matrix m at ptrs[p] + off_m, each times the q8_1 column p / pairs_per_x of xq, xd
+// (8: the pair's token column; 1: a column of its own). Writes y_m[p * rows + row], with the row arithmetic of
+// k_gemv_ll_ind. off1 and y1 are unused if N is 1. grid expert_group_grid(code, N, rows, pairs).
+template <int code, int N>
+__global__ void __launch_bounds__(kExpertGroupThreads)
+    k_expert_gemv_group(const uint8_t* const* ptrs, size_t off0, size_t off1, int pairs_per_x, const int8_t* xq,
+                        const float* xd, float* y0, float* y1, int rows, int K) {
+    static_assert(N == 1 || N == 2, "gate + up, or one matrix");
+    const size_t p = blockIdx.y;
+    const uint8_t* expert = ptrs[p];
+    if (!expert) return;
+    constexpr int per_block = expert_group_rows(code, N);
+    const int blocks = (rows + per_block - 1) / per_block;
+    const int bx = blockIdx.x;
+    const bool second = N == 2 && bx >= blocks;
+    const int row0 = (second ? bx - blocks : bx) * per_block;
+    const size_t c = p / pairs_per_x;
+    akd::qgemv_ll_rows_mc<code, 1>(
+        expert + (second ? off1 : off0) + static_cast<size_t>(row0) * akd::qt_bytes(code, static_cast<size_t>(K)),
+        xq + c * K, xd + c * (K >> 5), (second ? y1 : y0) + p * rows + row0, 0, min(per_block, rows - row0), K, 1);
+}
+
+// k_swiglu_expert of every pair: columns of kFf values. grid (kFf / 256, pairs), 256 threads.
+__global__ void __launch_bounds__(256)
+    k_swiglu_expert_group(const uint8_t* const* ptrs, const float* gate, const float* up, int8_t* yq, float* yd) {
+    if (!ptrs[blockIdx.y]) return;
+    const size_t b0 = static_cast<size_t>(blockIdx.y) * kFf + blockIdx.x * 256;
+    swiglu_expert_block(gate + b0, up + b0, yq + b0, yd + b0 / 32);
 }
 
 template <int code, int NC>

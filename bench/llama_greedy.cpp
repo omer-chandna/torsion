@@ -4,7 +4,7 @@
 //
 //   llama_greedy --model <first shard> --reference <json> --out <json> [--ctx 32768]
 //                [--split server|chunk] [--batch 2048] [--ubatch 512] [--fa on|off]
-//                [--n-cpu-moe 40] [--n-predict 64] [--tasks name,name]
+//                [--n-cpu-moe 40] [--n-predict 64] [--tasks name,name] [--logits-out <file>]
 //
 // --split server reproduces llama-server b13259's prompt batches for a hybrid model with context
 // checkpoints (tools/server/server-context.cpp): batches of up to --batch tokens that also end 4 +
@@ -14,6 +14,10 @@
 // environment variable read by ggml-cuda) decides whether their products run on the GPU.
 // Generation is greedy (the first largest logit), one token per decode, like llama-server at
 // temperature 0. No eval callback is installed.
+//
+// --logits-out FILE feeds the reference's own tokens back instead of the generated ones (teacher
+// forcing), so every configuration sees the same context, and writes the raw f32 logits of each
+// position to FILE: tasks x n-predict x vocabulary. `greedy_tokens` is then the argmax per position.
 //
 // Build (MSVC, from a shell with vcvars64 loaded; $LLAMA_CPP is the llama.cpp source tree):
 //   cl /nologo /O2 /EHsc /std:c++17 /wd4996 /I %LLAMA_CPP%\include /I %LLAMA_CPP%\ggml\include
@@ -41,7 +45,7 @@ using json = nlohmann::ordered_json;
 namespace {
 
 struct Args {
-    std::string model, reference, out, split = "server", fa = "on", tasks;
+    std::string model, reference, out, split = "server", fa = "on", tasks, logits_out;
     int ctx = 32768, batch = 2048, ubatch = 512, n_cpu_moe = 40, n_predict = 64;
 };
 
@@ -62,6 +66,7 @@ Args parse(int argc, char** argv) {
         else if (k == "--split") a.split = v;
         else if (k == "--fa") a.fa = v;
         else if (k == "--tasks") a.tasks = v;
+        else if (k == "--logits-out") a.logits_out = v;
         else if (k == "--ctx") a.ctx = std::stoi(v);
         else if (k == "--batch") a.batch = std::stoi(v);
         else if (k == "--ubatch") a.ubatch = std::stoi(v);
@@ -166,7 +171,14 @@ int main(int argc, char** argv) {
     out["llama_build"] = ref.value("llama_build", "");
     out["args"] = {{"ctx", a.ctx},       {"split", a.split},         {"batch", a.batch},
                    {"ubatch", a.ubatch}, {"fa", a.fa},               {"n_cpu_moe", a.n_cpu_moe},
-                   {"n_predict", a.n_predict}, {"GGML_OP_OFFLOAD_MIN_BATCH", omb ? omb : ""}};
+                   {"n_predict", a.n_predict}, {"GGML_OP_OFFLOAD_MIN_BATCH", omb ? omb : ""},
+                   {"teacher_forced", !a.logits_out.empty()}};
+    out["n_vocab"] = n_vocab;
+    std::ofstream logits;
+    if (!a.logits_out.empty()) {
+        logits.open(a.logits_out, std::ios::binary | std::ios::trunc);
+        if (!logits) die("cannot write " + a.logits_out);
+    }
     out["tasks"] = json::array();
     for (const auto& t : ref["tasks"]) {
         const std::string name = t["name"].get<std::string>();
@@ -182,12 +194,20 @@ int main(int argc, char** argv) {
             split.push_back(bs[k].second - bs[k].first);
         }
         const auto t1 = std::chrono::steady_clock::now();
-        std::vector<llama_token> gen;
+        std::vector<llama_token> gen, forced;
+        if (logits.is_open()) {
+            forced = t["greedy_tokens"].get<std::vector<llama_token>>();
+            if (static_cast<int>(forced.size()) < a.n_predict) die(name + ": fewer reference tokens than --n-predict");
+        }
         for (int k = 0; k < a.n_predict; ++k) {
             const llama_token tok = argmax(ctx, n_vocab);
             gen.push_back(tok);
+            if (logits.is_open()) {
+                logits.write(reinterpret_cast<const char*>(llama_get_logits_ith(ctx, -1)),
+                             static_cast<std::streamsize>(sizeof(float)) * n_vocab);
+            }
             if (k + 1 == a.n_predict) break;
-            toks.push_back(tok);
+            toks.push_back(forced.empty() ? tok : forced[k]);
             decode(ctx, b, toks, n + k, n + k + 1, true);
         }
         const auto t2 = std::chrono::steady_clock::now();
@@ -198,6 +218,7 @@ int main(int argc, char** argv) {
         out["tasks"].push_back({{"name", name}, {"prompt_batches", split}, {"greedy_tokens", gen},
                                 {"prompt_s", pf}, {"decode_s", dc}});
     }
+    if (logits.is_open() && !logits.flush()) die("writing " + a.logits_out + " failed");
     llama_batch_free(b);
     llama_free(ctx);
     llama_model_free(model);

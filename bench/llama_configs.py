@@ -9,6 +9,14 @@ its JSON goes to --out-dir. --merge (alone, or after the runs) writes every resu
 --out-dir into bench/data/qwen4_35b_reference.json under `llama_configs`, with the first index at
 which each prompt's tokens differ from the frozen reference (`tasks[].greedy_tokens`, config C)
 or null. The frozen reference itself is never changed.
+
+    python bench/llama_configs.py --logits --exe ... --llama-bin ... --model ... --out-dir DIR
+
+--logits instead measures how far the configurations' logits are from each other. Each of
+LOGIT_CONFIGS runs along the frozen reference's tokens and dumps its logits to --out-dir (about
+380 MB each). bench/data/qwen4_35b_logits.json gets the reference configuration's top tokens with
+their logits at every position, and the distance between every two configurations. Dumps already in
+--out-dir are not run again. Needs numpy.
 """
 
 import argparse
@@ -20,6 +28,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 REFERENCE = ROOT / "bench" / "data" / "qwen4_35b_reference.json"
+LOGITS = ROOT / "bench" / "data" / "qwen4_35b_logits.json"
+TOP = 20  # tokens compared at each position: the reference configuration's most likely ones
 
 # name -> (driver arguments, GGML_OP_OFFLOAD_MIN_BATCH or None, description)
 CONFIGS = {
@@ -62,21 +72,28 @@ CONFIGS = {
     ),
 }
 
+# Config C first: the one the others, and Torsion, are measured against. Each takes about 3 minutes,
+# except ubatch1-fa1, which reads the prompts one token at a time and takes about 27.
+LOGIT_CONFIGS = ["server-fa1", "server-fa0", "chunk512-fa1", "chunk512-fa0", "A-ncmoe35", "B-ncmoe40", "ubatch1-fa1"]
 
-def run(args, name):
+
+def run(args, name, logits=False):
     drv, omb, _ = CONFIGS[name]
-    out = Path(args.out_dir) / f"{name}.json"
+    stem = f"{name}.logits" if logits else name
+    out = Path(args.out_dir) / f"{stem}.json"
     env = dict(os.environ)
     env["PATH"] = os.pathsep.join([args.llama_bin] + ([args.dll_dir] if args.dll_dir else []) + [env.get("PATH", "")])
     env.pop("GGML_OP_OFFLOAD_MIN_BATCH", None)
     if omb is not None:
         env["GGML_OP_OFFLOAD_MIN_BATCH"] = omb
     cmd = [args.exe, "--model", args.model, "--reference", str(REFERENCE), "--out", str(out), "--ctx", str(args.ctx)] + drv
+    if logits:
+        cmd += ["--logits-out", str(Path(args.out_dir) / f"{stem}.bin")]
     print(f"[{name}] {' '.join(cmd)}", flush=True)
-    with open(Path(args.out_dir) / f"{name}.log", "w", encoding="utf-8") as log:
+    with open(Path(args.out_dir) / f"{stem}.log", "w", encoding="utf-8") as log:
         r = subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
     if r.returncode != 0:
-        sys.exit(f"[{name}] failed with exit code {r.returncode}; see {name}.log")
+        sys.exit(f"[{name}] failed with exit code {r.returncode}; see {stem}.log")
 
 
 def first_diff(a, b):
@@ -113,6 +130,61 @@ def merge(args):
     REFERENCE.write_text(json.dumps(ref) + "\n", encoding="utf-8", newline="\n")
 
 
+def record_logits(args):
+    """Reduces the dumps of LOGIT_CONFIGS to LOGITS."""
+    import numpy as np
+
+    ref = json.loads(REFERENCE.read_text(encoding="utf-8"))
+    tasks = ref["tasks"]
+    n = len(tasks[0]["greedy_tokens"])
+
+    def load(name):
+        meta = json.loads((Path(args.out_dir) / f"{name}.logits.json").read_text(encoding="utf-8"))
+        if [t["name"] for t in meta["tasks"]] != [t["name"] for t in tasks] or not meta["args"]["teacher_forced"]:
+            sys.exit(f"{name}.logits.json is not a teacher-forced run over every task")
+        raw = np.memmap(Path(args.out_dir) / f"{name}.logits.bin", dtype="<f4", mode="r")
+        return raw.reshape(len(tasks), n, meta["n_vocab"])
+
+    base = load(LOGIT_CONFIGS[0])
+    frozen = np.array([t["greedy_tokens"] for t in tasks])
+    if not (base.argmax(-1) == frozen).all():
+        sys.exit(f"{LOGIT_CONFIGS[0]} does not reproduce the frozen reference's tokens")
+    top = np.argsort(-base, axis=-1, kind="stable")[..., :TOP]
+    x = {name: load(name) for name in LOGIT_CONFIGS}
+    at_top = {name: np.take_along_axis(v, top, -1).astype(np.float64) for name, v in x.items()}
+
+    def distance(a, b):
+        d = at_top[a] - at_top[b]
+        d -= d.mean(-1, keepdims=True)
+        return np.sqrt((d**2).mean(-1))
+
+    argmax_equal, from_reference, between = {}, {}, {}
+    for i, a in enumerate(LOGIT_CONFIGS):
+        for b in LOGIT_CONFIGS[i + 1:]:
+            between[f"{a} / {b}"] = round(float(distance(a, b).mean()), 4)
+        if i > 0:
+            per_task = distance(LOGIT_CONFIGS[0], a).mean(-1)
+            from_reference[a] = {t["name"]: round(float(v), 4) for t, v in zip(tasks, per_task)}
+            argmax_equal[a] = int((x[a].argmax(-1) == frozen).sum())
+            print(f"{a:13} argmax {argmax_equal[a]}/{frozen.size}  "
+                  + ", ".join(f"{k} {v:.3f}" for k, v in from_reference[a].items()))
+    for pair, v in sorted(between.items(), key=lambda kv: -kv[1]):
+        print(f"{v:.4f}  {pair}")
+    out = {
+        "llama_build": ref["llama_build"],
+        "model": ref["model"]["id"],
+        "reference_config": LOGIT_CONFIGS[0],
+        "metric": f"at each position of the reference's tokens, the root mean square over the reference "
+                  f"configuration's top {TOP} tokens of the logit difference less its mean; then the mean over positions",
+        "distances": between,
+        "from_reference_per_task": from_reference,
+        "argmax_equal_to_reference": argmax_equal,
+        "tasks": [{"name": t["name"], "top_ids": top[i].tolist(),
+                   "top_logits": [[round(float(v), 4) for v in row] for row in at_top[LOGIT_CONFIGS[0]][i]]} for i, t in enumerate(tasks)],
+    }
+    LOGITS.write_text(json.dumps(out) + "\n", encoding="utf-8", newline="\n")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--exe", help="the built llama_greedy executable")
@@ -123,7 +195,17 @@ def main():
     ap.add_argument("--config", action="append", choices=sorted(CONFIGS), help="default: all")
     ap.add_argument("--out-dir", default=".")
     ap.add_argument("--merge", action="store_true", help="record the results in the reference file")
+    ap.add_argument("--logits", action="store_true", help="measure logit distances between configurations instead")
     args = ap.parse_args()
+    if args.logits:
+        Path(args.out_dir).mkdir(parents=True, exist_ok=True)
+        for name in LOGIT_CONFIGS:
+            if not (Path(args.out_dir) / f"{name}.logits.json").is_file():
+                if not (args.exe and args.llama_bin and args.model):
+                    sys.exit(f"no dump for {name}: running it needs --exe, --llama-bin and --model")
+                run(args, name, logits=True)
+        record_logits(args)
+        return
     names = args.config or ([] if args.merge and not args.exe else list(CONFIGS))
     if names and not (args.exe and args.llama_bin and args.model):
         sys.exit("running configurations needs --exe, --llama-bin and --model")

@@ -168,16 +168,6 @@ void set_default_float_env() {
 
 // ---- Waiting
 
-void cpu_pause() {
-#if defined(_M_X64) || defined(__x86_64__)
-    _mm_pause();
-#elif defined(_MSC_VER)
-    __yield();
-#elif defined(__aarch64__)
-    __asm__ volatile("yield");
-#endif
-}
-
 // One round of a spinning wait. Now and then it offers the CPU to other threads: with more threads than free cores, the
 // one waited for may need it.
 class Spin {
@@ -433,6 +423,21 @@ void ExpertPool::Impl::down_piece(int64_t piece) {
     while (!s.activated.load(std::memory_order_acquire)) spin.wait();
     const int row = static_cast<int>(piece % kDownPieces) * kDownRows;
     gemv(isa_, job.code[2], job.w[2], s.down_acts, s.q, s.d, job.out, row, row + kDownRows, kFfn);
+}
+
+void cpu_pause() {
+#if defined(_M_X64) || defined(__x86_64__)
+    _mm_pause();
+#elif defined(_MSC_VER)
+    __yield();
+#elif defined(__aarch64__)
+    __asm__ volatile("yield");
+#endif
+}
+
+int physical_core_count() {
+    const size_t cores = physical_cores().size();
+    return static_cast<int>(cores > 0 ? cores : std::max(1u, std::thread::hardware_concurrency()));
 }
 
 ExpertPool::ExpertPool(int threads) : impl_(new Impl(threads)) {}

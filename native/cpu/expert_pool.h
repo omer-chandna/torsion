@@ -7,6 +7,12 @@
 
 namespace torsion::cpu {
 
+// The physical cores this process may use, at least 1. Logical processors where the cores cannot be told apart.
+int physical_core_count();
+
+// Tells the CPU that the calling thread spins.
+void cpu_pause();
+
 // One expert applied to one column: out = down . (silu(gate . x) * (up . x)), the bits of the GPU's kernels.
 struct ExpertJob {
     // gate [512 rows of 2048], up [512 rows of 2048], down [2048 rows of 512], as gemv takes them, and their formats.

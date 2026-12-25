@@ -19,7 +19,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(TORSION_CUDA "Build the CUDA plugin (torsion_cuda shared library)" OFF)
 set(TORSION_CUDA_ARCHS "native" CACHE STRING "CUDA architectures for torsion_cuda (CMake syntax)")
 
-# CPU expert kernels. AVX2 and AVX-512 live in files with their own flags, called only after a CPUID check.
+# CPU expert kernels, compiled into both the static library and the CUDA plugin. AVX2 and AVX-512 live in files with
+# their own flags, called only after a CPUID check.
 include(CheckCXXSourceCompiles)
 check_cxx_source_compiles("
   #if !(defined(__x86_64__) || defined(_M_X64)) || defined(_M_ARM64EC)
@@ -75,11 +76,12 @@ if(TORSION_CUDA)
     cuda/plugin.cu
     engines/qwen35/qwen35_cuda.cu
     engines/qwen4exp/qwen4exp_cuda.cu
-    core/error.cpp)
+    core/error.cpp
+    ${TORSION_CPU_SOURCES})
   # qwen4exp reproduces llama.cpp's -use_fast_math arithmetic (ruling PF5); qwen35's TU stays untouched.
   set_source_files_properties(engines/qwen4exp/qwen4exp_cuda.cu PROPERTIES
     COMPILE_OPTIONS "--use_fast_math")
-  target_include_directories(torsion_cuda PRIVATE include cuda core)
+  target_include_directories(torsion_cuda PRIVATE include cuda core .)
   target_compile_definitions(torsion_cuda PRIVATE TORSION_BUILDING_PLUGIN)
   # nvcc flags of the port source (qwen-coder-kernel 8461273, CMakeLists.txt): the CMake defaults of its Release
   # build (MSVC: -Xcompiler="-O2 -Ob2" -DNDEBUG; nvcc optimizes device code at -O3 by default) plus
@@ -89,7 +91,7 @@ if(TORSION_CUDA)
   target_compile_options(torsion_cuda PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--generate-line-info>
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/EHsc>)
-  target_link_libraries(torsion_cuda PRIVATE CUDA::cudart_static CUDA::cublas)
+  target_link_libraries(torsion_cuda PRIVATE CUDA::cudart_static CUDA::cublas Threads::Threads)
   set_target_properties(torsion_cuda PROPERTIES
     CUDA_VISIBILITY_PRESET hidden
     CXX_VISIBILITY_PRESET hidden

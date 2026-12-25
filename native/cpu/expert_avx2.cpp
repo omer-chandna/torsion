@@ -350,7 +350,9 @@ void expert_swiglu_quant(const float* gate, const float* up, int8_t* q, float* d
         const float scale = expert::expert_quant_scale(amax);
         d[b] = expert::expert_round_fp16(scale);
         __m256i* out = reinterpret_cast<__m256i*>(q);
-        if (scale == 0.0f) {
+        // All 0 for a scale of 0, and for an infinite one, where a quotient is 0 or NaN. d[b] does not tell: it is
+        // infinite from 65,520 up, where the quotients are still ordinary numbers.
+        if (!(scale > 0.0f && scale <= expert::kMaxFloat)) {
             _mm256_storeu_si256(out, _mm256_setzero_si256());
             continue;
         }

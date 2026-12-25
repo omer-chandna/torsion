@@ -58,8 +58,9 @@ void gemv(Isa isa, int code, const uint8_t* W, const ActBlock* acts, const int8_
           int row0, int row1, int K);
 
 // up * silu(gate) in q8_1 form, as core/expert_act.h defines it. gate, up: n finite values, n a multiple of 32, any
-// alignment. q[n] gets the values, in [-127, 127], and d[n / 32] the scales; a scale of 65,520 or more is beyond fp16
-// and becomes infinite. The caller checks that the CPU has `isa`. No allocation, no global state.
+// alignment. q[n] gets the values, in [-127, 127], and d[n / 32] the scales. A scale of 65,520 or more is beyond fp16
+// and stored as infinity; if a product overflows, its block's values are all 0. The caller checks that the CPU has
+// `isa`. No allocation, no global state.
 void expert_swiglu_quant(Isa isa, const float* gate, const float* up, int8_t* q, float* d, int n);
 
 // One version per instruction set, with the contracts above. avx2 and avx512 exist only where TORSION_CPU_X86 is

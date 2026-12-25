@@ -610,23 +610,31 @@ static void check_expert_act(std::mt19937& rng) {
     for (size_t i = 0; i < N; ++i) small[i] = std::ldexp(small[i], -static_cast<int>(i / 32 % 150));
     check_expert_swiglu("small up", gate, small);
     check_expert_swiglu("small gate", small, up);
-    std::vector<float> a(N), b(N);
-    for (std::vector<float>* v : {&a, &b}) {
-        for (float& x : *v) {
-            const uint32_t u = static_cast<uint32_t>(rng()) & 0xbfffffffu;  // any magnitude below 2
-            std::memcpy(&x, &u, 4);
+    // Any magnitude below 2; then all finite numbers with an even exponent, where many scales are beyond fp16 and many
+    // products overflow.
+    for (const uint32_t mask : {0xbfffffffu, 0xff7fffffu}) {
+        std::vector<float> a(N), b(N);
+        for (std::vector<float>* v : {&a, &b}) {
+            for (float& x : *v) {
+                const uint32_t u = static_cast<uint32_t>(rng()) & mask;
+                std::memcpy(&x, &u, 4);
+            }
         }
+        check_expert_swiglu(mask == 0xbfffffffu ? "any bits below 2" : "any finite bits", a, b);
     }
-    check_expert_swiglu("any bits", a, b);
+    std::vector<float> large = randn(N, rng);
+    for (size_t i = 0; i < N; ++i) large[i] = std::ldexp(large[i], static_cast<int>(i / 32 % 125));
+    check_expert_swiglu("large up", gate, large);
     // Pairs of special values, each in a block whose other values are zero, small or ordinary.
     const float special[] = {0.f,    87.f,   88.5f,  1e30f,  0x1p-126f, 0x1.fffffcp-127f, 0x1.fffffep-126f, 0x1p-125f,
-                             1e-45f, 1e-40f, 1.f,    0.3465736f, 1e-20f, 0x1p-24f, 0x1p-25f, 0x1p-14f, 127.f, 30.f};
+                             1e-45f, 1e-40f, 1.f,    0.3465736f, 1e-20f, 0x1p-24f, 0x1p-25f, 0x1p-14f, 127.f, 30.f,
+                             // d reaches 65,520, the first scale beyond fp16, at 128 * 65008.125.
+                             128.f,  65008.125f, 0x1.fbe03ep+15f, 200.f, 3e38f, 0x1.fffffep+127f};
     std::vector<float> sg, su;
     for (const float g : special) {
         for (const float u : special) {
             for (int signs = 0; signs < 4; ++signs) {
                 const float gs = signs & 1 ? -g : g, us = signs & 2 ? -u : u;
-                if (std::fabs(us * torsion_cpu_expert_silu(gs)) > 8e6f) continue;  // no fp16 scale
                 for (const float filler : {0.f, 1e-37f, 1e-5f, 1.f}) {
                     const size_t at = sg.size() + rng() % 32;
                     for (const float x : randn(32, rng, 4.f)) sg.push_back(x);

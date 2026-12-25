@@ -10,7 +10,8 @@
 //     code uses std::fma and plain operators, and its files are compiled without contraction.
 //   - Under --use_fast_math the GPU flushes subnormal inputs and results to zero; a CPU keeps them. So every step where
 //     one could change a later bit goes through expert_flush.
-// NaN and infinities have no defined result, but do not trap.
+// Finite inputs always have a defined result. If up * silu(gate) overflows, the block's scale is infinite and its
+// values are all 0. Infinite and NaN inputs have no defined result, but do not trap.
 
 #include <cstdint>
 
@@ -43,6 +44,7 @@ constexpr float kRoundInt = 0x1.8p+23f;  // x + kRoundInt holds round(x) in its 
 constexpr float kExpMax = 87.0f;         // exp(+-kExpMax) and 2^n are normal floats
 constexpr float kBelowHalf = 0x1.fffffep-2f;  // the largest float below 1/2
 constexpr float kMinNormal = 0x1p-126f;
+constexpr float kMaxFloat = 0x1.fffffep+127f;
 
 TORSION_EXPERT_FN uint32_t float_bits(float x) {
 #if defined(__CUDA_ARCH__)
@@ -132,16 +134,18 @@ TORSION_EXPERT_FN float expert_swiglu(float gate, float up) {
 // q8_1 as llama.cpp's quantize.cu computes it, with IEEE divisions: d = amax / 127 over a block of 32 values, q =
 // v / d rounded to the nearest integer, halves away from zero. The dots use d rounded to fp16.
 
-// d of a block whose largest |v| is amax. 0 if the block is zero or too small to have a normal d: its q are then 0.
+// d of a block whose largest |v| is amax. 0 if the block is zero or too small to have a normal d, infinite if a v is:
+// all q are then 0.
 TORSION_EXPERT_FN float expert_quant_scale(float amax) { return expert_flush(div_rn(amax, 127.0f)); }
 
-// q of a flushed value v. A subnormal quotient gives 0, flushed or not.
+// q of a flushed value v. A subnormal quotient gives 0, flushed or not. So does an infinite d: x is 0, or NaN if v is
+// infinite too, which the range check at the end turns into 0.
 TORSION_EXPERT_FN int8_t expert_quantize(float v, float d) {
     if (d == 0.0f) return 0;
     const float x = div_rn(v, d);
     // Adding 1/2 itself would round 1/2 - 2^-25 up to 1; the float below it is exact on both sides of every half.
     const float y = add_rn(x, bits_float((float_bits(x) & 0x80000000u) | float_bits(kBelowHalf)));
-    return y > -128.0f && y < 128.0f ? static_cast<int8_t>(static_cast<int>(y)) : 0;  // else x was not finite
+    return y > -128.0f && y < 128.0f ? static_cast<int8_t>(static_cast<int>(y)) : 0;
 }
 
 // A scale (>= 0, flushed) rounded to the nearest fp16, halves to even, as a float; infinity from 65,520 up.

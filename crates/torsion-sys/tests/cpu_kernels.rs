@@ -260,7 +260,7 @@ fn a_row_length_that_is_not_whole_super_blocks_is_refused() {
 // ---- The routed experts' activation: q8_1 of up * silu(gate).
 
 /// Inputs where a step of the activation changes behaviour.
-const SPECIALS: [f32; 30] = [
+const SPECIALS: [f32; 34] = [
     0.0,
     -0.0,
     87.0,
@@ -291,14 +291,21 @@ const SPECIALS: [f32; 30] = [
     127.0,
     16_376.0,
     -30.0,
+    200.0,
+    3e38,
+    f32::MAX,
+    f32::MIN,
 ];
 
 fn flush(x: f32) -> f32 {
     if x.abs() <= f32::MIN_POSITIVE { 0.0 } else { x }
 }
 
-/// The nearest fp16 (ties to even) of a non-negative number below 65,504.
+/// The nearest fp16 (ties to even) of a non-negative number: infinity from 65,520 up.
 fn nearest_fp16(x: f32) -> f32 {
+    if x >= 65_520.0 {
+        return f32::INFINITY;
+    }
     let x = f64::from(x);
     let unit = if x < 2f64.powi(-14) {
         2f64.powi(-24)
@@ -316,8 +323,8 @@ fn swiglu_quant_block(gate: &[f32], up: &[f32]) -> (Vec<i8>, f32) {
         .map(|(&g, &u)| flush(flush(u) * expert_silu(g)))
         .collect();
     let d = flush(v.iter().fold(0f32, |m, x| m.max(x.abs())) / 127.0);
-    if d == 0.0 {
-        return (vec![0; v.len()], 0.0);
+    if d == 0.0 || d == f32::INFINITY {
+        return (vec![0; v.len()], d);
     }
     // f32::round rounds halves away from zero, as the GPU's roundf.
     let q = v.iter().map(|x| (x / d).round() as i8).collect();
@@ -424,6 +431,15 @@ fn expert_activation_of_random_values_is_the_same_on_every_isa() {
     let any = |r: &mut Rng, _: usize| f32::from_bits(r.next() as u32 & 0xBFFF_FFFF);
     let (gate, up) = (draw(&mut { any }), draw(&mut { any }));
     check_swiglu("any magnitude below 2", &gate, &up);
+
+    // All finite numbers with an even exponent: many scales are beyond fp16, many products overflow.
+    let any = |r: &mut Rng, _: usize| f32::from_bits(r.next() as u32 & 0xFF7F_FFFF);
+    let (gate, up) = (draw(&mut { any }), draw(&mut { any }));
+    check_swiglu("any magnitude", &gate, &up);
+    let scale = |i: usize| 2f32.powi((i / 32 % 128) as i32);
+    let large = draw(&mut |r, i| uniform(r, 1.0) * scale(i));
+    let gate = draw(&mut |r, _| uniform(r, 12.0));
+    check_swiglu("large up", &gate, &large);
 }
 
 /// Every pair of special inputs, in blocks whose other values are zero, small or ordinary.
@@ -433,9 +449,6 @@ fn expert_activation_of_special_values_is_the_same_on_every_isa() {
     let mut rng = Rng(12);
     for g in SPECIALS {
         for u in SPECIALS {
-            if (u * expert_silu(g)).abs() > 8e6 {
-                continue; // the scale would not fit an fp16
-            }
             for filler in [0.0, 1e-37, 1e-5, 1.0] {
                 let at = gate.len() + rng.below(32) as usize;
                 gate.extend((0..32).map(|_| uniform(&mut rng, 4.0)));
@@ -479,6 +492,37 @@ fn expert_quantization_rounds_halves_away_from_zero() {
     }
 }
 
+/// From 65,520 up the stored scale is infinite. The values still come from the f32 scale, until a
+/// product overflows and that scale is infinite too: then they are all 0.
+#[test]
+fn a_scale_beyond_fp16_is_infinite_and_an_overflow_gives_zeros() {
+    let first: f32 = 65_520.0 * 127.0 / 128.0; // silu(128) = 128, so d = up * 128 / 127
+    for (gate, up, want_d, want_q) in [
+        (128.0f32, first.next_down(), 65_504.0, 127i8),
+        (128.0, first, f32::INFINITY, 127),
+        (128.0, -first, f32::INFINITY, -127),
+        (1.0, f32::MAX, f32::INFINITY, 127),
+        (1e30, 1e30, f32::INFINITY, 0),
+        (1e30, -1e30, f32::INFINITY, 0),
+        (200.0, 3e38, f32::INFINITY, 0),
+    ] {
+        for at in 0..32 {
+            let (mut g, mut u) = ([1f32; 32], [1f32; 32]);
+            (g[at], u[at]) = (gate, up);
+            let mut want = [0i8; 32];
+            want[at] = want_q;
+            for isa in isas() {
+                let (q, d) = expert_swiglu_quant(isa, &g, &u).expect("a supported ISA runs");
+                assert_eq!(
+                    (&q[..], d[0]),
+                    (&want[..], want_d),
+                    "{isa:?}: gate {gate:e}, up {up:e} at {at}"
+                );
+            }
+        }
+    }
+}
+
 /// Quantizing hides most last-bit differences in silu(gate). Here each product is the first one at or
 /// the last one below a threshold between two integers, so that a silu one ulp off shows.
 #[test]
@@ -507,7 +551,8 @@ fn every_isa_computes_silu_to_the_last_bit() {
     check_swiglu("thresholds", &gate, &up);
 }
 
-/// Infinities and NaN need no agreed result, but must not crash.
+/// Infinite and NaN inputs need no agreed result, but must not crash or give -128, which the matrix
+/// kernels do not take.
 #[test]
 fn expert_activation_survives_non_finite_values() {
     for x in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
@@ -515,7 +560,8 @@ fn expert_activation_survives_non_finite_values() {
         gate[3] = x;
         up[40] = x;
         for isa in isas() {
-            expert_swiglu_quant(isa, &gate, &up).expect("a supported ISA runs");
+            let (q, _) = expert_swiglu_quant(isa, &gate, &up).expect("a supported ISA runs");
+            assert!(q.iter().all(|&q| q != -128), "{isa:?}: input {x}");
         }
     }
 }

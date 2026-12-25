@@ -32,7 +32,8 @@ float torsion_cpu_expert_silu(float x);
 /* The routed experts' activation: up[i] * silu(gate[i]) for i in [0, n), quantized to q8_1 on the calling thread.
  *   isa       0, 1 or 2 as above; TORSION_ERR_UNSUPPORTED if this CPU lacks it.
  *   gate, up  n finite values each, any alignment.
- *   q         receives n values in [-127, 127]; d: n / 32 scales, one per 32 values.
+ *   q         receives n values in [-127, 127]; all 0 in a block where a product overflows.
+ *   d         receives n / 32 scales, one per 32 values; infinity for a scale beyond fp16, from 65,520 up.
  *   n         a multiple of 32, may be 0.
  * TORSION_ERR_INVALID for a null pointer or an isa or n out of range. */
 torsion_status torsion_cpu_expert_swiglu_quant(int32_t isa, const float *gate, const float *up, int8_t *q, float *d,

@@ -7,7 +7,7 @@
 // Per MoE layer, on the compute stream:              the host:
 //   k_hand_post   ids and activations, posted  ->    looks the experts up, writes the pointer table
 //   k_hand_table  waits (A), takes the table   <-    table; then computes the experts missing in VRAM
-//   the grouped expert kernels (null = skip)
+//   the grouped expert kernels (null = skip); with one column they run the shared expert too
 //   k_hand_wait   waits (B)                    <-    outputs
 //   k_hand_fetch  takes the CPU's outputs
 //

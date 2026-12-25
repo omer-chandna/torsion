@@ -889,13 +889,17 @@ __global__ void __launch_bounds__(32) k_router(const float* logits, int* ids, fl
 }
 
 // The shared expert's y = up * silu(gate) (MMVQ's fused SwiGLU, mmvq.cu: result *= silu(gate)) -> q8_1 for the down
-// GEMV. gate and up columns n apart, n a multiple of 256. grid (n / 256, ncols), 256 threads.
+// GEMV: 256 values, a warp per block of 32.
+__device__ __forceinline__ void swiglu_block(const float* gate, const float* up, int8_t* yq, float* yd) {
+    const int i = threadIdx.x;
+    const float v = __fmul_rn(up[i], g_silu(gate[i]));
+    akd::q8_1_ll_lane(v, yq + 32 * (i >> 5), yd + (i >> 5), i & 31);
+}
+
+// gate and up columns n apart, n a multiple of 256. grid (n / 256, ncols), 256 threads.
 __global__ void __launch_bounds__(256) k_swiglu(const float* gate, const float* up, int8_t* yq, float* yd, int n) {
-    const int i = blockIdx.x * 256 + threadIdx.x;
-    const size_t c = blockIdx.y;
-    const float v = __fmul_rn(up[c * n + i], g_silu(gate[c * n + i]));
-    const size_t b0 = c * n + blockIdx.x * 256 + 32 * (threadIdx.x >> 5);
-    akd::q8_1_ll_lane(v, yq + b0, yd + b0 / 32, threadIdx.x & 31);
+    const size_t b0 = static_cast<size_t>(blockIdx.y) * n + blockIdx.x * 256;
+    swiglu_block(gate + b0, up + b0, yq + b0, yd + b0 / 32);
 }
 
 // One block of k_swiglu for the routed experts, which may also run on the CPU: the arithmetic of core/expert_act.h,
@@ -1128,6 +1132,23 @@ __host__ inline dim3 expert_group_grid(int code, int n_mats, int rows, int pairs
     return dim3(n_mats * ((rows + per_block - 1) / per_block), pairs);
 }
 
+// Block bx of the N * ceil(rows / expert_group_rows) blocks that compute N matrices of one expert (at its weights, null
+// = nothing to do) times one q8_1 column: matrix m, at expert + off_m, gives y_m[0..rows).
+template <int code, int N>
+__device__ __forceinline__ void expert_group_block(const uint8_t* expert, int bx, size_t off0, size_t off1,
+                                                   const int8_t* xq, const float* xd, float* y0, float* y1, int rows,
+                                                   int K) {
+    static_assert(N == 1 || N == 2, "gate + up, or one matrix");
+    if (!expert) return;
+    constexpr int per_block = expert_group_rows(code, N);
+    const int blocks = (rows + per_block - 1) / per_block;
+    const bool second = N == 2 && bx >= blocks;
+    const int row0 = (second ? bx - blocks : bx) * per_block;
+    akd::qgemv_ll_rows_mc<code, 1>(
+        expert + (second ? off1 : off0) + static_cast<size_t>(row0) * akd::qt_bytes(code, static_cast<size_t>(K)), xq,
+        xd, (second ? y1 : y0) + row0, 0, min(per_block, rows - row0), K, 1);
+}
+
 // N matrices of every pair's expert, matrix m at ptrs[p] + off_m, each times the q8_1 column p / pairs_per_x of xq, xd
 // (8: the pair's token column; 1: a column of its own). Writes y_m[p * rows + row], with the row arithmetic of
 // k_gemv_ll_ind. off1 and y1 are unused if N is 1. grid expert_group_grid(code, N, rows, pairs).
@@ -1135,19 +1156,10 @@ template <int code, int N>
 __global__ void __launch_bounds__(kExpertGroupThreads)
     k_expert_gemv_group(const uint8_t* const* ptrs, size_t off0, size_t off1, int pairs_per_x, const int8_t* xq,
                         const float* xd, float* y0, float* y1, int rows, int K) {
-    static_assert(N == 1 || N == 2, "gate + up, or one matrix");
     const size_t p = blockIdx.y;
-    const uint8_t* expert = ptrs[p];
-    if (!expert) return;
-    constexpr int per_block = expert_group_rows(code, N);
-    const int blocks = (rows + per_block - 1) / per_block;
-    const int bx = blockIdx.x;
-    const bool second = N == 2 && bx >= blocks;
-    const int row0 = (second ? bx - blocks : bx) * per_block;
     const size_t c = p / pairs_per_x;
-    akd::qgemv_ll_rows_mc<code, 1>(
-        expert + (second ? off1 : off0) + static_cast<size_t>(row0) * akd::qt_bytes(code, static_cast<size_t>(K)),
-        xq + c * K, xd + c * (K >> 5), (second ? y1 : y0) + p * rows + row0, 0, min(per_block, rows - row0), K, 1);
+    expert_group_block<code, N>(ptrs[p], blockIdx.x, off0, off1, xq + c * K, xd + c * (K >> 5), y0 + p * rows,
+                                N == 2 ? y1 + p * rows : nullptr, rows, K);
 }
 
 // k_swiglu_expert of every pair: columns of kFf values. grid (kFf / 256, pairs), 256 threads.

@@ -20,7 +20,7 @@ namespace {
 constexpr uint32_t kRamPromoteMargin = 4;
 // Layers whose kernels may be queued beyond the one the host serves. A launch blocks once about 1,020 commands are
 // queued (measured on Windows), and a wait at the head of a full queue would then wait for a host that cannot answer.
-// A layer has about 35 commands.
+// A layer has at most about 35 commands.
 constexpr int kMaxLead = 16;
 constexpr std::chrono::milliseconds kHostCheck{10};     // between looks at the stream's state during such a wait
 

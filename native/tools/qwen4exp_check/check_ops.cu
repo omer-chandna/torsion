@@ -9,8 +9,10 @@
 //   - within a tolerance against libm, for the approximate functions themselves and for the ops built on a
 //     reduction (the grouped RMSNorm, the GDN delta rule and gated norm, attention prep and attention); each line
 //     prints the largest error found.
+// The kernels that do the work of others (the grouped experts, qwen4exp_fused.cuh) are compared with those, bitwise.
 // Exit code 1 on any failure. Build with --use_fast_math (the header refuses otherwise) and run from the repository
 // root: see CONTRIBUTING.md ("Kernel bit-equality checks").
+#include "qwen4exp_fused.cuh"
 #include "qwen4exp_ops.cuh"
 #include "qwen4exp_ref.h"
 #include "quant_ref.h"
@@ -794,6 +796,114 @@ static void check_expert_group(const char* name, std::mt19937& rng) {
     CK(cudaFree(dpool));
 }
 
+// ---- The fused kernels (qwen4exp_fused.cuh) against the kernels they replace, bitwise.
+
+// Device buffers of one check, freed together.
+struct Pool {
+    std::vector<void*> all;
+    ~Pool() {
+        for (void* p : all) CK(cudaFree(p));
+    }
+    template <typename T>
+    T* to(const std::vector<T>& h) {
+        T* p = to_dev(h);
+        all.push_back(p);
+        return p;
+    }
+    template <typename T>
+    T* n(size_t n) {
+        T* p = dev_n<T>(n);
+        all.push_back(p);
+        return p;
+    }
+};
+
+// Bit patterns, so that the filling of untouched values (a NaN) compares equal to itself.
+static void expect_same(const std::string& what, const float* got, const float* want, size_t n) {
+    expect_bits(what, to_host(reinterpret_cast<const uint32_t*>(got), n).data(),
+                to_host(reinterpret_cast<const uint32_t*>(want), n).data(), n);
+}
+
+static void expect_same(const std::string& what, const int8_t* got, const int8_t* want, size_t n) {
+    expect_bits(what, to_host(got, n).data(), to_host(want, n).data(), n);
+}
+
+// k_gemv_ll of a trunk matrix on one column.
+static void trunk_gemv(const uint8_t* W, const int8_t* xq, const float* xd, float* y, int rows, int K) {
+    q4x::k_gemv_ll<q4x::kTrunkCode, 1><<<(rows + q4x::kTrunkRows - 1) / q4x::kTrunkRows, 128>>>(W, xq, xd, y, rows,
+                                                                                               rows, K, 1);
+}
+
+// The shared expert with 8 routed ones of format `code`, some of them null.
+template <int code>
+static void check_fused_experts(const char* name, std::mt19937& rng) {
+    using namespace q4x;
+    Pool m;
+    const float* cur = m.to(randn(kD, rng));
+    int8_t* cq = m.n<int8_t>(kD);
+    float* cd = m.n<float>(kD / 32);
+    k_quant<<<kD / 256, 256>>>(cur, cq, cd, kD);
+    const std::vector<float> inp = randn(kD, rng, 0.05f);
+    std::vector<uint8_t> inp_bytes(inp.size() * sizeof(float));
+    std::memcpy(inp_bytes.data(), inp.data(), inp_bytes.size());
+    const uint8_t* W_inp = m.to(inp_bytes);
+    const uint8_t* W_gate = m.to(random_quant(kTrunkCode, kFf, kD, rng));
+    const uint8_t* W_up = m.to(random_quant(kTrunkCode, kFf, kD, rng));
+    const uint8_t* W_down = m.to(random_quant(kTrunkCode, kD, kFf, rng));
+    const size_t up_at = (akd::qt_bytes(code, kD) * kFf + 255) / 256 * 256, down_at = 2 * up_at;
+    std::vector<const uint8_t*> ptrs(kNUsed);
+    for (int k = 0; k < kNUsed; ++k) {
+        std::vector<uint8_t> w(down_at + akd::qt_bytes(code, kFf) * kD);
+        const std::vector<uint8_t> g = random_quant(code, kFf, kD, rng), u = random_quant(code, kFf, kD, rng);
+        const std::vector<uint8_t> d = random_quant(code, kD, kFf, rng);
+        std::copy(g.begin(), g.end(), w.begin());
+        std::copy(u.begin(), u.end(), w.begin() + up_at);
+        std::copy(d.begin(), d.end(), w.begin() + down_at);
+        if (k % 3 != 1) ptrs[k] = m.to(w);
+    }
+    const uint8_t** dptrs = m.to(ptrs);
+    struct Out {
+        float *sg, *gs, *us, *swd, *sh, *eg, *eu, *esd, *y;
+        int8_t *swq, *esq;
+    } o[2];
+    for (Out& x : o) {
+        x = {m.n<float>(1),            m.n<float>(kFf),          m.n<float>(kFf),
+             m.n<float>(kFf / 32),     m.n<float>(kD),           m.n<float>(kNUsed * kFf),
+             m.n<float>(kNUsed * kFf), m.n<float>(kNUsed * kFf / 32), m.n<float>(kNUsed * kD),
+             m.n<int8_t>(kFf),         m.n<int8_t>(kNUsed * kFf)};
+    }
+    const Out &a = o[0], &b = o[1];
+    k_fgemv<akd::kQtF32, 1><<<1, 128>>>(W_inp, cur, a.sg, 1, 1, kD, 1);
+    trunk_gemv(W_gate, cq, cd, a.gs, kFf, kD);
+    trunk_gemv(W_up, cq, cd, a.us, kFf, kD);
+    k_swiglu<<<kFf / 256, 256>>>(a.gs, a.us, a.swq, a.swd, kFf);
+    trunk_gemv(W_down, a.swq, a.swd, a.sh, kD, kFf);
+    k_expert_gemv_group<code, 2><<<expert_group_grid(code, 2, kFf, kNUsed), kExpertGroupThreads>>>(
+        dptrs, 0, up_at, kNUsed, cq, cd, a.eg, a.eu, kFf, kD);
+    k_swiglu_expert_group<<<dim3(kFf / 256, kNUsed), 256>>>(dptrs, a.eg, a.eu, a.esq, a.esd);
+    k_expert_gemv_group<code, 1><<<expert_group_grid(code, 1, kD, kNUsed), kExpertGroupThreads>>>(
+        dptrs, down_at, 0, 1, a.esq, a.esd, a.y, nullptr, kD, kFf);
+
+    k_experts_in<code><<<kSharedInBlocks + routed_blocks(code, 2, kFf), kFusedThreads>>>(
+        cur, cq, cd, W_inp, W_gate, W_up, b.sg, b.gs, b.us, dptrs, up_at, b.eg, b.eu);
+    k_experts_act<<<dim3(kFf / 256, kNUsed + 1), 256>>>(b.gs, b.us, b.swq, b.swd, dptrs, b.eg, b.eu, b.esq, b.esd);
+    k_experts_down<code><<<kSharedDownBlocks + routed_blocks(code, 1, kD), kFusedThreads>>>(
+        W_down, b.swq, b.swd, b.sh, dptrs, down_at, b.esq, b.esd, b.y);
+    CK(cudaGetLastError());
+    const std::string what = std::string("fused experts ") + name;
+    expect_same(what + " shared gate logit", b.sg, a.sg, 1);
+    expect_same(what + " shared gate", b.gs, a.gs, kFf);
+    expect_same(what + " shared up", b.us, a.us, kFf);
+    expect_same(what + " shared activation values", b.swq, a.swq, kFf);
+    expect_same(what + " shared activation scales", b.swd, a.swd, kFf / 32);
+    expect_same(what + " shared output", b.sh, a.sh, kD);
+    expect_same(what + " gate", b.eg, a.eg, kNUsed * kFf);
+    expect_same(what + " up", b.eu, a.eu, kNUsed * kFf);
+    expect_same(what + " activation values", b.esq, a.esq, kNUsed * kFf);
+    expect_same(what + " activation scales", b.esd, a.esd, kNUsed * kFf / 32);
+    expect_same(what + " outputs", b.y, a.y, kNUsed * kD);
+}
+
 static void check_moe(std::mt19937& rng) {
     const int T = 5;
     // Router: random logits, plus a column with exact ties (lower expert wins) and one with a NaN.
@@ -1341,6 +1451,11 @@ int main() {
     check_expert_group<akd::kQtQ5_K>("Q5_K", rng);
     check_expert_group<akd::kQtQ6_K>("Q6_K", rng);
     check_expert_group<akd::kQtIQ4_XS>("IQ4_XS", rng);
+    check_fused_experts<akd::kQtQ8_0>("Q8_0", rng);
+    check_fused_experts<akd::kQtQ4_K>("Q4_K", rng);
+    check_fused_experts<akd::kQtQ5_K>("Q5_K", rng);
+    check_fused_experts<akd::kQtQ6_K>("Q6_K", rng);
+    check_fused_experts<akd::kQtIQ4_XS>("IQ4_XS", rng);
     if (g_bad == 0) {
         std::printf("OK: 0 failures\n");
         return 0;

@@ -28,10 +28,12 @@
 //
 // This file and the headers of its folder are one translation unit: qwen4exp_model.cuh (GGUF headers, model
 // description), qwen4exp_experts.cuh (the experts' memory), qwen4exp_engine.cuh (the engine's state),
-// qwen4exp_hybrid.cuh and qwen4exp_serve.cuh (GPU and host side of the hybrid pass), qwen4exp_ops.cuh (kernels).
+// qwen4exp_hybrid.cuh and qwen4exp_serve.cuh (GPU and host side of the hybrid pass), qwen4exp_ops.cuh (kernels),
+// qwen4exp_fused.cuh (kernels that do several of those kernels' work, for decode).
 
 #include "qwen4exp_engine.cuh"
 #include "qwen4exp_experts.cuh"
+#include "qwen4exp_fused.cuh"
 #include "qwen4exp_hybrid.cuh"
 #include "qwen4exp_model.cuh"
 #include "qwen4exp_ops.cuh"
@@ -643,6 +645,64 @@ void launch_group(const Q4Engine& e, const Layer& L, const ExpertGroup& g, int p
     g.down.launch(b.pair_ptrs, at.down, 0, 1, b.esq, b.esd, b.ybuf, nullptr, kD, kFf, pairs, s);
 }
 
+// The launches that run the shared expert and one column's routed experts at once (qwen4exp_fused.cuh): in, activation
+// and down, in place of launch_shared_expert and launch_group.
+using ExpertsFn = void (*)(const Q4Engine&, const Layer&);
+
+struct FusedExperts {
+    Launcher<ExpertsFn> in, down;
+};
+
+template <int code>
+void experts_in_launch(const Q4Engine& e, const Layer& L) {
+    const Bufs& b = e.b;
+    k_experts_in<code><<<kSharedInBlocks + routed_blocks(code, 2, kFf), kFusedThreads, 0, e.stream>>>(
+        b.cur, b.cq, b.cd, L.sh_gate_inp.w, L.sh_gate.w, L.sh_up.w, b.sg, b.gs, b.us, b.pair_ptrs, expert_layout(L).up,
+        b.eg, b.eu);
+}
+
+template <int code>
+void experts_down_launch(const Q4Engine& e, const Layer& L) {
+    const Bufs& b = e.b;
+    k_experts_down<code><<<kSharedDownBlocks + routed_blocks(code, 1, kD), kFusedThreads, 0, e.stream>>>(
+        L.sh_down.w, b.swq, b.swd, b.sh, b.pair_ptrs, expert_layout(L).down, b.esq, b.esd, b.ybuf);
+}
+
+template <int code>
+FusedExperts fused_experts_launchers() {
+    return {{&experts_in_launch<code>, kernel_of(k_experts_in<code>)},
+            {&experts_down_launch<code>, kernel_of(k_experts_down<code>)}};
+}
+
+FusedExperts fused_experts_fns(int code) {
+    switch (code) {
+        case akd::kQtQ8_0: return fused_experts_launchers<akd::kQtQ8_0>();
+        case akd::kQtQ4_K: return fused_experts_launchers<akd::kQtQ4_K>();
+        case akd::kQtQ5_K: return fused_experts_launchers<akd::kQtQ5_K>();
+        case akd::kQtQ6_K: return fused_experts_launchers<akd::kQtQ6_K>();
+        case akd::kQtIQ4_XS: return fused_experts_launchers<akd::kQtIQ4_XS>();
+        default: return {};
+    }
+}
+
+// False if the layer has formats these kernels are not made for.
+bool fused_experts_of(const Layer& L, FusedExperts* f) {
+    if (L.sh_gate_inp.code != akd::kQtF32 || L.sh_gate.code != kTrunkCode || L.sh_up.code != kTrunkCode ||
+        L.sh_down.code != kTrunkCode || L.e_gate.code != L.e_up.code) {
+        return false;
+    }
+    *f = {fused_experts_fns(L.e_gate.code).in, fused_experts_fns(L.e_down.code).down};
+    return f->in.launch && f->down.launch;
+}
+
+void launch_fused_experts(const Q4Engine& e, const Layer& L, const FusedExperts& f) {
+    const Bufs& b = e.b;
+    f.in.launch(e, L);
+    k_experts_act<<<dim3(kFf / 256, kNUsed + 1), 256, 0, e.stream>>>(b.gs, b.us, b.swq, b.swd, b.pair_ptrs, b.eg, b.eu,
+                                                                     b.esq, b.esd);
+    f.down.launch(e, L);
+}
+
 // Runs one group of a layer's experts on every column that chose them (T <= kMaxCols). weights[x] is expert x's place
 // in VRAM, null if x is not in this group (its pairs are left to another one). group numbers the layer's groups from
 // 0: each has a host table of its own, because its copy may still be queued when the next one is filled.
@@ -932,9 +992,16 @@ ak_status launch_moe_hybrid(const Q4Engine& e, const Layer& L, const HybridPass&
     TRY(expert_group_of(L, &g));
     TRY(launch_router(e, L, hp.T));
     k_hand_post<<<1, 256, 0, s>>>(b.ids, b.cq, b.cd, h, hp.T, number);
-    TRY(launch_shared_expert(e, L, hp.T));
+    // One column runs the shared expert along with the others, after wait A: 5 launches less.
+    FusedExperts f;
+    const bool fused = hp.T == 1 && fused_experts_of(L, &f);
+    if (!fused) TRY(launch_shared_expert(e, L, hp.T));
     k_hand_table<<<1, kMaxPairs, 0, s>>>(h, b.pair_ptrs, pairs, number, hp.first, b.hand_idle);
-    launch_group(e, L, g, pairs);
+    if (fused) {
+        launch_fused_experts(e, L, f);
+    } else {
+        launch_group(e, L, g, pairs);
+    }
     k_hand_wait<<<1, 1, 0, s>>>(h, number, hp.first, b.hand_idle);
     k_hand_fetch<<<dim3(kD / 256, pairs), 256, 0, s>>>(h, b.pair_ptrs, b.ybuf);
     k_moe_reduce<<<dim3(kD / 256, hp.T), 256, 0, s>>>(b.ybuf, b.wts, b.sh, b.sg, b.blk);
@@ -1110,6 +1177,10 @@ ak_status load_kernels(const Q4Engine& e, const std::set<int>& codes) {
         TRY(expert_group_of(L, &g));
         for (const Launcher<GroupFn>& f : {g.gate_up, g.up, g.down}) {
             if (f.kernel) kernels.push_back(f.kernel);
+        }
+        FusedExperts f;
+        if (fused_experts_of(L, &f)) {
+            kernels.insert(kernels.end(), {f.in.kernel, kernel_of(k_experts_act), f.down.kernel});
         }
     }
     for (const void* k : kernels) {

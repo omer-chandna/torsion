@@ -842,6 +842,73 @@ fn pool_survives_1000_cycles() {
     });
 }
 
+/// The floating-point control register of this thread.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod float_env {
+    use std::arch::asm;
+
+    /// Round towards zero, and flush subnormals.
+    #[cfg(target_arch = "x86_64")]
+    pub const ODD: u64 = 0x1F80 | 0x6000 | 0x8040;
+    #[cfg(target_arch = "aarch64")]
+    pub const ODD: u64 = 0b11 << 22 | 1 << 24;
+
+    pub fn get() -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut value = 0u32;
+            // SAFETY: stores MXCSR in `value`.
+            unsafe { asm!("stmxcsr [{}]", in(reg) &mut value, options(nostack)) };
+            u64::from(value)
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let value: u64;
+            // SAFETY: only reads FPCR.
+            unsafe { asm!("mrs {}, fpcr", out(reg) value, options(nomem, nostack)) };
+            value
+        }
+    }
+
+    /// # Safety
+    /// Rust code assumes the default environment: compute nothing in floats until it is back.
+    pub unsafe fn set(value: u64) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `value` came from `get` or is `ODD`, both valid for MXCSR.
+        unsafe {
+            asm!("ldmxcsr [{}]", in(reg) &(value as u32), options(nostack))
+        };
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `value` came from `get` or is `ODD`, both valid for FPCR.
+        unsafe {
+            asm!("msr fpcr, {}", in(reg) value, options(nostack))
+        };
+    }
+}
+
+/// On some systems (Linux) a new thread inherits the floating-point environment of its creator. The
+/// workers must not, or the bits would depend on who computes what.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn pool_workers_do_not_inherit_the_float_environment() {
+    within_limit("pool_workers_do_not_inherit_the_float_environment", || {
+        let data = PoolData::new(24, 2);
+        let default = float_env::get();
+        // SAFETY: creating the pool computes nothing in floats, and the environment is restored.
+        let pool = unsafe {
+            float_env::set(float_env::ODD);
+            let pool = ExpertPool::new(4);
+            float_env::set(default);
+            pool
+        };
+        let mut pool = pool.expect("pool");
+        pool.begin().expect("begin");
+        for _ in 0..20 {
+            data.check("odd creator", &mut pool, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        }
+    });
+}
+
 /// Destroying a pool takes less than a second in every state it can be in.
 #[test]
 fn pool_is_destroyed_quickly_in_every_state() {

@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cfenv>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -153,6 +154,17 @@ bool contains(const Core&, const Cpu&) { return false; }
 void pin(std::thread&, const Core&) {}
 
 #endif
+
+// Round to nearest, keep subnormals. A new thread starts so on Windows, but on Linux with the settings of its creator.
+void set_default_float_env() {
+    std::fesetenv(FE_DFL_ENV);
+    // The flush-to-zero bits are no part of the C standard's environment: older C libraries leave them as they are.
+#if defined(_M_X64) || defined(__x86_64__)
+    _mm_setcsr(0x1F80);
+#elif defined(__aarch64__) && !defined(_MSC_VER)
+    __asm__ volatile("msr fpcr, %0" : : "r"(uint64_t{0}));
+#endif
+}
 
 // ---- Waiting
 
@@ -292,6 +304,7 @@ void ExpertPool::Impl::begin() {
 void ExpertPool::Impl::end() { set_state(State::Parked); }
 
 void ExpertPool::Impl::worker() {
+    set_default_float_env();
     for (;;) {
         {
             std::unique_lock<std::mutex> lock(mutex_);

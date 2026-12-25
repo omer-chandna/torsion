@@ -19,8 +19,9 @@ struct ExpertJob {
     float* out;  // [2048], not shared with another job
 };
 
-// One thread at a time may use a pool, but not always the same one. That thread must have the default floating-point
-// environment, as the workers have: the outputs then depend neither on the number of threads nor on scheduling.
+// One thread at a time may use a pool, but not always the same one. A thread that calls run must have the default
+// floating-point environment (round to nearest, no flush to zero). The workers set it for themselves, whatever thread
+// creates the pool. The outputs then depend neither on the number of threads nor on scheduling.
 class ExpertPool {
 public:
     // `threads` counts the thread that calls run, so threads - 1 workers are started, or fewer if the OS refuses.

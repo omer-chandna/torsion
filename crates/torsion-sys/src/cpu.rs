@@ -1,4 +1,6 @@
-//! Safe view of the CPU expert kernels' test entry (`native/include/torsion/cpu.h`).
+//! Safe view of the test entry of the CPU expert kernels (`native/include/torsion/cpu.h`).
+
+use std::ops::Range;
 
 use crate::engine::Status;
 
@@ -11,7 +13,8 @@ unsafe extern "C" {
         xq: *const i8,
         xd: *const f32,
         y: *mut f32,
-        rows: i32,
+        row0: i32,
+        row1: i32,
         k: i32,
     ) -> i32;
     fn torsion_cpu_expert_silu(x: f32) -> f32;
@@ -23,6 +26,13 @@ unsafe extern "C" {
         d: *mut f32,
         n: i32,
     ) -> i32;
+}
+
+fn check(status: i32) -> Result<(), Status> {
+    match status {
+        0 => Ok(()),
+        raw => Err(Status::from_raw(raw)),
+    }
 }
 
 /// Version of the kernels, slowest first.
@@ -84,16 +94,42 @@ pub fn gemv(
     rows: usize,
     k: usize,
 ) -> Result<Vec<f32>, Status> {
-    let need = format.row_bytes(k).checked_mul(rows);
+    let mut y = vec![0f32; rows];
+    gemv_rows(isa, format, w, xq, xd, &mut y, 0..rows, k)?;
+    Ok(y)
+}
+
+/// [`gemv`] for some rows of the matrix `w`: row `r` goes to `y[r]`, and the rest of `y` is left
+/// alone.
+///
+/// # Panics
+/// If a slice is shorter than `rows.end` and `k` ask for.
+#[allow(clippy::too_many_arguments)] // As the native function.
+pub fn gemv_rows(
+    isa: Isa,
+    format: Format,
+    w: &[u8],
+    xq: &[i8],
+    xd: &[f32],
+    y: &mut [f32],
+    rows: Range<usize>,
+    k: usize,
+) -> Result<(), Status> {
+    let need = format.row_bytes(k).checked_mul(rows.end);
     assert!(need.is_some_and(|n| w.len() >= n), "w is too short");
     assert!(xq.len() >= k && xd.len() >= k / 32, "xq or xd is too short");
-    let (Ok(c_rows), Ok(c_k)) = (i32::try_from(rows), i32::try_from(k)) else {
+    assert!(y.len() >= rows.end, "y is too short");
+    let (Ok(row0), Ok(row1), Ok(c_k)) = (
+        i32::try_from(rows.start),
+        i32::try_from(rows.end),
+        i32::try_from(k),
+    ) else {
         return Err(Status::Invalid);
     };
-    let mut y = vec![0f32; rows];
-    // SAFETY: the native side reads `rows` rows of `k` weights, `k` activations and `k / 32`
-    // scales, all checked above, writes `rows` floats, and refuses a `k` it cannot handle.
-    let status = unsafe {
+    // SAFETY: the native side reads rows below `rows.end` of `k` weights, `k` activations and
+    // `k / 32` scales and writes `y` below `rows.end`, all checked above. It refuses a `k` it cannot
+    // handle and a range that ends before it starts.
+    check(unsafe {
         torsion_cpu_gemv(
             isa as i32,
             format as i32,
@@ -101,14 +137,11 @@ pub fn gemv(
             xq.as_ptr(),
             xd.as_ptr(),
             y.as_mut_ptr(),
-            c_rows,
+            row0,
+            row1,
             c_k,
         )
-    };
-    match status {
-        0 => Ok(y),
-        raw => Err(Status::from_raw(raw)),
-    }
+    })
 }
 
 /// The routed experts' SiLU (`native/core/expert_act.h`), the same bits as on the GPU.
@@ -133,7 +166,7 @@ pub fn expert_swiglu_quant(
     let (mut q, mut d) = (vec![0i8; gate.len()], vec![0f32; gate.len() / 32]);
     // SAFETY: the native side reads `n` floats from each input, writes `n` values and `n / 32`
     // scales, and refuses an `n` that is not a multiple of 32.
-    let status = unsafe {
+    check(unsafe {
         torsion_cpu_expert_swiglu_quant(
             isa as i32,
             gate.as_ptr(),
@@ -142,9 +175,6 @@ pub fn expert_swiglu_quant(
             d.as_mut_ptr(),
             n,
         )
-    };
-    match status {
-        0 => Ok((q, d)),
-        raw => Err(Status::from_raw(raw)),
-    }
+    })?;
+    Ok((q, d))
 }

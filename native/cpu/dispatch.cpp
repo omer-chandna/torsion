@@ -114,13 +114,14 @@ void gemv(Isa isa, int code, const uint8_t* W, const ActBlock* acts, const int8_
 extern "C" int32_t torsion_cpu_best_isa(void) { return static_cast<int32_t>(torsion::cpu::best_isa()); }
 
 extern "C" torsion_status torsion_cpu_gemv(int32_t isa, int32_t code, const uint8_t* w, const int8_t* xq,
-                                           const float* xd, float* y, int32_t rows, int32_t k) {
+                                           const float* xd, float* y, int32_t row0, int32_t row1, int32_t k) {
     using namespace torsion::cpu;
     return torsion_guard([&]() -> torsion_status {
         if (!w || !xq || !xd || !y) return torsion_fail(TORSION_ERR_INVALID, "null argument");
         if (!is_expert_format(code)) return torsion_fail(TORSION_ERR_INVALID, "weight format code %d", code);
-        if (rows < 0 || k <= 0 || k % 256 != 0) {
-            return torsion_fail(TORSION_ERR_INVALID, "%d rows of %d values: need whole super-blocks of 256", rows, k);
+        if (row0 < 0 || row1 < row0) return torsion_fail(TORSION_ERR_INVALID, "rows %d to %d", row0, row1);
+        if (k <= 0 || k % 256 != 0) {
+            return torsion_fail(TORSION_ERR_INVALID, "rows of %d values: need whole super-blocks of 256", k);
         }
         if (isa < -1 || isa > static_cast<int32_t>(Isa::Avx512)) {
             return torsion_fail(TORSION_ERR_INVALID, "instruction set %d", isa);
@@ -130,14 +131,14 @@ extern "C" torsion_status torsion_cpu_gemv(int32_t isa, int32_t code, const uint
         }
         if (isa == -1) {
             const size_t row_bytes = akd::qt_bytes(code, static_cast<size_t>(k));
-            for (int32_t r = 0; r < rows; ++r) {
+            for (int32_t r = row0; r < row1; ++r) {
                 y[r] = akd::ref::qgemv_ll_dot(code, w + static_cast<size_t>(r) * row_bytes, xq, xd, k);
             }
             return TORSION_OK;
         }
         std::vector<ActBlock> acts(static_cast<size_t>(k) / 256);
         prepare_acts(xq, xd, k, acts.data());
-        gemv(static_cast<Isa>(isa), code, w, acts.data(), xq, xd, y, 0, rows, k);
+        gemv(static_cast<Isa>(isa), code, w, acts.data(), xq, xd, y, row0, row1, k);
         return TORSION_OK;
     });
 }

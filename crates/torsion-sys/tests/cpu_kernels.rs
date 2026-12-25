@@ -6,7 +6,7 @@
 use std::io::Write as _;
 use std::sync::Once;
 
-use torsion_sys::cpu::{Format, Isa, best_isa, expert_silu, expert_swiglu_quant, gemv};
+use torsion_sys::cpu::{Format, Isa, best_isa, expert_silu, expert_swiglu_quant, gemv, gemv_rows};
 use torsion_sys::engine::Status;
 
 const FORMATS: [Format; 5] = [
@@ -60,9 +60,13 @@ fn fp16(rng: &mut Rng, scales: Scales) -> u16 {
     }
 }
 
-/// `rows * k` weights: random bytes, with the blocks' fp16 fields drawn from `scales`.
+/// `ROWS * k` weights: random bytes, with the blocks' fp16 fields drawn from `scales`.
 fn weights(rng: &mut Rng, format: Format, k: usize, scales: Scales) -> Vec<u8> {
-    let mut w: Vec<u8> = (0..ROWS * format.row_bytes(k))
+    matrix(rng, format, ROWS, k, scales)
+}
+
+fn matrix(rng: &mut Rng, format: Format, rows: usize, k: usize, scales: Scales) -> Vec<u8> {
+    let mut w: Vec<u8> = (0..rows * format.row_bytes(k))
         .map(|_| rng.next() as u8)
         .collect();
     let (block, fields): (usize, &[usize]) = match format {
@@ -209,6 +213,42 @@ fn zero_scales_equal_the_reference() {
                 &vec![0.0; k / 32],
             );
             check("zero activations", format, k, &w, &vec![0; k], &xd);
+        }
+    }
+}
+
+/// The pool gives each thread some rows of a matrix: a range computes its own rows, with the bits of
+/// the whole, and writes nothing else.
+#[test]
+fn a_range_of_rows_equals_those_rows_of_the_whole() {
+    const ENDS: [usize; 7] = [0, 1, 8, 8, 31, 57, ROWS];
+    let untouched = f32::from_bits(0x7FC0_1234);
+    let mut rng = Rng(4);
+    for format in FORMATS {
+        for k in KS {
+            let w = weights(&mut rng, format, k, Scales::Close);
+            let (xq, xd) = (random_xq(&mut rng, k), random_xd(&mut rng, k));
+            let want = gemv(Isa::Reference, format, &w, &xq, &xd, ROWS, k).expect("reference");
+            for isa in isas().chain([Isa::Reference]) {
+                for ends in ENDS.windows(2) {
+                    let rows = ends[0]..ends[1];
+                    let mut y = [untouched; ROWS];
+                    gemv_rows(isa, format, &w, &xq, &xd, &mut y, rows.clone(), k)
+                        .expect("a supported instruction set runs");
+                    for (r, got) in y.iter().enumerate() {
+                        let want = if rows.contains(&r) {
+                            want[r]
+                        } else {
+                            untouched
+                        };
+                        assert_eq!(
+                            got.to_bits(),
+                            want.to_bits(),
+                            "{format:?}, K = {k}, {isa:?}, rows {rows:?}: row {r}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

@@ -12,6 +12,7 @@ use std::ffi::{CStr, c_char};
 unsafe extern "C" {
     fn torsion_abi_version() -> u32;
     fn torsion_native_version() -> *const c_char;
+    fn torsion_available_ram() -> u64;
     fn torsion_qwen4exp_ple_rows(
         tokens: *const i32,
         rank: i32,
@@ -45,6 +46,13 @@ pub fn qwen4exp_ple_rows(tokens: &[i32], rank: usize) -> [i32; 16] {
         );
     }
     out
+}
+
+/// Physical RAM in bytes that engines take as available when they allocate their RAM tier (0 if the
+/// system does not say). The CUDA plugin has its own copy of this function.
+pub fn available_ram() -> u64 {
+    // SAFETY: no arguments; reads a counter of the system.
+    unsafe { torsion_available_ram() }
 }
 
 /// The native ABI version this host was built against; must equal
@@ -96,6 +104,21 @@ mod tests {
         assert_eq!(
             check_abi(2).unwrap_err(),
             "native library ABI 2, expected 4"
+        );
+    }
+
+    /// The engine plans with `torsion-hw`'s figure and checks with this one: they must be the same
+    /// quantity. Other processes take and free memory between two readings.
+    #[test]
+    fn available_ram_is_the_hosts_figure() {
+        let ram = torsion_hw::detect().ram;
+        let native = available_ram();
+        assert!(native > 0 && native <= ram.total_bytes, "{native}");
+        let off = native.abs_diff(ram.available_bytes);
+        assert!(
+            off <= ram.total_bytes / 8,
+            "native {native}, host {}",
+            ram.available_bytes
         );
     }
 

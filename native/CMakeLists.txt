@@ -55,7 +55,7 @@ if(TORSION_TARGET_X86_64)
 endif()
 
 add_library(torsion_native STATIC core/version.cpp core/error.cpp core/registry.cpp core/toy_engine.cpp
-  core/ple_hash.cpp ${TORSION_CPU_SOURCES})
+  core/ple_hash.cpp core/host_ram.cpp ${TORSION_CPU_SOURCES})
 target_include_directories(torsion_native PUBLIC include PRIVATE . cuda)
 target_compile_definitions(torsion_native PRIVATE TORSION_VERSION_STRING="${TORSION_VERSION_FULL}")
 # The expert pool starts threads. crates/torsion-sys/build.rs repeats this for the final link.
@@ -77,6 +77,7 @@ if(TORSION_CUDA)
     engines/qwen35/qwen35_cuda.cu
     engines/qwen4exp/qwen4exp_cuda.cu
     core/error.cpp
+    core/host_ram.cpp
     ${TORSION_CPU_SOURCES})
   # qwen4exp reproduces llama.cpp's -use_fast_math arithmetic (ruling PF5); qwen35's TU stays untouched.
   set_source_files_properties(engines/qwen4exp/qwen4exp_cuda.cu PROPERTIES

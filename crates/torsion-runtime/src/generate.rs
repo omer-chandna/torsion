@@ -118,10 +118,8 @@ fn check(info: &torsion_sys::engine::ModelInfo, req: &GenRequest) -> Result<(), 
             )));
         }
     }
-    if !info.has_mtp {
-        return Err(RuntimeError::NoMtpHead);
-    }
-    if info.max_cols < 2 {
+    // An engine without an MTP head (greedy-only, e.g. qwen4exp in M3) decodes with `forward`.
+    if info.has_mtp && info.max_cols < 2 {
         return Err(RuntimeError::Contract(format!(
             "the engine takes {} columns per round; a draft needs 2",
             info.max_cols
@@ -156,6 +154,9 @@ fn check_round(plan: &Plan, out: &RoundOut) -> Result<(), RuntimeError> {
 }
 
 /// Generates from `req.prompt` with speculative decoding: the output equals plain greedy decoding.
+/// An engine without an MTP head (`ModelInfo::has_mtp == false`) decodes plain greedy instead, one
+/// `forward` column per token, with the same stop and streaming behaviour and no speculation
+/// statistics.
 ///
 /// With `req.reuse`, the slot (if any) is restored first and the prefill computes the prompt from
 /// `start`, taking the snapshots; the prefill is the first engine call after the restore.
@@ -169,6 +170,9 @@ pub fn generate<E: Engine>(
     on_tokens: &mut dyn FnMut(&[i32]) -> ControlFlow<()>,
 ) -> Result<GenOutput, RuntimeError> {
     check(e.info(), req)?;
+    if !e.info().has_mtp {
+        return generate_greedy(e, req, on_tokens);
+    }
     let max_k = K_MAX_COLS.min(e.info().max_cols) - 1;
     let (restore, start, snaps) = match &req.reuse {
         Some(r) => (r.restore, r.start, r.snaps.as_slice()),
@@ -268,6 +272,57 @@ pub fn generate<E: Engine>(
         prompt_ms,
         decode_ms,
         stats,
+    })
+}
+
+/// [`generate`] for an engine without an MTP head: prefill, then `forward` one column at a time.
+fn generate_greedy<E: Engine>(
+    e: &mut E,
+    req: &GenRequest,
+    on_tokens: &mut dyn FnMut(&[i32]) -> ControlFlow<()>,
+) -> Result<GenOutput, RuntimeError> {
+    let (restore, start, snaps) = match &req.reuse {
+        Some(r) => (r.restore, r.start, r.snaps.as_slice()),
+        None => (None, 0, &[][..]),
+    };
+    let t0 = Instant::now();
+    if let Some(slot) = restore {
+        e.restore(slot)?;
+    }
+    let mut g = e.prefill(req.prompt, start, snaps, false)?.first;
+    let prompt_ms = ms_since(t0);
+
+    let t1 = Instant::now();
+    let mut tokens = Vec::with_capacity(req.max_new);
+    let mut pos = req.prompt.len(); // g is chosen for this position, not yet fed
+    let finish = loop {
+        if req.stop.contains(&g) {
+            break Finish::Stop;
+        }
+        tokens.push(g);
+        let flow = on_tokens(&tokens[tokens.len() - 1..]);
+        if tokens.len() == req.max_new {
+            break Finish::Length;
+        }
+        if flow.is_break() {
+            break Finish::Cancelled;
+        }
+        let next = e.forward(&[g], pos)?;
+        let &[t] = next.as_slice() else {
+            return Err(RuntimeError::Contract(format!(
+                "forward over one column returned {} tokens",
+                next.len()
+            )));
+        };
+        g = t;
+        pos += 1;
+    };
+    Ok(GenOutput {
+        tokens,
+        finish,
+        prompt_ms,
+        decode_ms: ms_since(t1),
+        stats: SpecStats::default(),
     })
 }
 

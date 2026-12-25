@@ -44,6 +44,7 @@
 #include "error.h"
 #include "launch.h"
 #include "ops.cuh"
+#include "qtypes.h"
 
 #include "torsion/engine.h"
 
@@ -74,8 +75,6 @@ namespace {
 // the ANSI code page, so every file opens through std::filesystem::path, which MSVC opens as UTF-16.
 std::filesystem::path utf8_path(const char* path) { return std::filesystem::u8path(path); }
 
-enum { kF32 = 0, kQ8 = 8, kQ4K = 12, kQ6K = 14 };
-
 constexpr int kSnapSlots = 4;  // recurrent-state snapshot slots (the source's AK_Q35_CACHE_SLOTS)
 
 constexpr int kDk = 128;         // linear-attention head size (key and value)
@@ -104,7 +103,7 @@ __host__ __device__ inline int split_count(int seq) {  // slices covering keys [
 constexpr int kMaxCols = 12;     // widest decode / verify pass: 1 + 11 drafts
 constexpr int kSub = 8;          // delta-rule columns staged in shared memory at a time
 constexpr int kPfCols = 1024;    // default prefill chunk (tunable pf_cols); 512 -> 1024 cut TTFT 14-22% on coding prompts
-constexpr int kPfMin = 9;        // ranges of <= 9 tokens go through the GEMV path (measured crossover: GEMV 9 / 10 / 12
+constexpr int kPfMin = 9;        // sequences of <= 9 tokens go through the GEMV path (measured crossover: GEMV 9 / 10 / 12
                                  // columns 36 / 38 / 45 ms, a 13-token GEMM chunk 38 ms; it was 24, so 13-24 tokens took two
                                  // GEMV passes, >= 67 ms)
 
@@ -240,19 +239,18 @@ ak_status parse(const char* path, File* f) {
     return AK_OK;
 }
 
+// The kernel type code (qtypes.h) of a weight type qwen35's GEMVs and GEMMs take: Q8_0, Q4_K or Q6_K; else -1.
+int qcode(uint32_t t) {
+    const int c = akd::qt_code(t);
+    return c == akd::kQtQ8_0 || c == akd::kQtQ4_K || c == akd::kQtQ6_K ? c : -1;
+}
+
+// Bytes of a tensor of a type qwen35 reads (F32 or a qcode type), else 0.
 size_t tensor_bytes(const Tensor& t) {
     size_t n = 1;
     for (uint64_t d : t.dims) n *= d;
-    switch (t.type) {
-        case kF32: return n * 4;
-        case kQ8: return n / 32 * 34;
-        case kQ4K: return n / 256 * 144;
-        case kQ6K: return n / 256 * 210;
-        default: return 0;
-    }
+    return t.type == akd::kGgmlF32 || qcode(t.type) >= 0 ? akd::qt_bytes(akd::qt_code(t.type), n) : 0;
 }
-
-int qcode(uint32_t t) { return t == kQ8 ? 0 : (t == kQ4K ? 1 : (t == kQ6K ? 2 : -1)); }
 
 struct QMat {
     const uint8_t* w = nullptr;
@@ -367,7 +365,7 @@ struct ak_q35_model {
     int8_t* xq8 = nullptr;               // int8 prefill activations [pf_cols][max K]
     float *xd8 = nullptr, *xsd8 = nullptr;  // their per-32 scales and scale * sum
     int int8_max = 1 << 30;              // longest chunk the int8 path takes (tunable int8_max_cols; was AK_Q35_INT8_MAX)
-    int mmq_short = 0, mmq_long = 2;     // pipelined int8 GEMM configurations (mmq_dispatch; tunables mmq_short /
+    int mmq_short = 5, mmq_long = 5;     // pipelined int8 GEMM configurations (mmq_dispatch; tunables mmq_short /
                                          // mmq_long; were AK_Q35_MMQ_SHORT / AK_Q35_MMQ_LONG)
     float* splitk = nullptr;             // split-K partial sums of the int8 GEMMs [nsplit][T][rows]
     size_t splitk_n = 0;                 // its size in floats
@@ -1759,14 +1757,38 @@ Act act_hq(const Bufs& b) { return b.pf ? Act{nullptr, nullptr, b.a16} : Act{b.h
 Act act_aq(const Bufs& b) { return b.pf ? Act{nullptr, nullptr, b.a16} : Act{b.aq, b.ad, nullptr}; }
 Act act_fq(const Bufs& b) { return b.pf ? Act{nullptr, nullptr, b.a16} : Act{b.fq, b.fd, nullptr}; }
 
-// Pipelined int8 GEMM for one Q4_K / Q6_K matrix. BN tokens per block, S cp.async stages, MB blocks per SM; the
-// shared-memory limit is raised on first use of each instantiation (std::call_once: engines may run on any thread).
-template <int BN, int S, int MB>
+// Pipelined int8 GEMM for one Q4_K / Q6_K matrix. BN tokens per block, S cp.async stages, MB blocks per SM; U4 >= 0
+// runs the kernels on unpacked shared-memory tiles instead of k_mmq4 / k_mmq6: Q4_K matrices on k_mmq4u (loop order
+// U4), Q6_K matrices on k_mmq6u. The shared-memory limit is raised on first use of each instantiation
+// (std::call_once: engines may run on any thread).
+template <int BN, int S, int MB, int U4 = -1>
 void mmq_launch(const QMat& W, const int8_t* xq, const float* xd, const float* xsd, float* y, int T, int ldy,
                 int nsplit, cudaStream_t s) {
     using namespace akd::qgemm;
     static constexpr int S6 = S > 2 ? 2 : S;  // Q6_K's 176-byte weight rows: 3 stages of 64 tokens would exceed 99 KB
     const dim3 g((T + BN - 1) / BN, (W.rows + BM - 1) / BM, nsplit);
+    if constexpr (U4 >= 0) {
+        if (W.type == 1) {
+            static std::once_flag once;
+            std::call_once(once, [] {
+                cudaFuncSetAttribute(reinterpret_cast<const void*>(k_mmq4u<BN, S, false, U4>),
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(u4_smem_bytes<BN, S>()));
+            });
+            k_mmq4u<BN, S, false, U4>
+                <<<g, NT, u4_smem_bytes<BN, S>(), s>>>(W.w, xq, xd, xsd, y, W.rows, W.K, T, ldy, nsplit);
+        } else {
+            static std::once_flag once;
+            std::call_once(once, [] {
+                cudaFuncSetAttribute(reinterpret_cast<const void*>(k_mmq6u<BN, S>),
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(u6_smem_bytes<BN, S>()));
+            });
+            k_mmq6u<BN, S>
+                <<<g, NT, u6_smem_bytes<BN, S>(), s>>>(W.w, xq, xd, xsd, y, W.rows, W.K, T, ldy, nsplit);
+        }
+        return;
+    }
     if (W.type == 1) {
         static std::once_flag once;
         std::call_once(once, [] {
@@ -1784,33 +1806,79 @@ void mmq_launch(const QMat& W, const int8_t* xq, const float* xd, const float* x
     }
 }
 
-// Configurations (tunable mmq_short for chunks <= 64 tokens, default 0; mmq_long above, default 2):
+// Configurations (tunable mmq_short for chunks <= 64 tokens, mmq_long above, default 5 for both):
 //   0: BN 64, 3 stages, 1 block / SM     1: BN 64, 2 stages, 2 blocks / SM     2: BN 128, 2 stages, 1 block / SM
-// RTX 4060 GEMM ms per chunk (T = 64 / 128 / 256 / 512 / 1024):
+//   3: as 2 on k_mmq4u (loop order 0) / k_mmq6u            4: as 0 on k_mmq4u (loop order 1) / k_mmq6u
+//   5: by chunk length (mmq_pick): k_mmq4u / k_mmq6u with the smallest 32 / 64 / 96 / 128-token tile covering T
+// Q6_K matrices run k_mmq6 at the configuration's BN, at most 2 stages and its blocks per SM in configurations 0-2,
+// k_mmq6u at the configuration's BN and stages in 3-5. Configurations 0-2, RTX 4060 GEMM ms per chunk
+// (T = 64 / 128 / 256 / 512 / 1024, qwen-coder-kernel's gemm bench):
 //   0: 49.1 / 77.6 / 149.7 / 288.6 / 560.7   1: 54.8 / 83.9 / 155.0 / 296.4 / 572.4   2: 70.2 / 66.1 / 119.1 / 234.1 / 440.7
-// Tile size (data reuse) matters more than occupancy.
+// Tile size (data reuse) matters more than occupancy. All Q4_K GEMMs of one T-token chunk of Qwen3.8 9B (FFN gate +
+// up fused, 32 layers), ms, Nsight Compute, config 0 / 2 / 3 / 4:
+//   T = 64: 30.6 / 48.7 / 47.4 / 30.9   128: 53.3 / 51.8 / 47.4 / 51.0   256: 103.0 / 90.6 / 80.6 / 96.7
+//   512: 196.8 / 174.8 / 154.2 / 183.3   1024: 358.8 / 308.2 / 273.0 / 329.1
+// All Q6_K GEMMs of the same chunks (k_mmq6 in 0 / 2, k_mmq6u in 3 / 4):
+//   T = 64: 11.1 / 15.2 / 14.1 / 9.6   128: 17.7 / 15.3 / 14.0 / 14.4   256: 34.1 / 24.6 / 21.8 / 26.8
+//   512: 63.5 / 47.3 / 41.0 / 49.0   1024: 114.3 / 81.9 / 71.5 / 89.2
+// Kernel configurations mmq_pick may return besides 0-4: k_mmq4u / k_mmq6u with 32-token tiles (3 stages, loop order
+// 1) and with 96-token tiles (2 stages, loop order 1). Only value 5 reaches them.
+constexpr int kMmqU32 = 6, kMmqU96 = 7;
+
+// The kernel configuration tunable value cfg runs for a T-token chunk: 0-4 as given; 5 the unpacked-tile kernels with
+// the smallest token tile of 32 / 64 / 96 / 128 that covers T (one tile up to 128 tokens, so short chunks such as a
+// restored prefix's remainder do not compute a mostly empty 64- or 128-wide tile).
+int mmq_pick(int cfg, int T) {
+    if (cfg != 5) return cfg;
+    return T <= 32 ? kMmqU32 : T <= 64 ? 4 : T <= 96 ? kMmqU96 : 3;
+}
+
+// Token tile (BN) of a picked configuration; pf_chunk_len cuts chunks in whole tiles of it.
+int mmq_tile(int pick) {
+    return pick == kMmqU32 ? 32 : pick == kMmqU96 ? 96 : pick == 2 || pick == 3 ? 128 : 64;
+}
+
+// One int8 GEMM in a picked configuration (mmq_pick).
 void mmq_dispatch(const QMat& W, const int8_t* xq, const float* xd, const float* xsd, float* y, int T, int ldy,
                   int cfg, int nsplit, cudaStream_t s) {
     if (cfg == 1) mmq_launch<64, 2, 2>(W, xq, xd, xsd, y, T, ldy, nsplit, s);
     else if (cfg == 2) mmq_launch<128, 2, 1>(W, xq, xd, xsd, y, T, ldy, nsplit, s);
+    else if (cfg == 3) mmq_launch<128, 2, 1, 0>(W, xq, xd, xsd, y, T, ldy, nsplit, s);
+    else if (cfg == 4) mmq_launch<64, 3, 1, 1>(W, xq, xd, xsd, y, T, ldy, nsplit, s);
+    else if (cfg == kMmqU32) mmq_launch<32, 3, 1, 1>(W, xq, xd, xsd, y, T, ldy, nsplit, s);
+    else if (cfg == kMmqU96) mmq_launch<96, 2, 1, 1>(W, xq, xd, xsd, y, T, ldy, nsplit, s);
     else mmq_launch<64, 3, 1>(W, xq, xd, xsd, y, T, ldy, nsplit, s);
 }
 
-// Fused FFN gate + up + SiLU (k_mmq4<..., GLU>): fp16 silu(gate) * up of T columns into o16 (ff apart). Activations
-// must already be quantized (xq8 / xd8 / xsd8).
-template <int BN, int S>
+// Fused FFN gate + up + SiLU (k_mmq4<..., GLU>, or k_mmq4u<..., GLU, U4> when U4 >= 0): fp16 silu(gate) * up of T
+// columns into o16 (ff apart). Activations must already be quantized (xq8 / xd8 / xsd8).
+template <int BN, int S, int U4 = -1>
 void glu_launch(const QMat& G, const QMat& U, const int8_t* xq, const float* xd, const float* xsd, __half* o16, int T,
                 cudaStream_t s) {
     using namespace akd::qgemm;
-    static std::once_flag once;
-    std::call_once(once, [] {
-        cudaFuncSetAttribute(reinterpret_cast<const void*>(k_mmq4<BN, S, 1, 0, true>),
-                             cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(p4_smem_bytes<BN, S>()));
-    });
     const dim3 g((T + BN - 1) / BN, (G.rows + BM / 2 - 1) / (BM / 2), 1);
-    k_mmq4<BN, S, 1, 0, true><<<g, NT, p4_smem_bytes<BN, S>(), s>>>(G.w, xq, xd, xsd, reinterpret_cast<float*>(o16),
-                                                                     G.rows, G.K, T, G.rows, 1, U.w);
+    if constexpr (U4 >= 0) {
+        static std::once_flag once;
+        std::call_once(once, [] {
+            cudaFuncSetAttribute(reinterpret_cast<const void*>(k_mmq4u<BN, S, true, U4>),
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(u4_smem_bytes<BN, S>()));
+        });
+        k_mmq4u<BN, S, true, U4><<<g, NT, u4_smem_bytes<BN, S>(), s>>>(
+            G.w, xq, xd, xsd, reinterpret_cast<float*>(o16), G.rows, G.K, T, G.rows, 1, U.w);
+    } else {
+        static std::once_flag once;
+        std::call_once(once, [] {
+            cudaFuncSetAttribute(reinterpret_cast<const void*>(k_mmq4<BN, S, 1, 0, true>),
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(p4_smem_bytes<BN, S>()));
+        });
+        k_mmq4<BN, S, 1, 0, true><<<g, NT, p4_smem_bytes<BN, S>(), s>>>(
+            G.w, xq, xd, xsd, reinterpret_cast<float*>(o16), G.rows, G.K, T, G.rows, 1, U.w);
+    }
 }
+
+// Floats of split-K partials the split choice budgets for a chunk of kPfCols columns (4 splits of a d-row matrix over
+// 256 tokens). prefill_splits chooses against this fixed budget; ensure_pf scales the scratch to the real chunk length.
+size_t splitk_budget(const ak_q35_model* m) { return static_cast<size_t>(4) * 256 * m->d; }
 
 // K splits for one int8 GEMM launch. Blocks run one per SM, so a grid of `blocks` takes ceil(blocks / n_sm) waves;
 // with 4096-row matrices and short chunks that is 1.33 or 2.67 waves, and the last wave leaves most SMs idle.
@@ -1826,7 +1894,7 @@ int splitk_choose(const ak_q35_model* m, int blocks, int per_sm, int K, int T, i
     double best_t = t1;
     for (int z = 2; z <= m->splitk_max; ++z) {
         if (sb % z != 0 || sb / z < 4) continue;
-        if (static_cast<size_t>(z) * T * rows > m->splitk_n) continue;
+        if (static_cast<size_t>(z) * T * rows > splitk_budget(m)) continue;
         const double t = std::ceil(static_cast<double>(z) * blocks / slots) / z;
         // Measured (benchmarks/gemm_bench.cu): the wave model overstates small gains (the reduction pass and the
         // shorter per-block K loops cost something), so only split when it predicts at least 20% less time.
@@ -1838,7 +1906,26 @@ int splitk_choose(const ak_q35_model* m, int blocks, int per_sm, int K, int T, i
     return best;
 }
 
+// K splits of one matrix in prefill, a function of the matrix shape and the SM count only: the count splitk_choose
+// picks for a full chunk of kPfCols columns with the 128-wide tile and one block per SM (the default configuration),
+// whatever pf_cols, mmq_short and mmq_long are. A column's sums then depend neither on the length of the chunk it ran
+// in (a restored prefix ran in the chunks of an earlier request and must give the bits of a fresh prefill of the whole
+// sequence) nor on a tunable (every value of pf_cols and the mmq configurations is arithmetic-preserving). Splits
+// change the order of the K sum (k_splitk_sum adds the planes); the tile configuration does not (k_mmq4 / k_mmq4u and
+// k_mmq6 / k_mmq6u accumulate each output over K in the same order for every BN, stage count and loop order). The
+// scratch is sized for the chosen splits at the largest chunk (ensure_pf): z * T * rows <= splitk_budget * pf_cols /
+// kPfCols for every T <= pf_cols.
+int prefill_splits(const ak_q35_model* m, const QMat& W) {
+    using akd::qgemm::BM;
+    constexpr int T = kPfCols, bn = 128;
+    const int blocks = ((T + bn - 1) / bn) * ((W.rows + BM - 1) / BM);
+    return splitk_choose(m, blocks, 1, W.K, T, W.rows);
+}
+
 // y = A (or [A; B]) x for T columns of b's activations.
+// Prefill (b.pf) is exact across chunkings only on the int8 path (prefill_splits). The fp16 fused kernel and cuBLAS
+// (Q8_0 matrices, or tunables that turn the int8 path off) still choose their kernels by T; with the default tunables
+// no matrix of the Qwen3.8 9B Q4_K_M reaches them (it has only Q4_K and Q6_K matrices).
 ak_status mm(ak_q35_model* m, const Bufs& b, const QMat& A, const QMat* B, Act a, float* y, int ystride, int T) {
     if (!b.pf) return gemv(A, B, a.q, a.d, y, ystride, T, m->stream);
     // Q6_K: rows must start 16-byte aligned for k_mmq6's 16-byte copies (K % 2048 == 0: every Q6_K matrix here)
@@ -1857,13 +1944,15 @@ ak_status mm(ak_q35_model* m, const Bufs& b, const QMat& A, const QMat* B, Act a
                                                                                    W.rows, W.K, T, ystride, m->qdiag);
             };
             if (m->qdiag != 2) {  // pipelined cp.async kernels (qdiag 2: the plain register-staged ones)
-                const int cfg = T <= 64 ? m->mmq_short : m->mmq_long;
-                const int bn = cfg == 2 ? 128 : 64;
-                const int blocks = ((T + bn - 1) / bn) * ((W.rows + BM - 1) / BM);
-                const int z = splitk_choose(m, blocks, cfg == 1 ? 2 : 1, W.K, T, W.rows);
+                const int cfg = mmq_pick(T <= 64 ? m->mmq_short : m->mmq_long, T);
+                const int z = prefill_splits(m, W);
                 if (z == 1) {
                     mmq_dispatch(W, m->xq8, m->xd8, m->xsd8, yy, T, ystride, cfg, 1, s);
                 } else {
+                    if (static_cast<size_t>(z) * T * W.rows > m->splitk_n) {  // scratch sized by ensure_pf
+                        ak_set_error("qwen35: split-K partial sums exceed the scratch buffer");
+                        return AK_ERR_INVALID;
+                    }
                     mmq_dispatch(W, m->xq8, m->xd8, m->xsd8, m->splitk, T, W.rows, cfg, z, s);
                     k_splitk_sum<<<dim3((W.rows + 255) / 256, T), 256, 0, s>>>(m->splitk, z, W.rows, T, yy, ystride);
                 }
@@ -1987,8 +2076,12 @@ ak_status emit_ffn(ak_q35_model* m, const Bufs& b, const Layer& L, int T, Prof* 
     if (glu) {  // gate + up + SiLU in one GEMM, straight to the fp16 down-projection input
         using namespace akd::qgemm;
         k_quant_x8<<<dim3(L.wgate.K / 256, T), 256, 0, s>>>(hq.h, L.wgate.K, m->xq8, m->xd8, m->xsd8);
-        const int cfg = T <= 64 ? m->mmq_short : m->mmq_long;
+        const int cfg = mmq_pick(T <= 64 ? m->mmq_short : m->mmq_long, T);
         if (cfg == 2) glu_launch<128, 2>(L.wgate, L.wup, m->xq8, m->xd8, m->xsd8, fq.h, T, s);
+        else if (cfg == 3) glu_launch<128, 2, 0>(L.wgate, L.wup, m->xq8, m->xd8, m->xsd8, fq.h, T, s);
+        else if (cfg == 4) glu_launch<64, 3, 1>(L.wgate, L.wup, m->xq8, m->xd8, m->xsd8, fq.h, T, s);
+        else if (cfg == kMmqU32) glu_launch<32, 3, 1>(L.wgate, L.wup, m->xq8, m->xd8, m->xsd8, fq.h, T, s);
+        else if (cfg == kMmqU96) glu_launch<96, 2, 1>(L.wgate, L.wup, m->xq8, m->xd8, m->xsd8, fq.h, T, s);
         else glu_launch<64, 3>(L.wgate, L.wup, m->xq8, m->xd8, m->xsd8, fq.h, T, s);
         st = ck(cudaGetLastError());
         mark(p, s, kKGemvGateUp);
@@ -2289,8 +2382,9 @@ ak_status ensure_pf(ak_q35_model* m) {
         if (st == AK_OK) st = dalloc_n(m, &m->xq8, kmax * cols);
         if (st == AK_OK) st = dalloc_n(m, &m->xd8, kmax / 32 * cols);
         if (st == AK_OK) st = dalloc_n(m, &m->xsd8, kmax / 32 * cols);
-        // split-K partials: room for 4 splits of a d-row matrix over 256 tokens (16 MB); larger cases do not split
-        m->splitk_n = static_cast<size_t>(4) * 256 * m->d;
+        // split-K partials: prefill_splits chooses within splitk_budget (4 splits of a d-row matrix over 256 tokens)
+        // for kPfCols columns, so a chunk of up to `cols` columns needs that budget scaled by cols / kPfCols
+        m->splitk_n = (splitk_budget(m) * static_cast<size_t>(cols) + kPfCols - 1) / kPfCols;
         if (st == AK_OK) st = dalloc_n(m, &m->splitk, m->splitk_n);
     }
     if (st == AK_OK && !m->plan_only) {
@@ -2304,29 +2398,45 @@ ak_status ensure_pf(ak_q35_model* m) {
     return AK_OK;
 }
 
-// Feed the prompt: chunks of up to pf_cols tokens through the GEMM path while more than kPfMin tokens remain, the
-// rest kMaxCols at a time through the GEMV path. Afterwards the greedy next token is d_arg[*last_col], its hidden is
-// dec.hbuf column *last_col and its logits m->logits column *last_col. With fill_mtp, the MTP KV cache gets every
-// prompt pair (h_i, t_{i+1}).
+// Next GEMM chunk length for `rem` tokens left: the balanced share ceil(rem / parts), parts = ceil(rem / pf_cols),
+// rounded up to a whole token tile (mmq_tile of the configuration the share picks) so the last tile of every chunk but
+// the final one is full, and never past the remainder or pf_cols. Rounding never moves a chunk into another band of
+// configuration 5: each band's upper edge (32, 64, 96) is a multiple of its tile.
+int pf_chunk_len(const ak_q35_model* m, int rem) {
+    const int parts = (rem + m->pf_cols - 1) / m->pf_cols;
+    const int share = (rem + parts - 1) / parts;
+    const int tile = mmq_tile(mmq_pick(share <= 64 ? m->mmq_short : m->mmq_long, share));
+    return std::min(rem, std::min(m->pf_cols, (share + tile - 1) / tile * tile));
+}
+
+// Feed the prompt: a sequence of more than kPfMin tokens runs in chunks of up to pf_cols tokens through the GEMM path,
+// a shorter one kMaxCols at a time through the GEMV path. Afterwards the greedy next token is d_arg[*last_col], its
+// hidden is dec.hbuf column *last_col and its logits m->logits column *last_col. With fill_mtp, the MTP KV cache gets
+// every prompt pair (h_i, t_{i+1}).
 // Only positions [begin, end) are processed (end < 0: n); MTP pairs still look ahead to prompt[end] when end < n.
 // snaps: {position, slot} pairs, increasing, in (begin, end]: the recurrent state after prompt[0, position) is saved
 // into the slot. Each is taken inside the pass that covers it (SnapReq), so snapshots do not split the prompt.
-// GEMM chunks are balanced (rem tokens -> ceil(rem / pf_cols) equal chunks), so no remainder of <= kPfMin tokens is
-// left for the GEMV path, which reads all weights once per kMaxCols tokens.
+// GEMM chunks are balanced (rem tokens -> ceil(rem / pf_cols) near-equal shares), each share rounded up to a whole
+// token tile and capped by pf_cols and the tokens left (pf_chunk_len): a chunk ends in a partial tile only when it is
+// the last one or when pf_cols is not a multiple of the tile.
+// The path follows the whole sequence length n, not the range left: after a restore (begin > 0) even a remainder of
+// one token takes the GEMM path when n does, because the two paths round differently (Q8_1 activations from fp32 and
+// split attention, against fp16 activations and unsplit attention) and the result must equal a fresh prefill of n.
+// Within a path a column's arithmetic does not depend on its chunk (prefill_splits; the GEMV kernels are bit-identical
+// across widths), so where the chunks fall does not matter either.
 ak_status prefill(ak_q35_model* m, const int32_t* prompt, int n, int use_graph, bool fill_mtp, int* last_col,
                   int begin = 0, int end = -1, const std::vector<std::pair<int, int>>* snaps = nullptr) {
     ak_status st = AK_OK;
     cudaStream_t s = m->stream;
     if (end < 0) end = n;
     size_t next_snap = 0;
+    const bool gemm = n > kPfMin && !m->no_pf;
+    if (gemm) st = ensure_pf(m);
     for (int s0 = begin; s0 < end && st == AK_OK;) {
         const int rem = end - s0;
         int T;
-        const bool gemm = rem > kPfMin && !m->no_pf && (st = ensure_pf(m)) == AK_OK;
-        if (st != AK_OK) break;
         if (gemm) {
-            const int parts = (rem + m->pf_cols - 1) / m->pf_cols;
-            T = std::min(m->pf_cols, (rem + parts - 1) / parts);
+            T = pf_chunk_len(m, rem);
         } else {
             T = std::min(kMaxCols, rem);
         }
@@ -2425,7 +2535,7 @@ struct Loader {
         if (t) {
             for (uint64_t dd : t->dims) count *= dd;
         }
-        if (!t || t->type != kF32 || count != n) {
+        if (!t || t->type != akd::kGgmlF32 || count != n) {
             ak_set_error(("qwen35: expected f32 tensor " + name).c_str());
             return AK_ERR_INVALID;
         }
@@ -2779,11 +2889,12 @@ ak_status load(ak_q35_model* m, const char* path, const File& f, int interval) {
     return st;
 }
 
-// Whether a prefill chunk (kPfMin + 1 .. pf_cols columns) would expand some matrix to fp16 for cuBLAS, which
-// allocates pf_gemm's w16 scratch: mm takes the int8 path up to int8_max columns, pf_gemm the fused kernel up to
-// qgemm_max. (The fused gate + up path implies the int8 conditions, so pairs are judged as mm2 would run them.)
+// Whether a prefill chunk (1 .. pf_cols columns; a remainder after a restore may be a single column) would expand some
+// matrix to fp16 for cuBLAS, which allocates pf_gemm's w16 scratch: mm takes the int8 path up to int8_max columns,
+// pf_gemm the fused kernel up to qgemm_max. (The fused gate + up path implies the int8 conditions, so pairs are judged
+// as mm2 would run them.)
 bool needs_w16(const ak_q35_model* m) {
-    const int64_t lo = kPfMin + 1;
+    const int64_t lo = 1;
     const int64_t hi = std::max<int64_t>(lo, std::min(m->pf_cols, 4096));
     auto int8_ok = [](const QMat& W) { return (W.type == 1 && W.K % 256 == 0) || (W.type == 2 && W.K % 2048 == 0); };
     auto uses = [&](const QMat& A, const QMat* B) {
@@ -2884,8 +2995,8 @@ const torsion_tunable kTunables[kTCount] = {
     {"glu_fused", 1, 0, 1, 1, nullptr},
     {"kv8", 1, 0, 1, 0, nullptr},
     {"pf_cols", 0, kPfMin + 1, 4096, kPfCols, nullptr},
-    {"mmq_short", 0, 0, 2, 0, nullptr},
-    {"mmq_long", 0, 0, 2, 2, nullptr},
+    {"mmq_short", 0, 0, 5, 5, nullptr},
+    {"mmq_long", 0, 0, 5, 5, nullptr},
     {"draft_vocab", 0, 1, 1 << 30, 65536, nullptr},
 };
 
@@ -3054,7 +3165,9 @@ torsion_status check_slot(int32_t slot, const char* fn) {
 // Engine ABI
 // ------------------------------------------------------------------------------------------------
 
-torsion_status q_vram_bytes(const char* gguf, int32_t max_seq, const int32_t* tunables, uint64_t* out) {
+// ABI v3: qwen35 has no experts and reads nothing through the host, so placement and io are ignored.
+torsion_status q_vram_bytes(const char* gguf, int32_t max_seq, const int32_t* tunables, const torsion_placement*,
+                            uint64_t* out) {
     return torsion_guard([&]() -> torsion_status {
         if (!gguf || !out) return torsion_fail(TORSION_ERR_INVALID, "vram_bytes: NULL argument");
         *out = 0;
@@ -3098,8 +3211,8 @@ torsion_status init_device(int* dev, size_t* free_b, size_t* total_b) {
     return st == AK_OK ? TORSION_OK : TORSION_ERR_DEVICE;
 }
 
-torsion_status q_create(const char* gguf, int32_t max_seq, const int32_t* tunables, torsion_engine** out,
-                        torsion_model_info* info) {
+torsion_status q_create(const char* gguf, int32_t max_seq, const int32_t* tunables, const torsion_placement*,
+                        const torsion_host_io*, torsion_engine** out, torsion_model_info* info) {
     return torsion_guard([&]() -> torsion_status {
         if (!gguf || !out || !info) return torsion_fail(TORSION_ERR_INVALID, "create: NULL argument");
         *out = nullptr;
@@ -3521,6 +3634,10 @@ torsion_status q_profile(torsion_engine* e, float* ms, int32_t* count, int32_t n
     return TORSION_OK;
 }
 
+torsion_status q_expert_stats(torsion_engine*, torsion_expert_stats*) {
+    return torsion_fail(TORSION_ERR_UNSUPPORTED, "expert_stats: qwen35 has no experts");
+}
+
 const char* const kArchitectures[] = {"qwen35"};
 
 }  // namespace
@@ -3529,7 +3646,7 @@ const torsion_engine_desc& torsion_qwen35_cuda_desc() {
     static const torsion_engine_desc desc = {
         "qwen35",     "cuda",    kArchitectures, 1,         80,        kTunables, kTCount,
         q_vram_bytes, q_create,  q_destroy,      q_prefill, q_forward, q_round,   q_commit,
-        q_snapshot,   q_restore, q_drop_slot,    q_profile,
+        q_snapshot,   q_restore, q_drop_slot,    q_profile, q_expert_stats,
     };
     return desc;
 }

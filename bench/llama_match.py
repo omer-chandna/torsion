@@ -2,6 +2,14 @@
 
     python bench/llama_match.py --model <gguf path> [--llama-bin <llama.cpp build/bin>] [--torsion <torsion binary>]
         [--n 64] [--port 8091] [--path-add <folder with the CUDA runtime DLLs for llama.cpp>]
+        [--reference <frozen reference json> [--dry-run]]
+
+--model is the GGUF file (for a split model, its first shard); it is read for the chat template.
+
+--reference (for example bench/data/qwen4_35b_reference.json) takes llama.cpp's output from a frozen file instead of
+running llama-completion: each task's `greedy_text` is the reference text, and `greedy_tokens` its token ids (--n must equal
+their count). --llama-bin is then not needed. --dry-run loads and validates the reference against the
+prompt file and the chat template, prints a summary and exits, without starting `torsion serve`.
 
 The llama.cpp folder comes from --llama-bin or LLAMA_CPP_BIN. For each of the six chat requests of
 bench/data/coding_prompts.json it runs
@@ -12,7 +20,9 @@ bench/data/coding_prompts.json it runs
 and compares the first --n generated tokens as text. If the server splits reasoning from content, the two are joined
 back with the closing think tag before comparing.
 
-The gate (spec success criterion) is that all six prompts agree on the first 64 tokens. Exit status 0 if so.
+Exit status 0 if all six prompts agree on the first 64 tokens, which is the gate (spec success criterion) for qwen35.
+qwen4exp is gated on logit distance instead (`qwen4exp_logits_are_within_llama_cpp_spread` in qwen4exp_gpu.rs): for it
+this comparison is only informative, and it does not pass.
 Exact agreement over long runs is not expected: near-tied logits flip on rounding differences between two correct
 implementations, so past 64 tokens the first character that differs is only reported, not judged.
 """
@@ -49,10 +59,13 @@ def post(url: str, body: dict, timeout: int) -> dict:
 class Serve:
     """`torsion serve` on 127.0.0.1:port for the lifetime of the `with` block."""
 
-    def __init__(self, exe: Path, port: int, ctx: int, timeout: int):
+    def __init__(self, exe: Path, port: int, ctx: int, timeout: int, ram_budget: str | None = None):
         self.base = f"http://127.0.0.1:{port}"
         self.log = tempfile.NamedTemporaryFile("w+", suffix=".log", delete=False, encoding="utf-8")
-        self.proc = subprocess.Popen([str(exe), "serve", "--port", str(port), "--ctx", str(ctx)], stdout=self.log,
+        cmd = [str(exe), "serve", "--port", str(port), "--ctx", str(ctx)]
+        if ram_budget is not None:
+            cmd += ["--ram-budget", str(ram_budget)]
+        self.proc = subprocess.Popen(cmd, stdout=self.log,
                                      stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -118,6 +131,40 @@ def llama_text(exe: Path, model: str, prompt: str, n: int, env: dict, timeout: i
     return p.stdout
 
 
+def load_reference(path: Path, tasks: list[dict], template: str, n: int) -> dict[str, str]:
+    """name -> llama.cpp's greedy text, from a frozen reference file; dies if the file does not fit this run."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    entries = data.get("tasks")
+    if not isinstance(entries, list) or [e.get("name") for e in entries] != [t["name"] for t in tasks]:
+        die(f"{path}: tasks differ from bench/data/coding_prompts.json (names or order)")
+    ref = {}
+    for e, t in zip(entries, tasks):
+        if e["prompt_text"] != llama_baseline.render(template, t["messages"]):
+            die(f"{path}: task {e['name']!r}: prompt_text is not what this GGUF's chat template renders")
+        pt = e.get("prompt_tokens")
+        if not isinstance(pt, list) or not pt or not all(isinstance(x, int) for x in pt):
+            die(f"{path}: task {e['name']!r} has missing or malformed prompt_tokens")
+        if len(e["greedy_tokens"]) != n:
+            die(f"{path}: task {e['name']!r} has {len(e['greedy_tokens'])} greedy tokens, --n is {n}")
+        if not e.get("greedy_text"):
+            die(f"{path}: task {e['name']!r} has no greedy_text")
+        ref[e["name"]] = e["greedy_text"]
+    return ref
+
+
+def check_split_shards(model: Path) -> None:
+    """If `model` is shard 1 of a split GGUF (`-00001-of-NNNNN.gguf`), verify all sibling shards exist."""
+    import re
+    m = re.search(r"-00001-of-(\d{5})\.gguf$", model.name)
+    if not m:
+        return
+    count = int(m.group(1))
+    for i in range(2, count + 1):
+        sib = model.with_name(model.name.replace("-00001-of-", f"-{i:05d}-of-"))
+        if not sib.is_file():
+            die(f"split GGUF shard {i}/{count} not found beside shard 1: {sib}")
+
+
 def agree_len(a: str, b: str) -> int:
     return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
 
@@ -131,22 +178,30 @@ def main() -> None:
     ap.add_argument("--n", type=int, default=64, help="tokens to compare")
     ap.add_argument("--port", type=int, default=8091)
     ap.add_argument("--ctx", type=int, default=8192)
+    ap.add_argument("--ram-budget", default=None, help="optional --ram-budget GB passed to torsion serve")
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--path-add", action="append", default=[], help="folder prepended to PATH (CUDA runtime DLLs)")
+    ap.add_argument("--reference", help="frozen llama.cpp output (json) to compare against instead of running llama.cpp")
+    ap.add_argument("--dry-run", action="store_true", help="with --reference: validate the file and exit")
     args = ap.parse_args()
 
-    if not args.llama_bin:
-        die("give --llama-bin or set LLAMA_CPP_BIN to llama.cpp's build/bin folder")
     suffix = ".exe" if os.name == "nt" else ""
-    llama = Path(args.llama_bin) / f"llama-completion{suffix}"
-    if not llama.is_file():
-        die(f"{llama} not found")
+    llama: Path | None = None
+    if not args.reference:
+        if not args.llama_bin:
+            die("give --llama-bin or set LLAMA_CPP_BIN to llama.cpp's build/bin folder, or --reference")
+        llama = Path(args.llama_bin) / f"llama-completion{suffix}"
+        if not llama.is_file():
+            die(f"{llama} not found")
+    if args.dry_run and not args.reference:
+        die("--dry-run needs --reference")
     exe = Path(args.torsion) if args.torsion else ROOT / "target" / "release" / f"torsion{suffix}"
-    if not exe.is_file():
+    if not exe.is_file() and not args.dry_run:
         die(f"{exe} not found; build it with `cargo build --release --features cuda` or pass --torsion")
     model = Path(args.model)
     if not model.is_file():
         die(f"{model} is not a file; --model must be a GGUF path")
+    check_split_shards(model)
     env = dict(os.environ)
     if args.path_add:
         env["PATH"] = os.pathsep.join(args.path_add + [env.get("PATH", "")])
@@ -154,10 +209,18 @@ def main() -> None:
     tasks = json.loads((ROOT / "bench" / "data" / "coding_prompts.json").read_text(encoding="utf-8"))["tasks"]
     template = llama_baseline.chat_template(str(model))
     agreeing = 0
-    # llama.cpp first, so that only one of the two holds the GPU at a time
-    ref = {t["name"]: llama_text(llama, str(model), llama_baseline.render(template, t["messages"]), args.n, env,
-                                 args.timeout) for t in tasks}
-    with Serve(exe, args.port, args.ctx, args.timeout) as serve:
+    if args.reference:
+        ref = load_reference(Path(args.reference), tasks, template, args.n)
+        if args.dry_run:
+            print(f"{args.reference}: {len(ref)} tasks, rendered prompt_text and greedy_tokens count ({args.n}) "
+                  f"validated (prompt_tokens present); dry run, nothing started")
+            return
+    else:
+        assert llama is not None
+        # llama.cpp first, so that only one of the two holds the GPU at a time
+        ref = {t["name"]: llama_text(llama, str(model), llama_baseline.render(template, t["messages"]), args.n, env,
+                                     args.timeout) for t in tasks}
+    with Serve(exe, args.port, args.ctx, args.timeout, args.ram_budget) as serve:
         for t in tasks:
             ours, n_ours = torsion_text(serve, str(model), t["messages"], args.n, args.timeout)
             theirs = ref[t["name"]]

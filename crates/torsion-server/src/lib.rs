@@ -49,6 +49,7 @@ mod app;
 mod model;
 mod openai;
 pub mod parse;
+pub mod placement;
 mod proxy;
 mod render;
 mod responses;

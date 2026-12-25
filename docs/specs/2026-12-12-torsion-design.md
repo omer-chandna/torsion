@@ -60,8 +60,13 @@ Measured on the author's machine (RTX 4060 8 GB on PCIe 4.0 x8, Ryzen 5 7600X, 3
   pulled in (see M6) rather than lowering the bar.
 - **`qwen35` engine within 3% of qwen-coder-kernel** on its own benchmarks, same logits hash for the same build
   flags.
-- **Greedy output matches llama.cpp** for the first 64 tokens on 6 of 6 benchmark prompts, both engines (same check
-  as `benchmarks/llama_match.py`).
+- **Output agrees with llama.cpp** on the 6 benchmark prompts:
+  - `qwen35`: greedy output matches for the first 64 tokens on 6 of 6 (same check as `benchmarks/llama_match.py`).
+  - `qwen4exp`: the logits are no farther from llama.cpp's reference configuration than llama.cpp's two farthest
+    recorded configurations are from each other (0.389). The distance is measured along the reference's 64 tokens of
+    each prompt: the RMS over its top 20 tokens of the logit difference less its mean, averaged over the 384
+    positions. Changed from the 64-token match on 2026-12-25 (author's decision), after measuring: llama.cpp's own
+    configurations do not match each other for 64 tokens on this model (`docs/perf/2026-12-18-qwen4exp.md`).
 - **Context, Qwen4 35B-A3B at Q4_K_M** (my proposal): ≥ 256K usable context on the author's machine, with decode at
   256K no more than 15% slower than at 32K, and the KV quality suite (§7) passing in the default KV mode.
 - OpenCode completes a multi-step agent task against `torsion serve` with tool calls.
@@ -533,7 +538,7 @@ catalog uses Unsloth's files by default and lists `ggml-org/Qwen4-35B-A3B-GGUF` 
 | M0 | Scaffolding | Cargo workspace, CMake native lib built from `build.rs`, CI green on 3 OSes, license, CONTRIBUTING |
 | M1 | Hardware + catalog | `torsion hw`, `recommend` (with estimator), `pull`, local GGUF discovery, GGUF parser + tests |
 | M2 | Engine ABI + `qwen35/cuda` + server | port lands; numbers within 3% of qwen-coder-kernel; OpenCode works against `torsion serve` |
-| M3 | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers | greedy matches llama.cpp 64 tokens on 6/6; GPU-only expert streaming from pinned RAM |
+| M3 | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers | logits within llama.cpp's own spread on the 6 prompts (§2); GPU-only expert streaming from pinned RAM |
 | M4 | SSD tier + 2-layer lookahead | Q4_K_M and Q6_K run on the 8 GB card; per-layer hit rates reported; fitted correction evaluated |
 | M5 | Hybrid CPU expert compute + autotuner | AVX-512/AVX2 expert kernels bit-identical to GPU; autotuner chooses compute location |
 | M6 | Speculative decoding, prefix cache, compressed + tiered KV (6.8) on qwen4exp, then the performance push | every success criterion in §2 met; **v1.0 release** |

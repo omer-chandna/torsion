@@ -1,0 +1,16 @@
+[package]
+name = "torsion-plan"
+description = "Placement planner: VRAM expert cache, pinned RAM tier and file tier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+torsion-gguf = { path = "../torsion-gguf" }
+torsion-hw = { path = "../torsion-hw" }
+thiserror = "2"
+
+[dev-dependencies]
+torsion-gguf = { path = "../torsion-gguf", features = ["testutil"] }
+tempfile = "3"

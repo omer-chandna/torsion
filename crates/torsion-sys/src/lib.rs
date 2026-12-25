@@ -1,18 +1,54 @@
 //! Raw bindings to the Torsion native library (C ABI).
 
 pub mod engine;
+pub mod io;
 pub mod plugin;
+
+pub use io::{HostIo, Placement, ShardIo};
 
 use std::ffi::{CStr, c_char};
 
 unsafe extern "C" {
     fn torsion_abi_version() -> u32;
     fn torsion_native_version() -> *const c_char;
+    fn torsion_qwen4exp_ple_rows(
+        tokens: *const i32,
+        rank: i32,
+        eos_token_id: i32,
+        multipliers: *const u64,
+        head_offsets: *const u64,
+        head_vocab_sizes: *const u64,
+        out: *mut i32,
+    );
+}
+
+/// Computes the 16 PLE n-gram table row indices for `tokens[rank]` using Qwen4 35B-A3B's
+/// default hash parameters (facts §3.6), via the native `ple_hash.h` shared with `qwen4exp/cuda`.
+pub fn qwen4exp_ple_rows(tokens: &[i32], rank: usize) -> [i32; 16] {
+    assert!(
+        rank < tokens.len(),
+        "rank {rank} >= tokens.len() {}",
+        tokens.len()
+    );
+    let mut out = [0i32; 16];
+    // SAFETY: `tokens` has at least `rank + 1` elements; NULL tables select the Qwen4 defaults.
+    unsafe {
+        torsion_qwen4exp_ple_rows(
+            tokens.as_ptr(),
+            i32::try_from(rank).expect("rank fits i32"),
+            248_044,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            out.as_mut_ptr(),
+        );
+    }
+    out
 }
 
 /// The native ABI version this host was built against; must equal
 /// `TORSION_ABI_VERSION` in `native/include/torsion/engine.h`.
-pub const EXPECTED_ABI_VERSION: u32 = 2;
+pub const EXPECTED_ABI_VERSION: u32 = 3;
 
 /// Ok when `found` is the ABI version this host expects.
 pub fn check_abi(found: u32) -> Result<(), String> {
@@ -53,7 +89,12 @@ mod tests {
         assert_eq!(check_abi(EXPECTED_ABI_VERSION), Ok(()));
         assert_eq!(
             check_abi(7).unwrap_err(),
-            "native library ABI 7, expected 2"
+            "native library ABI 7, expected 3"
+        );
+        // A v2 library (no placement, no host io) must be refused, not run with a mismatched create.
+        assert_eq!(
+            check_abi(2).unwrap_err(),
+            "native library ABI 2, expected 3"
         );
     }
 

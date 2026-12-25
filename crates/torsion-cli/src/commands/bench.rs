@@ -8,7 +8,9 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use torsion_gguf::GgufFile;
 use torsion_runtime::{GenOutput, GenRequest, generate};
+use torsion_server::placement::place;
 use torsion_server::{ModelSource, ServeError};
+use torsion_sys::engine::Engine;
 use torsion_tokenizer::{ChatTemplate, Tokenizer};
 
 /// The six coding prompts, as `bench/llama_baseline.py` and qwen-coder-kernel's
@@ -36,6 +38,13 @@ pub struct Args {
     /// Write the results (per task speed and generated tokens) to this JSON file.
     #[arg(long)]
     output: Option<PathBuf>,
+    /// RAM for the experts' RAM tier, in GB (models with routed experts). Default: the RAM
+    /// available at load minus `memory.ram_safety_gb`.
+    #[arg(long, value_name = "GB", value_parser = commands::parse_ram_budget)]
+    ram_budget: Option<u64>,
+    /// Context length in tokens (default: 32768).
+    #[arg(long, default_value_t = CTX)]
+    ctx: usize,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +75,7 @@ fn round(x: f64, places: i32) -> f64 {
 
 pub fn run(args: Args) -> Result<()> {
     let cfg = commands::load_config()?;
+    let ram_safety = cfg.ram_safety_bytes();
     let catalog = commands::load_catalog()?;
     let source = CliModelSource::from_config(cfg, catalog);
     let spec = source.resolve(&args.model).map_err(|e| match e {
@@ -84,16 +94,41 @@ pub fn run(args: Args) -> Result<()> {
         .iter()
         .map(|t| {
             let text = template
-                .render(&t.messages, None)
+                .render(&t.messages, None, &serde_json::json!({}))
                 .with_context(|| format!("rendering task `{}`", t.name))?;
             Ok(tok.encode(&text))
         })
         .collect::<Result<_>>()?;
 
-    let mut engine = spec
-        .engine
-        .create(&spec.gguf, CTX, &[])
-        .with_context(|| format!("cannot load `{}`", spec.name))?;
+    // A model with routed experts gets a placement (VRAM cache, RAM tier, file tier); the others
+    // are created as before.
+    let placed = place(
+        &spec.engine,
+        &spec.gguf,
+        &torsion_hw::detect,
+        args.ctx,
+        &[],
+        args.ram_budget,
+        ram_safety,
+    )
+    .map_err(|e| anyhow::anyhow!("cannot load `{}`: {e}", spec.name))?;
+    let mut engine = match &placed {
+        None => spec.engine.create(&spec.gguf, args.ctx, &[]),
+        Some(p) => {
+            eprintln!("placement: {}", p.plan);
+            for n in &p.plan.notes {
+                eprintln!("note: {n}");
+            }
+            spec.engine.create_with(
+                &spec.gguf,
+                p.plan.ctx as usize,
+                &[],
+                Some(&p.placement),
+                Some(p.io.clone()),
+            )
+        }
+    }
+    .with_context(|| format!("cannot load `{}`", spec.name))?;
     let go = |e: &mut _, prompt: &[i32], max_new: usize| -> Result<GenOutput> {
         let req = GenRequest {
             prompt,
@@ -160,17 +195,48 @@ pub fn run(args: Args) -> Result<()> {
     }
     let mean = geomean(&best_tps);
     println!("geometric mean decode: {mean:.1} tok/s");
+    let stats = engine.expert_stats().ok();
+    if let Some(st) = &stats {
+        let total_hits: u64 = st.hits.iter().sum();
+        let pct = |h: u64| {
+            if total_hits > 0 {
+                100.0 * h as f64 / total_hits as f64
+            } else {
+                0.0
+            }
+        };
+        println!(
+            "experts: VRAM {:.1}% ({}), RAM {:.1}% ({}, {:.2} GB in), FILE {:.1}% ({}, {:.2} GB in), stall {:.1} ms",
+            pct(st.hits[0]),
+            st.hits[0],
+            pct(st.hits[1]),
+            st.hits[1],
+            st.bytes_in[1] as f64 / 1e9,
+            pct(st.hits[2]),
+            st.hits[2],
+            st.bytes_in[2] as f64 / 1e9,
+            st.stall_ms,
+        );
+    }
     if let Some(path) = &args.output {
-        let doc = json!({
+        let mut doc = json!({
             "model": spec.name,
             "engine": spec.engine.name(),
             "suite": args.suite,
-            "ctx": CTX,
+            "ctx": engine.info().max_seq,
             "n_gen": suite.n_gen,
             "reps": args.reps,
             "tasks": rows,
             "decode_tps_geomean": round(mean, 2),
         });
+        if let Some(st) = &stats {
+            doc["expert_stats"] = json!({
+                "hits": st.hits,
+                "bytes_in": st.bytes_in,
+                "stall_ms": round(st.stall_ms, 2),
+                "layer_hits": st.layer_hits,
+            });
+        }
         let text = serde_json::to_string_pretty(&doc)? + "\n";
         std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
     }

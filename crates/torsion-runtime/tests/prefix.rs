@@ -382,6 +382,26 @@ fn snap_points_pick_system_end_last_user_reply_and_generation_prompt() {
     assert_eq!(snap_points(&late, IM_START, &user, &tool_user), [3, 7]);
 }
 
+/// Qwen4 puts a tool result in its own `<|im_start|>tool` message, not in a `user` one. Such a
+/// message is not a real user message, so the reply after the last real user message is still the
+/// point, and the tool message itself is no snap point.
+#[test]
+fn snap_points_treat_a_tool_message_as_not_a_user_message() {
+    const TOOL: i32 = 11;
+    let user = [USER];
+    let tool_user = [USER, NL, TOOL_RESPONSE];
+    // system | user | assistant | tool | assistant | generation prompt
+    let ids = [
+        IM_START, 1, NL, 2, //  0: system
+        IM_START, USER, NL, 3, //  4: user
+        IM_START, 4, NL, 4, //  8: assistant (the reply after the last real user message)
+        IM_START, TOOL, NL, 5, //  12: tool
+        IM_START, 4, NL, 4, //  16: assistant
+        IM_START, 4, NL, //  20: generation prompt
+    ];
+    assert_eq!(snap_points(&ids, IM_START, &user, &tool_user), [4, 8, 20]);
+}
+
 // ---------------------------------------------------------------------------------------------
 // The Qwen3.8 tokenizer and chat template
 

@@ -23,6 +23,7 @@ use torsion_tokenizer::{ChatTemplate, Tokenizer};
 
 use crate::openai::{ApiError, ChatRequest, Completion, new_id, now};
 use crate::parse::{Delta, OutputParser, extract_tool_calls, split_cut_off_call};
+use crate::placement::{self, PlaceError};
 use crate::usage::{Record, Served, UsageLog};
 
 // --------------------------------------------------------------------------------- public types
@@ -90,6 +91,11 @@ pub struct ServerConfig {
     /// Context length in tokens (the engine's KV cache size).
     pub ctx: usize,
     pub kv: KvMode,
+    /// RAM for an engine's expert tier (`--ram-budget`); `None` = RAM available at load minus
+    /// `ram_safety`.
+    pub ram_budget: Option<u64>,
+    /// RAM kept free of model data when `ram_budget` is `None` (`memory.ram_safety_gb`).
+    pub ram_safety: u64,
     /// The engine is dropped after this long without a request.
     pub idle_unload: Duration,
     /// A streaming Messages response sends a `ping` event when nothing else was sent for this long.
@@ -117,6 +123,8 @@ impl Default for ServerConfig {
             port: 8090,
             ctx: 32768,
             kv: KvMode::Fp16,
+            ram_budget: None,
+            ram_safety: torsion_plan::RAM_SAFETY_BYTES,
             idle_unload: Duration::from_secs(3600),
             ping_every: Duration::from_secs(10),
             models_timeout: Duration::from_secs(5),
@@ -151,8 +159,6 @@ pub enum Unusable {
     Incomplete,
     /// The file is not a readable GGUF, or names no architecture.
     NotGguf,
-    /// The model has no MTP head, which decoding needs.
-    NoMtpHead,
     /// The engine or the tokenizer refuses the file.
     Unsupported,
 }
@@ -164,7 +170,6 @@ impl Unusable {
             Self::NoEngine => "engine_unavailable",
             Self::Incomplete => "incomplete_model",
             Self::NotGguf => "invalid_gguf",
-            Self::NoMtpHead => "no_mtp_head",
             Self::Unsupported => "unsupported_model",
         }
     }
@@ -253,6 +258,8 @@ pub(crate) fn spawn(
         rx,
         ctx: cfg.ctx,
         kv: cfg.kv,
+        ram_budget: cfg.ram_budget,
+        ram_safety: cfg.ram_safety,
         idle: cfg.idle_unload,
         source,
         hook,
@@ -292,6 +299,8 @@ struct Worker {
     rx: Receiver<Job>,
     ctx: usize,
     kv: KvMode,
+    ram_budget: Option<u64>,
+    ram_safety: u64,
     idle: Duration,
     source: Arc<dyn ModelSource>,
     hook: Hook,
@@ -401,7 +410,14 @@ impl Worker {
             return Ok(());
         }
         self.unload();
-        let l = load(spec, key, self.ctx, self.kv)?;
+        let l = load(
+            spec,
+            key,
+            self.ctx,
+            self.kv,
+            self.ram_budget,
+            self.ram_safety,
+        )?;
         self.loaded = Some(l);
         (self.hook)(Event::Loaded);
         Ok(())
@@ -429,7 +445,7 @@ impl Worker {
         let tools = req.active_tools();
         let text = t
             .template
-            .render(&req.messages, Some(&tools))
+            .render(&req.messages, Some(&tools), &serde_json::json!({}))
             .map_err(|e| ApiError::invalid(format!("cannot render the conversation: {e}")))?;
         let ids = t.tok.encode(&text);
         let prompt = ids.len();
@@ -444,12 +460,8 @@ impl Worker {
             None => room,
         };
         if let Some(floor) = req.output_floor {
-            // The wording Claude Code recognizes, so it compacts the conversation (spec §10 d).
             if prompt.saturating_add(floor) > ctx {
-                return Err(ApiError::context_length(format!(
-                    "prompt is too long: {prompt} tokens > {} maximum",
-                    ctx.saturating_sub(floor)
-                )));
+                return Err(prompt_too_long(prompt, floor, ctx));
             }
             max_new = max_new.min(room);
         }
@@ -464,12 +476,15 @@ impl Worker {
         // swapped.
         self.ensure_loaded(&spec)?;
         let l = self.loaded.as_mut().expect("loaded above");
+        max_new = fit_engine_ctx(
+            prompt,
+            max_new,
+            req.max_new().is_some(),
+            req.output_floor,
+            l.engine.info().max_seq,
+        )?;
 
-        let mut parser = if text.ends_with("<think>\n") {
-            OutputParser::starting_in_think()
-        } else {
-            OutputParser::new()
-        };
+        let mut parser = parser_for_prompt(&text);
         let stops = req.stop_strings();
         let (id, created) = (new_id(), now());
         let model = spec.name.clone();
@@ -680,20 +695,71 @@ fn load_text(path: &Path) -> Result<Text, (Unusable, String)> {
     })
 }
 
-/// What a created engine must offer for the server to use it: an MTP head, since decoding is
-/// speculative.
-fn check_loaded(name: &str, info: &ModelInfo) -> Result<(), ApiError> {
-    if info.has_mtp {
-        Ok(())
+/// The output parser for a rendered prompt: one that ends inside `<think>` (the generation prompt
+/// of Qwen3.5, `<think>\n`, or of Qwen4, `<think>`) starts in the thinking section.
+fn parser_for_prompt(text: &str) -> OutputParser {
+    if text.ends_with("<think>\n") || text.ends_with("<think>") {
+        OutputParser::starting_in_think()
     } else {
+        OutputParser::new()
+    }
+}
+
+/// What a created engine must offer for the server to use it: at least one decode column, or two
+/// when speculative decoding (`has_mtp`) is enabled. Greedy-only engines (`has_mtp == false`, e.g.
+/// `qwen4exp` in M3) decode through plain `forward`.
+fn check_loaded(name: &str, info: &ModelInfo) -> Result<(), ApiError> {
+    if info.max_cols < 1 || (info.has_mtp && info.max_cols < 2) {
         Err(unusable(
-            Unusable::NoMtpHead,
+            Unusable::Unsupported,
             format!(
-                "`{name}` has no MTP head, which decoding needs; use a GGUF that keeps the \
-                 model's MTP layer"
+                "`{name}` reports max_cols = {} (has_mtp = {}), which cannot decode",
+                info.max_cols, info.has_mtp
             ),
         ))
+    } else {
+        Ok(())
     }
+}
+
+/// The refusal of an agent request whose prompt leaves less than `floor` tokens of a context of
+/// `ctx`. The wording Claude Code recognizes, so it compacts the conversation (spec §10 d).
+fn prompt_too_long(prompt: usize, floor: usize, ctx: usize) -> ApiError {
+    ApiError::context_length(format!(
+        "prompt is too long: {prompt} tokens > {} maximum",
+        ctx.saturating_sub(floor)
+    ))
+}
+
+/// The completion budget once the engine is loaded: its context can be smaller than the one
+/// asked for (the placement planner lowers it when VRAM is short). A budget the user did not set
+/// is cut to fit; one they set that does not fit is refused. An agent request (`floor`, the output
+/// it must have room for) always sets a budget: it is cut too, and past the floor the agent is told
+/// that its prompt is too long, exactly as before the load.
+fn fit_engine_ctx(
+    prompt: usize,
+    max_new: usize,
+    explicit: bool,
+    floor: Option<usize>,
+    engine_ctx: usize,
+) -> Result<usize, ApiError> {
+    if let Some(floor) = floor {
+        if prompt.saturating_add(floor) > engine_ctx {
+            return Err(prompt_too_long(prompt, floor, engine_ctx));
+        }
+        return Ok(max_new.min(engine_ctx - prompt));
+    }
+    if prompt.saturating_add(max_new) <= engine_ctx {
+        return Ok(max_new);
+    }
+    if !explicit && prompt < engine_ctx {
+        return Ok(engine_ctx - prompt);
+    }
+    Err(ApiError::context_length(format!(
+        "this request needs {prompt} prompt tokens plus {max_new} completion tokens, but the \
+         model is loaded with a context of {engine_ctx} tokens (the context was lowered to fit \
+         the GPU's memory); shorten the conversation or lower max_tokens"
+    )))
 }
 
 /// A 500 for a load that failed in a way that may not last (memory, the device, I/O).
@@ -710,19 +776,51 @@ fn load(
     key: (PathBuf, String),
     ctx: usize,
     kv: KvMode,
+    ram_budget: Option<u64>,
+    ram_safety: u64,
 ) -> Result<Loaded, ApiError> {
     let tunables = tunable_values(&spec.engine, kv).map_err(load_failed)?;
-    let engine = spec
-        .engine
-        .create(&spec.gguf, ctx, &tunables)
-        .map_err(|e| {
-            let m = format!("cannot load `{}`: {e}", spec.name);
-            if e.status == Status::Unsupported {
-                unusable(Unusable::Unsupported, m)
-            } else {
-                load_failed(m)
+    // An engine with routed experts gets a placement; the planner may lower the context.
+    let placed = placement::place(
+        &spec.engine,
+        &spec.gguf,
+        &torsion_hw::detect,
+        ctx,
+        &tunables,
+        ram_budget,
+        ram_safety,
+    )
+    .map_err(|e| match e {
+        PlaceError::DoesNotFit(m) => unusable(
+            Unusable::Unsupported,
+            format!("`{}` does not fit this machine: {m}", spec.name),
+        ),
+        PlaceError::Failed(m) => load_failed(format!("cannot load `{}`: {m}", spec.name)),
+    })?;
+    let created = match &placed {
+        None => spec.engine.create(&spec.gguf, ctx, &tunables),
+        Some(p) => {
+            eprintln!("[serve] placement: {}", p.plan);
+            for n in &p.plan.notes {
+                eprintln!("[serve] note: {n}");
             }
-        })?;
+            spec.engine.create_with(
+                &spec.gguf,
+                p.plan.ctx as usize,
+                &tunables,
+                Some(&p.placement),
+                Some(p.io.clone()),
+            )
+        }
+    };
+    let engine = created.map_err(|e| {
+        let m = format!("cannot load `{}`: {e}", spec.name);
+        if e.status == Status::Unsupported {
+            unusable(Unusable::Unsupported, m)
+        } else {
+            load_failed(m)
+        }
+    })?;
     let info = engine.info();
     // On failure `engine` is dropped here, so nothing stays loaded.
     check_loaded(&spec.name, info)?;
@@ -761,15 +859,59 @@ mod tests {
         }
     }
 
-    /// Decoding needs the MTP head: without one, the load fails with a 400 (every request would
-    /// fail anyway) instead of leaving a model loaded that answers each request with a 500.
     #[test]
-    fn a_model_without_an_mtp_head_is_refused_at_load() {
-        let e = check_loaded("m", &info(false)).unwrap_err();
+    fn a_lowered_engine_context_cuts_or_refuses_the_budget() {
+        // Fits: untouched.
+        assert_eq!(fit_engine_ctx(10, 100, true, None, 4096).unwrap(), 100);
+        // A default budget is cut to what the engine has.
+        assert_eq!(fit_engine_ctx(10, 5000, false, None, 4096).unwrap(), 4086);
+        // An explicit one that does not fit, or a prompt that fills the context, is refused.
+        assert!(fit_engine_ctx(10, 5000, true, None, 4096).is_err());
+        assert!(fit_engine_ctx(4096, 5000, false, None, 4096).is_err());
+    }
+
+    /// Agents always send a large `max_tokens`. When the planner lowered the context, their budget is
+    /// cut to it, and a prompt that leaves too little room gets the wording that makes Claude Code
+    /// compact, with the engine's context and not the configured one.
+    #[test]
+    fn a_lowered_engine_context_cuts_or_compacts_an_agent_request() {
+        let fit = |prompt| fit_engine_ctx(prompt, 32000, true, Some(1024), 16384);
+        assert_eq!(fit(10_000).unwrap(), 6384);
+        assert_eq!(fit(15_360).unwrap(), 1024);
+        let e = fit(15_361).unwrap_err();
         assert_eq!(e.status, StatusCode::BAD_REQUEST);
-        assert_eq!(e.code, Some("no_mtp_head"));
-        assert_eq!(e.param, Some("model"));
-        assert!(e.message.contains("MTP"), "{}", e.message);
+        assert_eq!(
+            e.message,
+            "prompt is too long: 15361 tokens > 15360 maximum"
+        );
+    }
+
+    #[test]
+    fn a_greedy_only_engine_is_accepted_at_load() {
+        assert!(check_loaded("m", &info(false)).is_ok());
         assert!(check_loaded("m", &info(true)).is_ok());
+        let mut bad = info(true);
+        bad.max_cols = 1;
+        let e = check_loaded("m", &bad).unwrap_err();
+        assert_eq!(e.status, StatusCode::BAD_REQUEST);
+        assert_eq!(e.code, Some("unsupported_model"));
+        assert_eq!(e.param, Some("model"));
+    }
+
+    #[test]
+    fn a_prompt_ending_in_think_starts_in_the_thinking_section() {
+        for prompt in [
+            "<|im_start|>assistant\n<think>\n",
+            "<|im_start|>assistant\n<think>",
+        ] {
+            let d = parser_for_prompt(prompt).feed("plan</think>done");
+            assert_eq!(
+                (d.reasoning.as_str(), d.content.as_str()),
+                ("plan", "done"),
+                "{prompt:?}"
+            );
+        }
+        let d = parser_for_prompt("<|im_start|>assistant\n").feed("plain");
+        assert_eq!((d.reasoning.as_str(), d.content.as_str()), ("", "plain"));
     }
 }

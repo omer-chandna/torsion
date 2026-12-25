@@ -376,6 +376,47 @@ fn first_diff<T: PartialEq>(a: &[T], b: &[T]) -> Option<usize> {
     a.iter().zip(b).position(|(x, y)| x != y)
 }
 
+/// Asserts that a request served from a restored prefix gave the same bits as the same request on
+/// a pristine engine: the first-token logits bitwise, and the tokens.
+fn assert_restore_equals_fresh(what: &str, reused: &Turn2, fresh: &Turn2, n_ids: usize) {
+    println!(
+        "{what}: {n_ids} ids, restored at {} (remainder {})",
+        reused.start,
+        n_ids - reused.start
+    );
+    assert!(reused.start > 0, "{what}: the request restored a slot");
+    assert_eq!(fresh.start, 0, "{what}: the pristine engine ran from 0");
+    let logit_diff = first_diff(
+        &reused
+            .logits
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        &fresh.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+    );
+    let max_abs = reused
+        .logits
+        .iter()
+        .zip(&fresh.logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    println!(
+        "{what}: first token {} vs {}; first differing logit {:?}, max |diff| {}",
+        reused.first, fresh.first, logit_diff, max_abs
+    );
+    let tok_diff = first_diff(&reused.tokens, &fresh.tokens);
+    println!(
+        "{what}: first differing token {tok_diff:?} of {}",
+        fresh.tokens.len()
+    );
+    assert_eq!(
+        logit_diff, None,
+        "{what}: first-token logits differ bitwise"
+    );
+    assert_eq!(tok_diff, None, "{what}: the tokens differ");
+    assert_eq!(reused.tokens.len(), fresh.tokens.len(), "{what}");
+}
+
 /// A restored prefix plus the suffix prefill gives the same bits as one pass over the whole
 /// prompt, which the batched prefill puts at risk: it chooses its GEMM kernels by chunk length. The
 /// baseline is truly fresh: a new engine and a new cache fed only turn 2's ids, so it splits at
@@ -396,38 +437,156 @@ fn prefix_restore_equals_fresh() {
         two_turns(&mut e, &c, &p2, false, n)
     };
     println!(
-        "turn 1 {} ids, turn 2 {} ids; points {:?} then {:?}; restored at {}",
+        "turn 1 {} ids, turn 2 {} ids; points {:?} then {:?}",
         c.turn1.len(),
         c.turn2.len(),
         p1,
         p2,
-        reused.start
     );
-    assert!(reused.start > 0, "the follow-up restored a slot");
-    assert_eq!(fresh.start, 0);
-    let logit_diff = first_diff(
-        &reused
-            .logits
-            .iter()
-            .map(|x| x.to_bits())
-            .collect::<Vec<_>>(),
-        &fresh.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-    );
-    let max_abs = reused
-        .logits
+    assert_restore_equals_fresh("full reply", &reused, &fresh, c.turn2.len());
+}
+
+/// What one request gives through a prefix cache on `e`, after the `history` prompts ran on the
+/// same engine through the same cache (8 tokens each): the first-token logits of a hand-run
+/// prefill, and `n` tokens through `PrefixCache::generate`. Each run replays the history on a new
+/// cache, so both see the same slots.
+fn through_cache(
+    e: &mut NativeEngine,
+    model: &ModelText,
+    history: &[&[i32]],
+    ids: &[i32],
+    n: usize,
+) -> Turn2 {
+    let slots = e.info().n_snapshot_slots;
+    let primed = |e: &mut NativeEngine| {
+        let mut cache = PrefixCache::new(slots);
+        for h in history {
+            cache
+                .generate(e, &req(h, 8), &model.points(h), &mut |_| {
+                    ControlFlow::Continue(())
+                })
+                .expect("an earlier request");
+        }
+        cache
+    };
+    let pts = model.points(ids);
+    let mut cache = primed(e);
+    let (start, p) = prefill_cached(e, &mut cache, ids, &pts);
+    let mut cache = primed(e);
+    let r = cache
+        .generate(e, &req(ids, n), &pts, &mut |_| ControlFlow::Continue(()))
+        .expect("the request");
+    assert_eq!(r.cached_tokens, start);
+    assert_eq!(r.out.tokens[0], p.first);
+    Turn2 {
+        start,
+        logits: p.logits.expect("logits"),
+        first: p.first,
+        tokens: r.out.tokens,
+    }
+}
+
+/// `ids` after `history` on one engine, then `ids` alone on a pristine engine (a new `create`).
+fn restored_and_fresh(
+    model: &ModelText,
+    history: &[&[i32]],
+    ids: &[i32],
+    n: usize,
+) -> (Turn2, Turn2) {
+    let reused = {
+        let mut e = create();
+        through_cache(&mut e, model, history, ids, n)
+    };
+    let fresh = {
+        let mut e = create();
+        through_cache(&mut e, model, &[], ids, n)
+    };
+    (reused, fresh)
+}
+
+/// The messages of one coding task in `bench/data/coding_prompts.json`.
+fn task_messages(name: &str) -> Vec<serde_json::Value> {
+    read_json("../../bench/data/coding_prompts.json")["tasks"]
+        .as_array()
+        .expect("tasks")
         .iter()
-        .zip(&fresh.logits)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
-    println!(
-        "first token {} vs {}; first differing logit {:?}, max |diff| {}",
-        reused.first, fresh.first, logit_diff, max_abs
+        .find(|t| t["name"] == name)
+        .unwrap_or_else(|| panic!("prompts for task {name}"))["messages"]
+        .as_array()
+        .expect("messages")
+        .clone()
+}
+
+/// The reference reply of a task, as text.
+fn reference_reply(model: &ModelText, name: &str, tokens: usize) -> String {
+    let tasks = tasks();
+    let t = tasks
+        .iter()
+        .find(|t| t.name == name)
+        .unwrap_or_else(|| panic!("task {name}"));
+    model.tok.decode(&t.greedy[..tokens])
+}
+
+/// A client resends the same conversation: the request restores the snapshot at the start of the
+/// generation prompt and prefills only the few ids after it (at most 9, the GEMV path's range).
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN35_GGUF"]
+fn restore_of_a_resent_prompt_equals_fresh() {
+    let _gpu = gpu();
+    let model = ModelText::load();
+    let ids = model.render(&task_messages("refactor"), None);
+    let (reused, fresh) = restored_and_fresh(&model, &[&ids], &ids, 64);
+    let rest = ids.len() - reused.start;
+    assert!(
+        (1..=9).contains(&rest),
+        "the resent prompt left {rest} ids to prefill"
     );
-    let tok_diff = first_diff(&reused.tokens, &fresh.tokens);
-    println!("first differing token {tok_diff:?} of {}", n);
-    assert_eq!(logit_diff, None, "first-token logits differ bitwise");
-    assert_eq!(tok_diff, None, "the second turn's tokens differ");
-    assert_eq!(reused.tokens.len(), fresh.tokens.len());
+    assert_restore_equals_fresh("resent prompt", &reused, &fresh, ids.len());
+}
+
+/// An agent step that adds a few dozen ids: a short reply and a short follow-up after a long
+/// first turn, so the restored request prefills one chunk of 30-120 ids.
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN35_GGUF"]
+fn restore_with_a_short_remainder_equals_fresh() {
+    let _gpu = gpu();
+    let model = ModelText::load();
+    let mut messages = task_messages("refactor");
+    let turn1 = model.render(&messages, None);
+    messages.push(json!({"role": "assistant", "content": reference_reply(&model, "refactor", 48)}));
+    messages.push(json!({"role": "user", "content": "Thanks, now add a test."}));
+    let turn2 = model.render(&messages, None);
+    let (reused, fresh) = restored_and_fresh(&model, &[&turn1], &turn2, 64);
+    let rest = turn2.len() - reused.start;
+    assert!(
+        (30..=120).contains(&rest),
+        "the follow-up left {rest} ids to prefill"
+    );
+    assert_restore_equals_fresh("short remainder", &reused, &fresh, turn2.len());
+}
+
+/// A first turn of at most 128 ids, then a long second turn: the restored prefix was computed in a
+/// short chunk, the fresh run computes it inside long ones.
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN35_GGUF"]
+fn restore_after_a_short_first_turn_equals_fresh() {
+    let _gpu = gpu();
+    let model = ModelText::load();
+    let mut messages = task_messages("implement");
+    let turn1 = model.render(&messages, None);
+    assert!(turn1.len() <= 128, "turn 1 has {} ids", turn1.len());
+    messages
+        .push(json!({"role": "assistant", "content": reference_reply(&model, "implement", 256)}));
+    let follow_up = task_messages("refactor")
+        .iter()
+        .find(|m| m["role"] == "user")
+        .expect("a user message")["content"]
+        .clone();
+    messages.push(json!({"role": "user", "content": follow_up}));
+    let turn2 = model.render(&messages, None);
+    assert!(turn2.len() > 1024, "turn 2 has {} ids", turn2.len());
+    let (reused, fresh) = restored_and_fresh(&model, &[&turn1], &turn2, 64);
+    assert_restore_equals_fresh("short first turn", &reused, &fresh, turn2.len());
 }
 
 /// qwen-coder-kernel's `benchmarks/llama_match.py` prompts: plain text, no chat template.

@@ -61,6 +61,16 @@ fn tunables(desc: &EngineDesc, overrides: &[(&str, i32)]) -> Vec<i32> {
         .collect()
 }
 
+/// Every value tunable `name` accepts.
+fn tunable_range(desc: &EngineDesc, name: &str) -> std::ops::RangeInclusive<i32> {
+    let t = desc
+        .tunables()
+        .into_iter()
+        .find(|t| t.name == name)
+        .unwrap_or_else(|| panic!("no tunable {name}"));
+    t.min..=t.max
+}
+
 fn create(desc: &EngineDesc, overrides: &[(&str, i32)]) -> NativeEngine {
     desc.create(&model_path(), MAX_SEQ, &tunables(desc, overrides))
         .expect("qwen35 engine creates")
@@ -73,6 +83,7 @@ struct Task {
     name: String,
     prompt: Vec<i32>,
     greedy: Vec<i32>,
+    prefill_logits_sha256: String,
 }
 
 struct Reference {
@@ -116,6 +127,10 @@ fn reference() -> Reference {
                 name: t["name"].as_str().expect("task name").to_string(),
                 prompt: ids(&t["prompt_ids"]),
                 greedy: ids(&t["greedy_tokens"]),
+                prefill_logits_sha256: t["prefill_logits_sha256"]
+                    .as_str()
+                    .expect("prefill_logits_sha256")
+                    .to_string(),
             })
             .collect(),
     }
@@ -123,6 +138,15 @@ fn reference() -> Reference {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// sha256 of the little-endian f32 logits after prefilling all of `ids` from position 0.
+fn prefill_sha(e: &mut NativeEngine, ids: &[i32]) -> String {
+    let pf = e.prefill(ids, 0, &[], true).expect("prefill");
+    let logits = pf.logits.expect("logits were asked for");
+    assert_eq!(logits.len(), e.info().vocab);
+    let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+    hex(&Sha256::digest(&bytes))
 }
 
 /// Columns of a round the target accepted: column 0 always, then every draft its predecessor's target
@@ -281,8 +305,8 @@ fn descriptor_lists_qwen35_and_its_tunables() {
             ("glu_fused", 1),
             ("kv8", 0),
             ("pf_cols", 1024),
-            ("mmq_short", 0),
-            ("mmq_long", 2),
+            ("mmq_short", 5),
+            ("mmq_long", 5),
             ("draft_vocab", 65536),
         ]
     );
@@ -320,6 +344,170 @@ fn logits_hash_matches_reference() {
     assert_eq!(logits.len(), e.info().vocab);
     let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
     assert_eq!(hex(&Sha256::digest(&bytes)), r.logits_sha256);
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN35_GGUF"]
+fn prefill_logits_match_reference() {
+    let _gpu = gpu();
+    let r = reference();
+    let desc = qwen35();
+    let mut e = create(&desc, &[]);
+    for t in &r.tasks {
+        assert_eq!(
+            prefill_sha(&mut e, &t.prompt),
+            t.prefill_logits_sha256,
+            "{} ({} ids)",
+            t.name,
+            t.prompt.len()
+        );
+    }
+}
+
+/// Every override set prefills every prompt to the reference bits: chunk size, tile configuration and the
+/// fused or unfused gate + up path must not change a single logit.
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN35_GGUF"]
+fn prefill_is_bit_identical_across_tunables() {
+    let _gpu = gpu();
+    let r = reference();
+    let desc = qwen35();
+    let range = |name: &str| tunable_range(&desc, name);
+    let mut sets: Vec<Vec<(&str, i32)>> = Vec::new();
+    for v in range("mmq_short") {
+        sets.push(vec![("pf_cols", 64), ("mmq_short", v)]);
+    }
+    for v in range("mmq_long") {
+        sets.push(vec![("mmq_long", v)]);
+    }
+    sets.push(vec![("glu_fused", 0)]);
+    for cols in [1000, 512, 4096, 200, 130] {
+        sets.push(vec![("pf_cols", cols)]);
+    }
+    // Configurations 3+ (the unpacked-tile kernels) on the unfused gate / up path and in chunks that are not
+    // whole tiles (130 = 128 + 2; 40 < the 64-token tile, so every short chunk is a partial tile).
+    for v in range("mmq_long").filter(|&v| v >= 3) {
+        sets.push(vec![("glu_fused", 0), ("mmq_long", v)]);
+        sets.push(vec![("pf_cols", 130), ("mmq_long", v)]);
+    }
+    for v in range("mmq_short").filter(|&v| v >= 3) {
+        sets.push(vec![("pf_cols", 40), ("glu_fused", 0), ("mmq_short", v)]);
+    }
+    for set in &sets {
+        // One qwen35 engine per process: it is dropped at the end of each iteration.
+        let mut e = create(&desc, set);
+        for t in &r.tasks {
+            assert_eq!(
+                prefill_sha(&mut e, &t.prompt),
+                t.prefill_logits_sha256,
+                "{set:?}: {} ({} ids)",
+                t.name,
+                t.prompt.len()
+            );
+        }
+    }
+}
+
+/// Tokens left to prefill after a restore in the tail tests: every chunk-length band of the tile choice
+/// (`mmq_short` / `mmq_long` 5: 32-, 64-, 96- and 128-token tiles) and both sides of each band edge.
+const TAILS: [usize; 12] = [129, 128, 97, 96, 65, 64, 33, 32, 9, 8, 7, 1];
+
+/// sha256 of the logits of a restored prefill of the last `left` tokens of `prompt`, for each `left` in
+/// `TAILS` (snapshots taken four at a time, one per slot).
+fn restored_shas(e: &mut NativeEngine, prompt: &[i32]) -> Vec<String> {
+    let n = prompt.len();
+    let mut out = Vec::new();
+    for group in TAILS.chunks(4) {
+        let snaps: Vec<Snap> = group
+            .iter()
+            .enumerate()
+            .map(|(slot, &left)| Snap {
+                pos: n - left,
+                slot,
+            })
+            .collect();
+        e.prefill(prompt, 0, &snaps, false)
+            .expect("prefill with snapshots");
+        for s in &snaps {
+            e.restore(s.slot).expect("restore");
+            let pf = e
+                .prefill(prompt, s.pos, &[], true)
+                .expect("restored prefill");
+            let bytes: Vec<u8> = pf
+                .logits
+                .expect("logits were asked for")
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            out.push(hex(&Sha256::digest(&bytes)));
+        }
+    }
+    out
+}
+
+/// A restored prefix's remainder runs in one chunk of 1-129 tokens, so it reaches every chunk-length band of
+/// every `mmq_short` / `mmq_long` value: each must give the bits of a fresh prefill of the whole prompt.
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN35_GGUF"]
+fn restored_tails_are_bit_identical_across_tunables() {
+    let _gpu = gpu();
+    let r = reference();
+    let task = r.task("refactor");
+    let desc = qwen35();
+    let range = |name: &str| tunable_range(&desc, name);
+    let mut sets: Vec<Vec<(&str, i32)>> = vec![vec![], vec![("glu_fused", 0)]];
+    for v in range("mmq_short") {
+        sets.push(vec![("mmq_short", v)]);
+    }
+    for v in range("mmq_long") {
+        sets.push(vec![("mmq_long", v)]);
+    }
+    for set in &sets {
+        let mut e = create(&desc, set);
+        for (left, sha) in TAILS.iter().zip(restored_shas(&mut e, &task.prompt)) {
+            assert_eq!(
+                sha, task.prefill_logits_sha256,
+                "{set:?}: {left} tokens left"
+            );
+        }
+    }
+}
+
+/// Split-K changes a matrix's sum order (so a non-default `splitk_max` may change the bits), but under one
+/// `splitk_max` the tile configuration must not: every `mmq_short` / `mmq_long` value, fused or unfused gate +
+/// up, fresh or restored, gives the bits of the default configurations. `splitk_max` 16 is the most splits the
+/// engine allows. How many matrices split depends on the SM count: on an RTX 4060 (24 SMs) the 16 splits the
+/// same Q4_K matrices as the default 4 and no Q6_K matrix (the split budget and the 4-super-block minimum rule
+/// them out); GPUs with more SMs split more, which is what this test is for.
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN35_GGUF"]
+fn tile_configs_agree_under_split_k() {
+    let _gpu = gpu();
+    let r = reference();
+    let desc = qwen35();
+    let range = |name: &str| tunable_range(&desc, name);
+    let split = ("splitk_max", 16);
+    let mut sets: Vec<Vec<(&str, i32)>> = vec![vec![split], vec![split, ("glu_fused", 0)]];
+    for v in range("mmq_short") {
+        sets.push(vec![split, ("pf_cols", 64), ("mmq_short", v)]);
+    }
+    for v in range("mmq_long") {
+        sets.push(vec![split, ("mmq_long", v)]);
+    }
+    let shas = |set: &[(&str, i32)]| {
+        let mut e = create(&desc, set);
+        let mut out: Vec<String> = r
+            .tasks
+            .iter()
+            .map(|t| prefill_sha(&mut e, &t.prompt))
+            .collect();
+        out.extend(restored_shas(&mut e, &r.task("refactor").prompt));
+        out
+    };
+    let want = shas(&sets[0]);
+    for set in &sets[1..] {
+        assert_eq!(shas(set), want, "{set:?}");
+    }
 }
 
 #[test]

@@ -28,6 +28,10 @@ pub struct Args {
     /// KV cache precision: fp16, or kv8 for half the memory [default: config `serve.kv`, else fp16].
     #[arg(long, value_parser = clap::value_parser!(KvMode))]
     kv: Option<KvMode>,
+    /// RAM for the experts' RAM tier, in GB (models with routed experts). Default: the RAM
+    /// available at load minus 2 GB.
+    #[arg(long, value_name = "GB", value_parser = commands::parse_ram_budget)]
+    ram_budget: Option<u64>,
 }
 
 /// What to say when `host` lets other machines in.
@@ -91,6 +95,7 @@ pub fn run(args: Args) -> Result<()> {
         eprintln!("{w}");
     }
     let cfg = commands::load_config()?;
+    let ram_safety = cfg.ram_safety_bytes();
     let catalog = commands::load_catalog()?;
     let port = args.port.unwrap_or(cfg.serve_port());
     let ctx = args.ctx.unwrap_or(cfg.serve_ctx() as usize);
@@ -124,6 +129,8 @@ pub fn run(args: Args) -> Result<()> {
         port,
         ctx,
         kv,
+        ram_budget: args.ram_budget,
+        ram_safety,
         upstream,
         codex_upstream,
         usage_log: Some(paths::usage_path()),

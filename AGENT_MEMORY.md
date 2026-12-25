@@ -12,7 +12,7 @@
 - **Specs:**
   - Main engine design: `docs/specs/2026-12-12-torsion-design.md`
   - Agent connect design: `docs/specs/2026-12-16-agent-connect-design.md`
-  - Qwen4Exp model facts (on `feat/m3-qwen4exp-engine`): `docs/specs/2026-12-18-qwen4exp-facts.md`
+  - Qwen4Exp model facts (on `feat/m3-qwen4exp-engine-v2`): `docs/specs/2026-12-18-qwen4exp-facts.md`
 - **Workflow (`CONTRIBUTING.md`):**
   - Branch from `main` with prefix `feat/`, `fix/`, `docs/`, or `perf/`.
   - Conventional commits, one concern per commit, **no AI co-author trailers**.
@@ -27,13 +27,17 @@
 
 ---
 
-## 2. Current Status Snapshot (2026-12-21)
+## 2. Current Status Snapshot (2026-12-25)
 
-- **State:** **WAITING FOR PC REMOTE SESSION (RTX 4060)** — All cloud/CPU-only work for Agent Connect (C0–C4) and Engine M3 (`feat/m3-qwen4exp-engine`) is complete and CI-green. Resume on the author's RTX 4060 PC to run the M3 GPU parity/gate tests, C4.0 Codex protocol spike, and C1–C4 live gates.
-- **Open PRs:** none (keep empty when handing off).
+- **State:** M3 is built, reviewed and GPU-tested on the author's RTX 4060 PC on `feat/m3-qwen4exp-engine-v2`, with `main`
+  merged in. Its gate is met as changed on 2026-12-25 (see Track B). Waiting for the author: review and merge of PR #13.
+  The Agent Connect live gates (C1–C4) are still open.
+- **Open PRs:** #13, M3 (`feat/m3-qwen4exp-engine-v2` into `main`): waiting for the author's review and merge.
 - **Active unmerged branches on `origin`:**
-  - `feat/m3-qwen4exp-engine` (HEAD `15f4b57`, CI green including `cuda-compile` on CUDA 12.8.1) — Engine Milestone M3 Tasks 1–9 + Task 10 catalog/tests are implemented and CUDA-compiled; waiting for RTX 4060 PC session for GPU parity (`check_ops.cu`), `qwen4exp_gpu`, 6/6 `llama.cpp` greedy gate, and perf logging (Task 10).
-  - `claude/magical-meitner-9t89cp` — Real-client simulation of Claude Code 2.1.354 and Codex CLI 0.179.0 through `torsion serve` (spec §11) and three server fixes it found: mid-conversation `system`/`developer` messages (`71dd314`), Codex `agent_message` task items, ChatGPT `/codex/models` catalog pass-through + real `codex_coder.json` fixture (`e4d874f`). Not yet a PR.
+  - `feat/m3-qwen4exp-engine-v2` — **the M3 to continue from.** Tasks 1–10, review fixes, `main` merged in.
+  - `feat/m3-qwen4exp-engine` (HEAD `15f4b57`) — the earlier cloud build of Tasks 6–9, superseded by `-v2`. On the
+    author's PC its default placement runs out of pinned memory; its arithmetic is no closer to llama.cpp in any
+    systematic way (`docs/perf/2026-12-18-qwen4exp.md`, "Distance from llama.cpp in logits"). Do not build on it.
 
 ---
 
@@ -92,39 +96,34 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | **M0** | Cargo workspace + CMake native lib + 3-OS CI | Done | PR #1 (`main`) |
 | **M1** | Hardware detection, catalog, recommend, pull, GGUF parser + hardening | Done | PR #1, PR #2 (`main`) |
 | **M2** | Engine ABI, `qwen35/cuda` port, `torsion-server` OpenAI API | Done | PR #2 (`main`) |
-| **M2.5 (on M3 branch)** | Exact prompt-reading speedups for `qwen35` (`docs/plans/2026-12-16-prompt-reading.md`) | Done (unmerged) | `feat/m3-qwen4exp-engine` |
-| **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Code Done & CI CUDA-Compiled; GPU Verification Pending** | `feat/m3-qwen4exp-engine` (`15f4b57`) |
+| **M2.5 (on M3 branch)** | Exact prompt-reading speedups for `qwen35` (`docs/plans/2026-12-16-prompt-reading.md`) | Done (unmerged) | `feat/m3-qwen4exp-engine-v2` |
+| **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Done, gate met as changed (unmerged)** | PR #13 (`feat/m3-qwen4exp-engine-v2`) |
 | **M4** | SSD tier + 2-layer lookahead | Not started | — |
 | **M5** | Hybrid CPU expert compute (AVX-512/AVX2) + autotuner | Not started | — |
 | **M6** | Speculative decoding, prefix cache, `k8v4` tiered KV on `qwen4exp`, perf push → **v1.0** | Not started | — |
 | **M7 / M8** | Metal backend (Apple Silicon) / Optimized CPU-only engine | Not started | — |
 
-### M3 Detailed Progress (`origin/feat/m3-qwen4exp-engine`, HEAD `15f4b57`)
+### M3 Detailed Progress (`origin/feat/m3-qwen4exp-engine-v2`)
 
-- **Completed & CI Green (`ubuntu`, `macos`, `windows`, `cuda-compile` on CUDA 12.8.1):**
-  - [x] Task 1: Frozen `llama.cpp` b13259 greedy reference (`bench/data/qwen4_35b_reference.json`, config C).
-  - [x] Task 2: `qwen4` pre-tokenizer (`ignore_merges = true`) and Qwen4 chat template.
-  - [x] Task 3: CUDA `Q5_K`, `IQ4_XS`, `IQ4_NL`, `BF16`, `F32` GEMV and dequant + bitcheck harness.
-  - [x] Task 4: Engine ABI v3 (placement, host I/O reads, expert stats, greedy-only engines).
-  - [x] Task 5: `torsion-plan` placement planner (`crates/torsion-plan`, `--ram-budget`, `memory.ram_safety_gb`).
-  - [x] Task 6–9 code (`c2de069`, `f3c9d5f`, `9bb0b39`, `a738455`, `8712093`, `15f4b57`):
-    - Scalar CPU reference (`native/core/ref/qwen4exp_ref.{h,cpp}`), independent Python PLE hash port (`bench/ple_hash_ref.py`), and CPU self-test (`native/tools/qwen4exp_check/test_ref_cpu.cpp`, verified 0 mismatches across 1,627 tokens).
-    - Full `qwen4exp/cuda` engine (`native/engines/qwen4exp/{qwen4exp_kernels.cuh,qwen4exp_cuda.cu}`) wired into `native/cuda/plugin.cu` and `native/CMakeLists.txt`: two-shard GGUF loader, 4-stream hyper-connections, layer-1 PLE via `torsion_host_io`, 30 GDN layers (`[beta|alpha]`, sigmoid gate), 10 QSA layers with exact 4-token pooled fp16 indexer + deterministic bitonic top-512 block selection + dense/sparse GQA-8 attention, and MoE with global VRAM slot cache (LFU + aging), chunked pinned RAM tier (graceful `TORSION_ERR_OOM`), and file-tier reads.
-    - GPU op parity harness (`native/tools/qwen4exp_check/check_ops.cu`), full `qwen4exp_gpu` Rust test suite (`crates/torsion-sys/tests/qwen4exp_gpu.rs`), `CONTRIBUTING.md` docs, and `crates/torsion-catalog/catalog.toml` `kv_bytes_per_token_fp16 = 28160` (facts §4).
-- **Remaining on Author's RTX 4060 PC (checkout `feat/m3-qwen4exp-engine`):**
-  1. Run GPU op parity harness (`check_ops.cu`):
-     ```bash
-     nvcc -O3 -std=c++17 -arch=sm_89 -I native/cuda -I native/core/ref -I native/engines/qwen4exp -o check_ops native/tools/qwen4exp_check/check_ops.cu native/core/ref/qwen4exp_ref.cpp && ./check_ops
-     ```
-  2. Run the `qwen4exp_gpu` suite (with `TORSION_QWEN4_GGUF` set to shard 1 of `UD-Q4_K_M`):
-     ```bash
-     cargo test --release --features cuda -p torsion-sys --test qwen4exp_gpu -- --ignored --test-threads=1
-     ```
-  3. Re-verify `qwen35_gpu` bits are unchanged:
-     ```bash
-     cargo test --release --features cuda -p torsion-sys --test qwen35_gpu -- --ignored --test-threads=1
-     ```
-  4. Run `bench/llama_match.py --reference bench/data/qwen4_35b_reference.json` against `torsion serve` (6/6 greedy gate), pin Torsion's `logits_sha256` / `prefill_logits_sha256`, log RTX 4060 perf metrics into `docs/perf/2026-12-18-qwen4exp.md`, rebase onto `main`, and open the M3 PR with GPU results pasted in the description.
+- **Done:** Tasks 1–10, a whole-branch review and its fixes. Results and measurements:
+  `docs/perf/2026-12-18-qwen4exp.md`. GPU suites: `qwen4exp_gpu` and `qwen35_gpu` (commands in `CONTRIBUTING.md`).
+- **Gate (changed 2026-12-25, author's decision):** Torsion's logits are no farther from the llama.cpp reference than
+  llama.cpp's two farthest configurations are from each other. Torsion is at 0.370, the bound is 0.389
+  (`bench/data/qwen4_35b_logits.json`, test `qwen4exp_logits_are_within_llama_cpp_spread`). The same rule replaces the
+  64-token match in the v1.0 criteria, for `qwen4exp` only (spec §2).
+- **What the gate does not show:** the original gate, 64 equal greedy tokens, holds on 0 of 6 prompts (2, 18, 17, 37, 29
+  and 35 tokens). The bound was picked after measuring; the stricter one set before it (0.346, llama.cpp's farthest
+  batched configuration) is missed. An offset of about 0.15 RMS from llama.cpp is unexplained.
+- **Open issue, seen once (2026-12-25), cause unknown:** in `qwen4exp_placement_does_not_change_bits`, a prefill returned
+  `CUDA: out of memory` with the RAM tier pinned up to the driver's refusal (14,651 MiB; the planner's default stops at
+  13,906). The panic then unloaded the plugin, and `cuLibraryUnload` spun inside the NVIDIA driver until the process was
+  killed. Two reruns and 15 more engine starts, 10 of them pinned to the refusal, did not reproduce it.
+- **Speed:** 10.7 tok/s decode at `--ctx 32768` with the default placement (llama.cpp's best is 31.5, the v1.0 target 75).
+  About 56% of the time is spent waiting for experts. The GPU link on this PC runs at PCIe 3.0 x4 (3.3 GB/s); the design
+  spec assumed 4.0 x8.
+- **Lowered context:** the planner may load a smaller context than `--ctx` to fit VRAM. Agent requests (Messages,
+  Responses) are then cut to the loaded context, and a prompt that is too long for it gets the "prompt is too long"
+  error agents compact on.
 
 ---
 
@@ -140,3 +139,18 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
   - Built M3 `qwen4exp/cuda` online on `feat/m3-qwen4exp-engine` (`c2de069`..`15f4b57`): CPU scalar reference + Python PLE hash check, full CUDA engine + plugin wiring, `check_ops.cu`, `qwen4exp_gpu.rs`, and catalog KV bytes fix; verified all 4 CI jobs green including CUDA 12.8.1 compile (`cuda-compile`). Left unmerged (no open PR) pending RTX 4060 GPU test run.
   - Built Agent Connect C4 (OpenAI Codex CLI) Tasks 1–4 on `feat/c4-connect-codex`: OpenAI Responses API front door (non-streaming + streaming SSE with keepalives), `/codex/*` pass-through proxy + model merge + Responses `UsageTap` (`Agent::Codex`), `torsion connect codex` with comment-preserving `toml_edit`, backup/undo, `--api-key`, `--project`, `connect.codex_upstream`, and `torsion serve`/`usage` wiring. Synthetic fixture `tests/fixtures/codex_coder.json` in place pending C4.0 protocol spike on PC.
   - Next up on PC remote session: run M3 GPU tests (`check_ops`, `qwen4exp_gpu`, `llama_match.py`, perf logging), C4.0 Codex protocol spike, and manual live gates for Agent Connect C1–C4.
+- **2026-12-24:**
+  - Compared the two M3 builds on the author's PC, pushed the PC build as `feat/m3-qwen4exp-engine-v2`, and merged `main`
+    into it (conflicts in `serve.rs`, `lib.rs`, `model.rs`).
+  - Checked the merge on the PC: `qwen35_gpu` 18/18, `qwen4exp_gpu` 13/13, and Qwen4 through `torsion serve` on
+    `/v1/messages`, `/v1/responses` and `/v1/chat/completions`. At `--ctx 262144` the planner loads 65536 tokens.
+    The runtime suite's `decode_speed_close_to_qck` is borderline with desktop apps on the GPU: it failed once, then
+    passed alone at 141.8 tok/s against a floor of 141.6. The merge changed no engine or runtime code.
+  - Opened PR #13 for M3.
+  - Measured all seven llama.cpp configurations against each other in logits, and let `qwen4exp`'s prefill continue from
+    the committed end. `qwen35_gpu` 18/18, `qwen4exp_gpu` 14/14.
+- **2026-12-25:**
+  - The author set the M3 gate to logit distance with a bound of 0.389. Replaced the 64-token floor tests with the gate
+    test and updated the spec, plan and perf log. The gate passes at 0.3698.
+  - `qwen4exp_gpu`: 12 of 13 passed first time; `qwen4exp_placement_does_not_change_bits` failed once, then passed twice
+    (see the open issue in Track B).

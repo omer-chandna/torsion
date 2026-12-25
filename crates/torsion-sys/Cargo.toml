@@ -14,6 +14,7 @@ cuda = []
 
 [dependencies]
 libloading = "0.8"
+torsion-stream = { path = "../torsion-stream" }
 
 [build-dependencies]
 cmake = "0.1"
@@ -23,3 +24,10 @@ cc = "1"
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
+torsion-gguf = { path = "../torsion-gguf" }
+torsion-hw = { path = "../torsion-hw" }
+torsion-plan = { path = "../torsion-plan" }
+
+[[example]]
+name = "prompt_timing"
+required-features = ["cuda"]

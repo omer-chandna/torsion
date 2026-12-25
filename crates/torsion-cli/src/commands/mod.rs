@@ -56,6 +56,18 @@ pub fn load_catalog() -> Result<Catalog> {
     }
 }
 
+/// Parses `--ram-budget`: decimal gigabytes (`18`, `18.5`), as `memory.ram_safety_gb` is given.
+pub fn parse_ram_budget(s: &str) -> Result<u64, String> {
+    let gb: f64 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid size '{s}' (expected GB, e.g. 18.5)"))?;
+    if !gb.is_finite() || gb < 0.0 {
+        return Err(format!("invalid size '{s}' (expected GB, e.g. 18.5)"));
+    }
+    Ok((gb * 1e9) as u64)
+}
+
 /// The hardware profile and whether it came from the `TORSION_HW_PROFILE` file.
 ///
 /// A fixture is used as-is. A detected profile gets the cached measurements
@@ -72,4 +84,19 @@ pub fn load_profile(models_dir: &Path) -> Result<(HardwareProfile, bool)> {
     let mut profile = torsion_hw::detect();
     profile.measured = torsion_hw::load_cached(&paths::hw_cache_path(), &profile, models_dir);
     Ok((profile, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ram_budget;
+
+    #[test]
+    fn ram_budget_is_decimal_gigabytes() {
+        assert_eq!(parse_ram_budget("18"), Ok(18_000_000_000));
+        assert_eq!(parse_ram_budget("18.5"), Ok(18_500_000_000));
+        assert_eq!(parse_ram_budget("0"), Ok(0));
+        for bad in ["", "-1", "abc", "inf", "NaN"] {
+            assert!(parse_ram_budget(bad).is_err(), "{bad}");
+        }
+    }
 }

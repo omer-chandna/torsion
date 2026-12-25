@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define TORSION_ABI_VERSION 2u
+#define TORSION_ABI_VERSION 3u
 
 /* ABI version of the native library; the host refuses to run on a mismatch. */
 uint32_t torsion_abi_version(void);
@@ -94,6 +94,44 @@ typedef struct {
 
 typedef struct torsion_engine torsion_engine;
 
+/* Host reads: how an engine reads the parts of the model files it leaves on disk (an expert the RAM
+ * budget cannot hold, a large embedding table). The host provides it to create().
+ *   read_at   synchronous read of exactly `len` bytes at `offset` of file `file` (0 = the first
+ *             shard, 1 = the second, ...) into `dst`. Any offset and length are accepted (they need
+ *             not be sector aligned); a read that reaches past the end of the file fails with
+ *             TORSION_ERR_IO and `dst` is then unspecified. It is thread-safe: the engine may call it
+ *             from several threads at once. It never unwinds or throws across the boundary.
+ * Lifetime: create() copies this struct; `ctx` and the function must stay valid until the engine is
+ * destroyed (the host keeps them alive for exactly that long). */
+typedef struct {
+    void *ctx;
+    torsion_status (*read_at)(void *ctx, int32_t file, uint64_t offset, uint64_t len, void *dst);
+} torsion_host_io;
+
+enum { TORSION_TIER_VRAM = 0, TORSION_TIER_RAM = 1, TORSION_TIER_FILE = 2 };
+
+/* Where the experts of an engine live. Engines without experts ignore it.
+ * Lifetime: valid for the duration of vram_bytes() / create() only; an engine copies what it keeps.
+ * (The Rust host keeps the backing arrays alive until the engine is destroyed anyway.) */
+typedef struct {
+    uint64_t vram_expert_bytes; /* VRAM for the expert slot cache; 0 = engine without experts */
+    uint64_t ram_expert_bytes;  /* pinned RAM the engine may allocate for the RAM tier */
+    const uint8_t *expert_tier; /* [n_moe_layers * n_experts] starting tier (VRAM = preload), or NULL */
+    int32_t n_moe_layers, n_experts;
+    const char *const *files; /* UTF-8 paths of every shard, files[0] = the gguf passed to create */
+    int32_t n_files;
+} torsion_placement;
+
+/* Expert traffic since create. Per-layer detail: the caller sets `n_layers` to the capacity (in
+ * layers) of `layer_hits` (NULL = no detail). The engine always sets `n_layers` to its real layer
+ * count and, when layer_hits is non-NULL, fills min(capacity, count) layers. */
+typedef struct {
+    uint64_t hits[3], bytes_in[3]; /* by tier the expert was found in (TORSION_TIER_*) */
+    double stall_ms;               /* time the compute stream waited for experts (copies, file reads) */
+    int32_t n_layers;
+    uint64_t *layer_hits; /* [n_layers * 3] */
+} torsion_expert_stats;
+
 typedef struct torsion_engine_desc {
     const char *name;
     const char *backend;
@@ -104,9 +142,15 @@ typedef struct torsion_engine_desc {
     int32_t n_tunables;
     /* gguf: the model file's path in UTF-8, on every platform (on Windows an engine opens it as a
      * wide path, never through the ANSI code page).
-     * tunables: one value per entry of `tunables` above, or NULL for the defaults. */
-    torsion_status (*vram_bytes)(const char *gguf, int32_t max_seq, const int32_t *tunables, uint64_t *out);
+     * tunables: one value per entry of `tunables` above, or NULL for the defaults.
+     * placement, io: NULL for engines without experts (qwen35, toy) and for a plain load. vram_bytes
+     * reports the VRAM the engine needs besides placement->vram_expert_bytes.
+     * A greedy-only engine reports has_mtp = 0 and n_snapshot_slots = 0; its round, commit, snapshot,
+     * restore and drop_slot return TORSION_ERR_UNSUPPORTED and the host decodes with forward. */
+    torsion_status (*vram_bytes)(const char *gguf, int32_t max_seq, const int32_t *tunables,
+                                 const torsion_placement *placement, uint64_t *out);
     torsion_status (*create)(const char *gguf, int32_t max_seq, const int32_t *tunables,
+                             const torsion_placement *placement, const torsion_host_io *io,
                              torsion_engine **out, torsion_model_info *info);
     void (*destroy)(torsion_engine *);
     /* tokens[0, n) is the WHOLE sequence; the engine computes columns [start, n).
@@ -141,6 +185,9 @@ typedef struct torsion_engine_desc {
     /* Fills ms_by_kind / count_by_kind for the first n_kinds kinds (unused kinds read 0). */
     torsion_status (*profile)(torsion_engine *, float *ms_by_kind, int32_t *count_by_kind,
                               int32_t n_kinds);
+    /* Expert statistics. May be NULL, which the host treats as TORSION_ERR_UNSUPPORTED; an engine
+     * without experts may also return TORSION_ERR_UNSUPPORTED. */
+    torsion_status (*expert_stats)(torsion_engine *, torsion_expert_stats *);
 } torsion_engine_desc;
 
 /* Engines built into the static library: the CPU toy engine. */

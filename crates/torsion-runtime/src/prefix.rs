@@ -38,6 +38,9 @@ use crate::{GenOutput, GenRequest, Reuse, RuntimeError, generate};
 /// encoding those strings with the model's tokenizer; they must tokenize the same way inside a
 /// rendered prompt (the pre-tokenizer splits at `user` and at the newline, so they do).
 ///
+/// Qwen4 renders a tool result as its own `<|im_start|>tool` message. It does not start with `user`,
+/// so it is never a real user message and needs no `tool_user` entry (pass any sequence).
+///
 /// The positions are sorted and distinct, and each is the index of an `<|im_start|>`.
 pub fn snap_points(ids: &[i32], im_start: i32, user: &[i32], tool_user: &[i32]) -> Vec<usize> {
     let starts: Vec<usize> = ids
@@ -225,6 +228,15 @@ impl PrefixCache {
             return Err(RuntimeError::Invalid(
                 "a request through the prefix cache plans its own reuse".into(),
             ));
+        }
+        if self.slots.is_empty() {
+            // An engine without snapshot slots (`n_snapshot_slots == 0`): nothing to restore or
+            // snapshot, so no snapshot call is ever made.
+            let out = generate(e, req, on_tokens)?;
+            return Ok(CachedGen {
+                out,
+                cached_tokens: 0,
+            });
         }
         let before = self.clone();
         let reuse = self.plan(req.prompt, snap_points);

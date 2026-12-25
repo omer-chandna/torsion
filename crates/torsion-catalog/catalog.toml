@@ -5,7 +5,7 @@ architecture = "qwen4exp"
 engine = "qwen4exp"
 license = "apache-2.0"
 max_context = 1048576
-kv_bytes_per_token_fp16 = 22528
+kv_bytes_per_token_fp16 = 28160
 experts = 256
 experts_per_token = 8
 

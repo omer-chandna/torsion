@@ -1961,6 +1961,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "torsion-plan"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "thiserror",
+ "torsion-gguf",
+ "torsion-hw",
+]
+
+[[package]]
 name = "torsion-runtime"
 version = "0.1.0"
 dependencies = [
@@ -1985,6 +1995,8 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "torsion-gguf",
+ "torsion-hw",
+ "torsion-plan",
  "torsion-runtime",
  "torsion-sys",
  "torsion-tokenizer",
@@ -2008,6 +2020,10 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "torsion-gguf",
+ "torsion-hw",
+ "torsion-plan",
+ "torsion-stream",
 ]
 
 [[package]]

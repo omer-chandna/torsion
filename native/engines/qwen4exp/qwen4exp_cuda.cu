@@ -494,10 +494,14 @@ ak_status flush_stall(Q4Engine& e) {
 //
 // Every kernel launched from here on in a pass of up to kMaxCols columns must be in load_kernels.
 
+// The column tile a launch of ncols columns uses: one column has kernels of its own, without the others' unused
+// accumulators and branches. A column's bits do not depend on the tile.
+int gemv_tile(const Q4Engine& e, int ncols) { return ncols == 1 ? 1 : e.gemv_nc; }
+
 ak_status gemv(const Q4Engine& e, const Mat& m, const int8_t* xq, const float* xd, float* y, int ystride, int ncols) {
     const std::array<Launcher<LlFn>, kMaxCols>* t = ll_fns(m.code);
     if (!t) return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no q8_1 GEMV for weight code %d", m.code);
-    (*t)[e.gemv_nc - 1].launch(m.w, xq, xd, y, ystride, m.rows, m.K, ncols, e.stream);
+    (*t)[gemv_tile(e, ncols) - 1].launch(m.w, xq, xd, y, ystride, m.rows, m.K, ncols, e.stream);
     return AK_OK;
 }
 
@@ -505,14 +509,14 @@ ak_status gemv_ind(const Q4Engine& e, int code, const uint8_t* const* ptrs, int 
                    const int8_t* xq, const float* xd, float* y, int ystride, int rows, int K, int ncols) {
     const std::array<LlIndFn, kMaxCols>* t = ll_ind_fns(code);
     if (!t) return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no indirect q8_1 GEMV for weight code %d", code);
-    (*t)[e.gemv_nc - 1](ptrs, slot_idx, mat_off, xq, xd, y, ystride, rows, K, ncols, e.stream);
+    (*t)[gemv_tile(e, ncols) - 1](ptrs, slot_idx, mat_off, xq, xd, y, ystride, rows, K, ncols, e.stream);
     return AK_OK;
 }
 
 ak_status fgemv(const Q4Engine& e, const Mat& m, const float* x, float* y, int ystride, int ncols) {
     const std::array<Launcher<FFn>, kMaxCols>* t = f_fns(m.code);
     if (!t) return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no f32-activation GEMV for weight code %d", m.code);
-    (*t)[e.gemv_nc - 1].launch(m.w, x, y, ystride, m.rows, m.K, ncols, e.stream);
+    (*t)[gemv_tile(e, ncols) - 1].launch(m.w, x, y, ystride, m.rows, m.K, ncols, e.stream);
     return AK_OK;
 }
 
@@ -1096,8 +1100,10 @@ ak_status load_kernels(const Q4Engine& e, const std::set<int>& codes) {
         kernel_of(k_argmax), kernel_of(k_argmax_final),
     };
     for (const int code : codes) {
-        if (const auto* t = ll_fns(code)) kernels.push_back((*t)[e.gemv_nc - 1].kernel);
-        if (const auto* t = f_fns(code)) kernels.push_back((*t)[e.gemv_nc - 1].kernel);
+        for (const int nc : {1, e.gemv_nc}) {
+            if (const auto* t = ll_fns(code)) kernels.push_back((*t)[nc - 1].kernel);
+            if (const auto* t = f_fns(code)) kernels.push_back((*t)[nc - 1].kernel);
+        }
     }
     for (const Layer& L : e.m.layers) {
         ExpertGroup g;

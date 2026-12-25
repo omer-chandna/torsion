@@ -118,6 +118,9 @@ ak_status promote(Q4Engine& e, HybridPass& hp, int layer, uint64_t layer_tick, s
     if (hp.promoted >= budget || missed.empty()) return AK_OK;
     auto uses = [&](const Missed& m) { return ex.freq[ExpertManager::key(layer, m.x)]; };
     auto in_ram = [&](const Missed& m) { return ex.ram_ptr[ExpertManager::key(layer, m.x)] != nullptr; };
+    auto free_stage = [&] {
+        return static_cast<int>(std::find(ex.stage_busy, ex.stage_busy + kFileStage, false) - ex.stage_busy);
+    };
     std::stable_sort(missed.begin(), missed.end(), [&](const Missed& a, const Missed& b) {
         return in_ram(a) != in_ram(b) ? in_ram(b) : uses(a) > uses(b);
     });
@@ -132,23 +135,29 @@ ak_status promote(Q4Engine& e, HybridPass& hp, int layer, uint64_t layer_tick, s
         if (ex.promotions.size() >= static_cast<size_t>(e.hy.promote_max)) break;
         const size_t key = ExpertManager::key(layer, m.x);
         if (ex.slot_of[key] >= 0) continue;  // its copy is still under way
-        const uint8_t* src = ex.ram_ptr[key];
-        if (!src && (m.stage < 0 || stages <= 0)) continue;
+        const bool ram = ex.ram_ptr[key] != nullptr;
+        const bool staged = !ram || ex.ram_ordinary[key];
+        if (staged && stages <= 0) continue;
+        if (!ram && m.stage < 0) continue;
         if (ex.owner_layer[victim] >= 0) {
             const uint32_t owner = ex.freq[ExpertManager::key(ex.owner_layer[victim], ex.owner_exp[victim])];
-            if (ex.freq[key] <= owner + (src ? kRamPromoteMargin : 0)) continue;
+            if (ex.freq[key] <= owner + (ram ? kRamPromoteMargin : 0)) continue;
         }
+        // An expert in ordinary memory may take any slot no copy is reading, also one this layer read an expert of the
+        // files into: the CPU is done with those, and their own copies, if any, came first and marked them busy.
+        const int stage = !staged ? -1 : ram ? free_stage() : m.stage;
+        if (staged && ram) stage_ram(ex, key, eb, stage);
         ex.empty_slot(victim);
         uint8_t* dst = ex.vram_blob + static_cast<uint64_t>(victim) * ex.slot_stride;
-        TRY(ck(cudaMemcpyAsync(dst, src ? src : ex.h_fstage[m.stage], eb, cudaMemcpyHostToDevice, e.copy_stream)));
+        TRY(ck(cudaMemcpyAsync(dst, staged ? ex.h_fstage[stage] : ex.ram_ptr[key], eb, cudaMemcpyHostToDevice,
+                               e.copy_stream)));
         TRY(ck(cudaEventRecord(ex.ev_slot_ready[victim], e.copy_stream)));
         ex.fill_slot(victim, layer, m.x);
         ex.slot_copying[victim] = 1;
-        ex.promotions.push_back({victim, src ? -1 : m.stage});
-        if (src) {
-            e.bytes_in[TORSION_TIER_RAM] += eb;
-        } else {
-            ex.stage_busy[m.stage] = true;
+        ex.promotions.push_back({victim, stage});
+        if (ram) e.bytes_in[TORSION_TIER_RAM] += eb;
+        if (staged) {
+            ex.stage_busy[stage] = true;
             --stages;
         }
         ++hp.promoted;

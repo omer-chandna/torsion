@@ -85,7 +85,6 @@ struct Q4Engine {
     int pf_cols = 0;
     int gemv_nc = 0;
     int lfu_age = kLfuAgeDefault;
-    uint64_t pin_limit = 0;              // test hook (bytes): the RAM tier's simulated pinning ceiling, 0 = none
     uint64_t vram = 0;
     cudaStream_t stream = nullptr;
     cudaStream_t copy_stream = nullptr;

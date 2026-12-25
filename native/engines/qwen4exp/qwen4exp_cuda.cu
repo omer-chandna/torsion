@@ -74,6 +74,7 @@ constexpr int kPfColsDefault = 2048;    // ruling M3-R1
 constexpr int kGemvColsDefault = 8;
 constexpr int kExpertComputeDefault = 1;
 constexpr int kPromoteMaxDefault = 64;
+constexpr int kRamMarginMibDefault = 1908;  // 2 GB, as the planner's
 constexpr int kCpuThreadsDefault = 4;   // more do not help: they share the RAM's bandwidth
 constexpr int kFlushLayers = 4;         // Windows holds launches back until something flushes them
 constexpr uint64_t kReserve = 256ull << 20;   // headroom for the CUDA runtime, as qwen35
@@ -83,11 +84,15 @@ constexpr size_t kLoadChunk = 32ull << 20;    // pinned staging for loading dens
 // Tunables
 // ------------------------------------------------------------------------------------------------
 
-enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads, kTPromoteMax, kTCount };
+enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads, kTPromoteMax, kTRamMargin,
+       kTRamAvailable, kTCount };
 
 // pf_cols 1 runs a prefill one column per pass, as token-by-token forward does (tests compare the two bitwise).
 // pin_limit_mib is a test hook: the RAM tier behaves as if the driver refused pinned memory past that many MiB
-// (0 = no limit), so the demotion of RAM-tier experts to the file tier can be tested on any machine.
+// (0 = no limit), so that a refusal can be tested on any machine.
+// ram_margin_mib is the RAM the RAM tier leaves available when it is allocated, whatever the placement allows. The host
+// sets it to the margin it planned with. ram_available_mib is a test hook: that many MiB were available before the RAM
+// tier was allocated (0 = ask the system).
 // expert_compute says where passes of up to kMaxCols columns compute experts missing in VRAM: 0 on the GPU, after
 // copying them; 1 on the CPU; 2 on the CPU, along with a pseudo-random half of the uses found in VRAM (a test hook).
 // cpu_threads 0 is one per physical core, at most kCpuThreadsDefault. promote_max bounds the experts such a pass copies
@@ -104,6 +109,8 @@ const torsion_tunable kTunables[kTCount] = {
     {"expert_compute", 0, 0, 2, kExpertComputeDefault, nullptr},
     {"cpu_threads", 0, 0, 64, 0, nullptr},
     {"promote_max", 0, 0, 256, kPromoteMaxDefault, nullptr},
+    {"ram_margin_mib", 0, 0, 1 << 20, kRamMarginMibDefault, nullptr},
+    {"ram_available_mib", 0, 0, 1 << 20, 0, nullptr},
 };
 
 torsion_status read_tunables(const int32_t* in, std::array<int32_t, kTCount>* out) {
@@ -843,15 +850,18 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
             h_ptrs[w0 + k] = dst;
             // Do not overwrite this VRAM slot until the compute stream finishes any earlier read from it.
             TRY(ck(cudaStreamWaitEvent(cs, ex.ev_slot_used[sl], 0)));
-            int tier = TORSION_TIER_RAM;
-            if (ex.ram_ptr[key]) {
+            const int tier = ex.ram_ptr[key] ? TORSION_TIER_RAM : TORSION_TIER_FILE;
+            if (tier == TORSION_TIER_RAM && !ex.ram_ordinary[key]) {
                 TRY(ck(cudaMemcpyAsync(dst, ex.ram_ptr[key], eb, cudaMemcpyHostToDevice, cs)));
             } else {
-                tier = TORSION_TIER_FILE;
                 const int fi = ex.fstage_next;
                 ex.fstage_next = (ex.fstage_next + 1) % kFileStage;
                 TRY(ck(cudaEventSynchronize(ex.ev_fstage_done[fi])));
-                TRY(read_expert(e.io, L, x, ex.h_fstage[fi]));
+                if (tier == TORSION_TIER_RAM) {
+                    stage_ram(ex, key, eb, fi);
+                } else {
+                    TRY(read_expert(e.io, L, x, ex.h_fstage[fi]));
+                }
                 TRY(ck(cudaMemcpyAsync(dst, ex.h_fstage[fi], eb, cudaMemcpyHostToDevice, cs)));
                 TRY(ck(cudaEventRecord(ex.ev_fstage_done[fi], cs)));
             }
@@ -1226,7 +1236,6 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     e->pf_cols = t[kTPfCols];
     e->gemv_nc = t[kTGemvCols];
     e->lfu_age = t[kTLfuAge];
-    e->pin_limit = static_cast<uint64_t>(t[kTPinLimit]) << 20;
     e->tc = std::max(e->pf_cols, kMaxCols);
     e->vram = pl->total;
     e->layer_hits.assign(static_cast<size_t>(e->m.cfg.n_layers) * 3, 0);
@@ -1278,7 +1287,9 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     e->h_wave_ptrs = static_cast<const uint8_t**>(q);
     TRY(pin(sizeof(const uint8_t*) * kMaxGroups * kMaxPairs, "expert pair tables", &q));
     e->h_pair_ptrs = static_cast<const uint8_t**>(q);
-    TRY(init_experts(e->ex, e->m, e->io, placement, e->eset, e->pin_limit, e->copy_stream, free_b, total_b));
+    auto mib = [&](int tunable) { return static_cast<uint64_t>(t[tunable]) << 20; };
+    const RamLimits limits{mib(kTRamMargin), mib(kTRamAvailable), mib(kTPinLimit)};
+    TRY(init_experts(e->ex, e->m, e->io, placement, e->eset, limits, e->copy_stream, free_b, total_b));
     e->vram = pl->total + e->ex.vram_bytes;
     if (t[kTExpertCompute] != 0 && !e->ex.full_preload) {  // a full preload misses nothing
         TRY(pin(sizeof(Handoff), "the experts' handoff", &q));
@@ -1473,6 +1484,8 @@ torsion_status q_expert_stats(torsion_engine* eng, torsion_expert_stats* st) {
     st->cpu_ms = e.hy.cpu_ms;
     st->cpu_uses = e.hy.cpu_uses;
     st->promoted = e.hy.promoted;
+    st->ram_pinned_bytes = e.ex.pinned_bytes;
+    st->ram_pageable_bytes = e.ex.ordinary_bytes;
     const int32_t cap = st->n_layers;
     st->n_layers = e.m.cfg.n_layers;
     if (st->layer_hits && cap > 0) {

@@ -29,6 +29,10 @@ use torsion_sys::io::{HostIo, Placement, ShardIo, TIER_FILE, TIER_RAM};
 #[cfg(feature = "cuda")]
 use torsion_sys::plugin::CudaPlugin;
 
+/// Bytes of the model's largest expert.
+#[cfg(feature = "cuda")]
+const LARGEST_EXPERT: u64 = 2_301_952;
+
 /// Context for unit tests that do not test 32K placement.
 #[cfg(feature = "cuda")]
 const MAX_SEQ: usize = 4096;
@@ -520,9 +524,9 @@ fn qwen4exp_placement_does_not_change_bits() {
         prefill_sha(&mut eng, prompt)
     };
 
-    // 1. The planner's default placement on this machine (no RAM budget): the largest RAM tier
-    //    the pinned-memory cap allows. Experts the driver still refuses are demoted to the file
-    //    tier by the engine.
+    // 1. The planner's default placement on this machine (no RAM budget): the largest RAM tier the
+    //    free RAM allows, in pinned memory up to the cap. What no longer fits when the engine
+    //    allocates it is demoted to the file tier.
     let plan_pl = planned_placement(&desc, MAX_SEQ, &[], None);
     let n_ram = plan_pl
         .expert_tier
@@ -530,9 +534,10 @@ fn qwen4exp_placement_does_not_change_bits() {
         .filter(|&&t| t == TIER_RAM)
         .count();
     eprintln!(
-        "default placement: VRAM cache {} MiB, RAM tier {} MiB ({n_ram} experts)",
+        "default placement: VRAM cache {} MiB, RAM tier {} MiB pinned, {} MiB ordinary ({n_ram} experts)",
         plan_pl.vram_expert_bytes >> 20,
-        plan_pl.ram_expert_bytes >> 20
+        plan_pl.ram_expert_bytes >> 20,
+        plan_pl.ram_pageable_bytes >> 20
     );
     assert_eq!(sha_of(&plan_pl, &[]), want, "default placement");
 
@@ -541,6 +546,7 @@ fn qwen4exp_placement_does_not_change_bits() {
     let mut all_ram = plan_pl.clone();
     all_ram.expert_tier = vec![TIER_RAM; 40 * 256];
     all_ram.ram_expert_bytes = 40 * 256 * 2_301_952;
+    all_ram.ram_pageable_bytes = 0;
     assert_eq!(sha_of(&all_ram, &[]), want, "every expert in the RAM tier");
 
     // 3. A VRAM cache of exactly one layer (layers 32-39: 256 * 2,301,952 = 589,299,712 B).
@@ -600,18 +606,138 @@ fn qwen4exp_pin_refusal_demotes_to_the_file_tier() {
         planned.layer_hits[0][1] > 0 && planned.layer_hits[39][1] > 0,
         "{planned:?}"
     );
-    // The RAM tier is pinned in layer order, so a 1 GiB ceiling keeps the first layers' RAM-tier
-    // experts and demotes the last layers' to the file tier. Create succeeds, no bit changes.
+    assert_eq!(
+        (planned.ram_pinned_bytes, planned.ram_pageable_bytes),
+        (pl.ram_expert_bytes, 0)
+    );
+    // A 1 GiB ceiling demotes the highest ids to the file tier, in every layer alike. Create
+    // succeeds, no bit changes.
     let (sha, part) = run(1024);
     assert_eq!(sha, want, "1 GiB pinned");
-    assert!(part.layer_hits[0][1] > 0, "{part:?}");
-    assert_eq!(part.layer_hits[39][1], 0, "{part:?}");
+    assert!(
+        part.layer_hits[0][1] > 0 && part.layer_hits[39][1] > 0,
+        "{part:?}"
+    );
+    assert!(part.hits[1] < planned.hits[1], "{part:?} vs {planned:?}");
     assert!(part.hits[2] > planned.hits[2], "{part:?} vs {planned:?}");
+    assert!(
+        part.ram_pinned_bytes <= 1 << 30 && part.ram_pinned_bytes + LARGEST_EXPERT > 1 << 30,
+        "{part:?}"
+    );
     // A ceiling below one expert demotes the whole RAM tier.
     let (sha, none) = run(1);
     assert_eq!(sha, want, "nothing pinned");
     assert_eq!(none.hits[1], 0, "{none:?}");
     assert!(none.hits[2] > 0, "{none:?}");
+    assert_eq!((none.ram_pinned_bytes, none.ram_pageable_bytes), (0, 0));
+}
+
+/// `pl` with its RAM tier split anew: `pinned` bytes of pinned memory at most, ordinary memory for the
+/// rest.
+#[cfg(feature = "cuda")]
+fn with_pinned(pl: &Placement, pinned: u64) -> Placement {
+    let total = pl.ram_expert_bytes + pl.ram_pageable_bytes;
+    let mut p = pl.clone();
+    p.ram_expert_bytes = pinned.min(total);
+    // Pinned memory may end a part of an expert short of its size.
+    p.ram_pageable_bytes =
+        total - p.ram_expert_bytes + if pinned == 0 { 0 } else { LARGEST_EXPERT };
+    p
+}
+
+/// The kind of RAM an expert lies in never changes a bit: not of a prompt's logits, which are read from
+/// it through the staging ring, nor of decoding with the missing experts on the GPU (`expert_compute`
+/// 0) or on the CPU (1), where they are also copied to VRAM in the background.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_ordinary_ram_does_not_change_bits() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let pinned_logits = pinned_sha("implement");
+    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let total = pl.ram_expert_bytes + pl.ram_pageable_bytes;
+    let mut want: Option<Trace> = None;
+    for (kind, split) in [
+        ("pinned", with_pinned(&pl, total)),
+        ("ordinary", with_pinned(&pl, 0)),
+        ("mixed", with_pinned(&pl, total / 2)),
+    ] {
+        for mode in [0, 1] {
+            let what = format!("{kind} RAM, expert_compute {mode}");
+            let mut eng =
+                create_with_placement(&desc, MAX_SEQ, &[("expert_compute", mode)], &split);
+            assert_eq!(
+                prefill_sha(&mut eng, &task.prompt_tokens),
+                pinned_logits,
+                "{what}"
+            );
+            let got = decode_trace(&mut eng, task);
+            match &want {
+                None => want = Some(got),
+                Some(want) => {
+                    assert!(want.logits == got.logits, "{what}: the logits differ");
+                    assert_eq!(want.argmax, got.argmax, "{what}");
+                }
+            }
+            let st = eng.expert_stats().expect("expert_stats");
+            assert!(st.hits[1] > 0 && st.bytes_in[1] > 0, "{what}: {st:?}");
+            assert_eq!(st.ram_pinned_bytes + st.ram_pageable_bytes, total, "{what}");
+            match kind {
+                "pinned" => assert_eq!(st.ram_pageable_bytes, 0, "{what}"),
+                "ordinary" => assert_eq!(st.ram_pinned_bytes, 0, "{what}"),
+                _ => assert!(
+                    st.ram_pinned_bytes <= total / 2
+                        && st.ram_pinned_bytes + LARGEST_EXPERT > total / 2,
+                    "{what}: {st:?}"
+                ),
+            }
+        }
+    }
+}
+
+/// Less RAM available when the engine allocates its RAM tier than when it was planned: the tier
+/// shrinks to what fits beside the margin, the engine works and reports the sizes it has.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_ram_shortage_demotes_to_the_file_tier() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let want = pinned_sha("implement");
+    let planned = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let pl = with_pinned(&planned, 2 << 30);
+    const MARGIN_MIB: i32 = 1000;
+    // MiB that fit beside the margin: some of the ordinary part, some of the pinned part, nothing.
+    for fits in [3072, 1024, 0] {
+        let set = [
+            ("ram_margin_mib", MARGIN_MIB),
+            ("ram_available_mib", MARGIN_MIB + fits),
+        ];
+        let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
+        assert_eq!(
+            prefill_sha(&mut eng, &task.prompt_tokens),
+            want,
+            "{fits} MiB"
+        );
+        let next = eng
+            .forward(&task.greedy_tokens[..1], task.prompt_tokens.len())
+            .expect("forward");
+        assert_eq!(next[0], task.greedy_tokens[1], "{fits} MiB");
+        let st = eng.expert_stats().expect("expert_stats");
+        let room = (fits as u64) << 20;
+        let got = st.ram_pinned_bytes + st.ram_pageable_bytes;
+        assert!(got <= room, "{fits} MiB: {st:?}");
+        assert!(got + LARGEST_EXPERT > room, "{fits} MiB: {st:?}");
+        assert_eq!(st.ram_pageable_bytes > 0, fits > 2048, "{fits} MiB: {st:?}");
+        // What is left of the tier is spread over the layers.
+        assert_eq!(st.layer_hits[0][1] > 0, fits > 0, "{fits} MiB: {st:?}");
+        assert_eq!(st.layer_hits[39][1] > 0, fits > 0, "{fits} MiB: {st:?}");
+    }
 }
 
 #[cfg(feature = "cuda")]

@@ -231,8 +231,9 @@ struct RamLimits {
 };
 
 // Allocates and fills the RAM tier, after everything else the engine allocates: pinned memory up to
-// placement.ram_expert_bytes, then ordinary memory. The order is expert 0 of every layer, expert 1 of every layer, ...: the planner's, so that every
-// layer has the same share in pinned memory, and what does not get RAM is spread over the layers too.
+// placement.ram_expert_bytes, then ordinary memory. The order is expert 0 of every layer, expert 1 of every layer, ...:
+// the planner's, so that every layer has the same share in pinned memory, and what does not get RAM is spread over the
+// layers too.
 //
 // Memory is taken a chunk at a time, and filled before the next one, after a look at the RAM available now: this
 // process's own buffers and other programs may have taken some since the placement was planned. A chunk takes only what

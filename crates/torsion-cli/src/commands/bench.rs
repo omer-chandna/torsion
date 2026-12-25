@@ -38,8 +38,9 @@ pub struct Args {
     /// Write the results (per task speed and generated tokens) to this JSON file.
     #[arg(long)]
     output: Option<PathBuf>,
-    /// RAM for the experts' RAM tier, in GB (models with routed experts). Default: the RAM
-    /// available at load minus `memory.ram_safety_gb`.
+    /// RAM for the experts' RAM tier, in GB (models with routed experts), pinned and ordinary memory
+    /// together. Default: the RAM available at load minus `memory.ram_safety_gb`. The tier gets less
+    /// if it would leave less than that margin free.
     #[arg(long, value_name = "GB", value_parser = commands::parse_ram_budget)]
     ram_budget: Option<u64>,
     /// Context length in tokens (default: 32768).
@@ -122,13 +123,16 @@ pub fn run(args: Args) -> Result<()> {
             spec.engine.create_with(
                 &spec.gguf,
                 p.plan.ctx as usize,
-                &[],
+                &p.tunables,
                 Some(&p.placement),
                 Some(p.io.clone()),
             )
         }
     }
     .with_context(|| format!("cannot load `{}`", spec.name))?;
+    if let Ok(st) = engine.expert_stats() {
+        eprintln!("{}", st.ram_tier());
+    }
     let go = |e: &mut _, prompt: &[i32], max_new: usize| -> Result<GenOutput> {
         let req = GenRequest {
             prompt,
@@ -240,6 +244,8 @@ pub fn run(args: Args) -> Result<()> {
                 "cpu_ms": round(st.cpu_ms, 2),
                 "cpu_uses": st.cpu_uses,
                 "promoted": st.promoted,
+                "ram_pinned_bytes": st.ram_pinned_bytes,
+                "ram_pageable_bytes": st.ram_pageable_bytes,
                 "layer_hits": st.layer_hits,
             });
         }

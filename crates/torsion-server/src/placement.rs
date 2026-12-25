@@ -1,5 +1,5 @@
 //! Placement for engines with routed experts: maps a model and the hardware to the
-//! [`Placement`] the engine receives (ABI v3) and the host read callback over the shards.
+//! [`Placement`] the engine receives and the host read callback over the shards.
 //!
 //! Shared by `torsion serve` and `torsion bench`. A model without routed experts gets `None` and
 //! is created the way it always was.
@@ -10,12 +10,14 @@ use std::sync::Arc;
 use torsion_gguf::{GgufFile, GgufModel};
 use torsion_hw::HardwareProfile;
 use torsion_plan::{ModelLayout, Plan, PlanError, PlanRequest};
-use torsion_sys::engine::EngineDesc;
+use torsion_sys::engine::{EngineDesc, Tunable};
 use torsion_sys::{Placement, ShardIo};
 
 /// A placement ready to create an engine with.
 pub struct Placed {
     pub placement: Placement,
+    /// The tunables to create the engine with: those given to [`place`], and the RAM margin.
+    pub tunables: Vec<i32>,
     pub io: Arc<ShardIo>,
     pub plan: Plan,
 }
@@ -67,6 +69,7 @@ pub fn plan_placement(
     })?;
     placement.vram_expert_bytes = plan.vram_expert_bytes;
     placement.ram_expert_bytes = plan.ram_expert_bytes;
+    placement.ram_pageable_bytes = plan.ram_pageable_bytes;
     placement.expert_tier = plan.expert_tier.clone();
     Ok(Some((placement, plan)))
 }
@@ -110,9 +113,26 @@ pub fn place(
         .map_err(|e| PlaceError::Failed(format!("cannot open the model files: {e}")))?;
     Ok(Some(Placed {
         placement,
+        tunables: with_ram_margin(&engine.tunables(), tunables, ram_safety),
         io: Arc::new(io),
         plan,
     }))
+}
+
+/// `values` (empty = the defaults) with the engine's `ram_margin_mib` set to `margin` bytes, if it has
+/// that tunable. An engine that looks at the available RAM again when it allocates its RAM tier then
+/// leaves the margin the tier was planned with, or gives an explicit budget less than it asks for.
+fn with_ram_margin(tunables: &[Tunable], values: &[i32], margin: u64) -> Vec<i32> {
+    let mut v = values.to_vec();
+    if let Some(i) = tunables.iter().position(|t| t.name == "ram_margin_mib") {
+        if v.is_empty() {
+            v = tunables.iter().map(|t| t.default).collect();
+        }
+        v[i] = i32::try_from(margin.div_ceil(1 << 20))
+            .unwrap_or(i32::MAX)
+            .clamp(tunables[i].min, tunables[i].max);
+    }
+    v
 }
 
 /// Whether the first file of a model whose shards could not all be opened belongs to a model with
@@ -137,6 +157,7 @@ mod tests {
     use torsion_gguf::testutil::GgufBuilder;
     use torsion_gguf::{GgmlType, Value};
     use torsion_hw::{CpuInfo, GpuBackend, GpuInfo, RamInfo};
+    use torsion_sys::engine::TunableKind;
 
     fn hw(vram: u64, ram: u64) -> HardwareProfile {
         HardwareProfile {
@@ -228,6 +249,45 @@ mod tests {
         assert_eq!(p.ram_expert_bytes, plan.ram_expert_bytes);
         assert!(p.ram_expert_bytes <= 10_000 && p.ram_expert_bytes > 0);
         assert_eq!(plan.ctx, 32768);
+    }
+
+    /// What the plan puts in ordinary memory reaches the engine as such.
+    #[test]
+    fn a_placement_has_both_parts_of_the_ram_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = moe(dir.path());
+        let vram = 1000 + torsion_plan::DEFAULT_VRAM_RESERVE + 8 * 3 * 544;
+        // 30,000 B of RAM: this OS lets at most 70% of it be pinned.
+        let (p, plan) = plan_placement(
+            &m,
+            &|| hw(vram, 30_000),
+            32768,
+            Some(26_112),
+            0,
+            &mut |_: &Placement| Ok(1000),
+        )
+        .unwrap()
+        .expect("placement");
+        assert!(plan.ram_pageable_bytes > 0, "{plan:?}");
+        assert_eq!(p.ram_expert_bytes, plan.ram_expert_bytes);
+        assert_eq!(p.ram_pageable_bytes, plan.ram_pageable_bytes);
+        assert_eq!(p.ram_expert_bytes + p.ram_pageable_bytes, 26_112);
+    }
+
+    #[test]
+    fn the_engine_gets_the_margin_the_plan_was_made_with() {
+        let t = |name: &str, default| Tunable {
+            name: name.into(),
+            kind: TunableKind::Int,
+            min: 0,
+            max: 1 << 20,
+            default,
+        };
+        let ts = [t("a", 7), t("ram_margin_mib", 1908)];
+        assert_eq!(with_ram_margin(&ts, &[], 4_000_000_000), [7, 3815]);
+        assert_eq!(with_ram_margin(&ts, &[5, 1908], 0), [5, 0]);
+        // An engine without it is created with what was given.
+        assert!(with_ram_margin(&ts[..1], &[], 4_000_000_000).is_empty());
     }
 
     #[test]

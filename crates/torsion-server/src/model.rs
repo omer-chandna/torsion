@@ -91,10 +91,11 @@ pub struct ServerConfig {
     /// Context length in tokens (the engine's KV cache size).
     pub ctx: usize,
     pub kv: KvMode,
-    /// RAM for an engine's expert tier (`--ram-budget`); `None` = RAM available at load minus
-    /// `ram_safety`.
+    /// RAM for an engine's expert tier (`--ram-budget`), pinned and ordinary memory together;
+    /// `None` = RAM available at load minus `ram_safety`.
     pub ram_budget: Option<u64>,
-    /// RAM kept free of model data when `ram_budget` is `None` (`memory.ram_safety_gb`).
+    /// RAM kept free of model data (`memory.ram_safety_gb`). An explicit `ram_budget` is planned
+    /// without it, but the engine takes no more than leaves this much free.
     pub ram_safety: u64,
     /// The engine is dropped after this long without a request.
     pub idle_unload: Duration,
@@ -807,13 +808,13 @@ fn load(
             spec.engine.create_with(
                 &spec.gguf,
                 p.plan.ctx as usize,
-                &tunables,
+                &p.tunables,
                 Some(&p.placement),
                 Some(p.io.clone()),
             )
         }
     };
-    let engine = created.map_err(|e| {
+    let mut engine = created.map_err(|e| {
         let m = format!("cannot load `{}`: {e}", spec.name);
         if e.status == Status::Unsupported {
             unusable(Unusable::Unsupported, m)
@@ -833,6 +834,9 @@ fn load(
         info.vram_bytes >> 20
     );
     let cache = PrefixCache::new(info.n_snapshot_slots);
+    if let Ok(st) = engine.expert_stats() {
+        eprintln!("[serve] {}", st.ram_tier());
+    }
     Ok(Loaded {
         key,
         name: spec.name.clone(),

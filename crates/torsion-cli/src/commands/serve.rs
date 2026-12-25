@@ -28,8 +28,9 @@ pub struct Args {
     /// KV cache precision: fp16, or kv8 for half the memory [default: config `serve.kv`, else fp16].
     #[arg(long, value_parser = clap::value_parser!(KvMode))]
     kv: Option<KvMode>,
-    /// RAM for the experts' RAM tier, in GB (models with routed experts). Default: the RAM
-    /// available at load minus 2 GB.
+    /// RAM for the experts' RAM tier, in GB (models with routed experts), pinned and ordinary memory
+    /// together. Default: the RAM available at load minus `memory.ram_safety_gb` (2 GB). The tier gets
+    /// less if it would leave less than that margin free.
     #[arg(long, value_name = "GB", value_parser = commands::parse_ram_budget)]
     ram_budget: Option<u64>,
 }

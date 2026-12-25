@@ -2,7 +2,7 @@ use torsion_gguf::testutil::GgufBuilder;
 use torsion_gguf::{GgmlType, GgufModel, Value};
 use torsion_hw::{CpuInfo, GpuBackend, GpuInfo, HardwareProfile, RamInfo};
 use torsion_plan::{
-    ModelLayout, PlanError, PlanRequest, TIER_FILE, TIER_RAM, TIER_VRAM, pinned_ram_cap, plan,
+    ModelLayout, Plan, PlanError, PlanRequest, TIER_FILE, TIER_RAM, TIER_VRAM, pinned_ram_cap, plan,
 };
 
 const GB: u64 = 1_000_000_000;
@@ -97,6 +97,90 @@ fn ram_bytes_of(l: &ModelLayout, tiers: &[u8]) -> u64 {
         .sum()
 }
 
+/// The RAM tier takes `budget` bytes to within one expert per layer: pinned memory up to `pin_cap`,
+/// ordinary memory for the rest.
+fn assert_split(p: &Plan, l: &ModelLayout, pin_cap: u64, budget: u64) {
+    let slack = 40 * 2_301_952;
+    let total = ram_bytes_of(l, &p.expert_tier);
+    assert_eq!(p.ram_bytes(), total);
+    assert_eq!(p.ram_expert_bytes + p.ram_pageable_bytes, total);
+    assert!(total <= budget && total + slack > budget, "{total}");
+    let pinned = pin_cap.min(total);
+    assert!(
+        p.ram_expert_bytes <= pinned && p.ram_expert_bytes + slack > pinned,
+        "{} of {pinned} pinned",
+        p.ram_expert_bytes
+    );
+}
+
+/// 20 GB free, of which 2 GB stay free: as much as the cap allows is pinned, and the rest of the
+/// budget is ordinary memory.
+#[test]
+fn ordinary_memory_takes_what_may_not_be_pinned() {
+    let l = q4_layout();
+    let pin_cap = 33_412_775_936 * 45 / 100 - l.host_pinned_bytes;
+    let hw = author_hw(20 * GB);
+    let p = plan(&hw, &l, 4 * GB, &req(32768)).unwrap();
+    assert_split(&p, &l, pin_cap, 18 * GB);
+    assert!(p.ram_pageable_bytes > 3 * GB, "{p:?}");
+
+    // The plan prints both sizes.
+    let line = p.to_string();
+    for part in [
+        format!("RAM tier {} MiB", p.ram_bytes() >> 20),
+        format!("{} MiB pinned", p.ram_expert_bytes >> 20),
+        format!("{} MiB ordinary", p.ram_pageable_bytes >> 20),
+    ] {
+        assert!(line.contains(&part), "no `{part}` in: {line}");
+    }
+
+    // `--ram-budget` bounds the sum of the two, above the cap and below it.
+    let mut r = req(32768);
+    r.ram_budget = Some(17 * GB);
+    assert_split(&plan(&hw, &l, 4 * GB, &r).unwrap(), &l, pin_cap, 17 * GB);
+    r.ram_budget = Some(6 * GB);
+    let p = plan(&hw, &l, 4 * GB, &r).unwrap();
+    assert_split(&p, &l, pin_cap, 6 * GB);
+    assert_eq!(p.ram_pageable_bytes, 0);
+}
+
+/// With little free RAM the whole tier stays within it, less the margin, and can all be pinned.
+#[test]
+fn the_ram_tier_stays_within_the_free_ram() {
+    let l = q4_layout();
+    let p = plan(&author_hw(8 * GB), &l, 4 * GB, &req(32768)).unwrap();
+    assert_split(&p, &l, u64::MAX, 6 * GB);
+    assert_eq!(p.ram_pageable_bytes, 0);
+    // Less than the margin: no RAM tier.
+    let p = plan(&author_hw(GB), &l, 4 * GB, &req(32768)).unwrap();
+    assert_eq!(p.ram_bytes(), 0);
+    assert!(p.expert_tier.iter().all(|t| *t == TIER_FILE));
+}
+
+/// The engine pins experts in the order (expert, layer) until the pinned size is used up. The plan's
+/// pinned size is exactly what that order fills, so the rest fits the ordinary size exactly.
+#[test]
+fn the_pinned_size_ends_between_two_experts_of_the_engines_order() {
+    let l = q4_layout();
+    let p = plan(&author_hw(20 * GB), &l, 4 * GB, &req(32768)).unwrap();
+    let mut left = p.ram_expert_bytes;
+    let mut rest = 0;
+    for x in 0..256 {
+        for layer in 0..40 {
+            if p.expert_tier[layer * 256 + x] != TIER_RAM {
+                continue;
+            }
+            let bytes = l.expert_bytes[layer] / 256;
+            if left == 0 {
+                rest += bytes;
+            } else {
+                left = left.checked_sub(bytes).expect("ends between two experts");
+            }
+        }
+    }
+    assert_eq!((left, rest), (0, p.ram_pageable_bytes));
+}
+
 #[test]
 fn author_machine_q4() {
     let l = q4_layout();
@@ -105,13 +189,11 @@ fn author_machine_q4() {
     assert_eq!(p.ctx, 32768);
     assert!(p.vram_expert_bytes >= l.expert_bytes[39], "{p:?}");
     assert_eq!(p.vram_expert_bytes, 8_600_000_000 - 4 * GB - 256 * MIB);
-    // RAM tier: 20.3 - 2 = 18.3 GB are free, but Windows pins at most 45% of 33.4 GB (15.04 GB),
-    // less the engine's 453.6 MB of other pinned memory: 14.58 GB, to within one expert per layer.
-    let budget = 33_412_775_936 * 45 / 100 - l.host_pinned_bytes;
-    assert_eq!(budget, 14_582_174_515);
-    let ram = ram_bytes_of(&l, &p.expert_tier);
-    assert_eq!(ram, p.ram_expert_bytes);
-    assert!(ram <= budget && ram > budget - 40 * 2_301_952, "{ram}");
+    // RAM tier: 20.3 - 2 = 18.3 GB. Windows pins at most 45% of 33.4 GB (15.04 GB), less the
+    // engine's 453.6 MB of other pinned memory: 14.58 GB. The rest is ordinary memory.
+    let pin_cap = 33_412_775_936 * 45 / 100 - l.host_pinned_bytes;
+    assert_eq!(pin_cap, 14_582_174_515);
+    assert_split(&p, &l, pin_cap, 18_300_000_000);
     assert!(
         p.notes.iter().any(|n| n.contains("45% of physical RAM")),
         "{:?}",
@@ -138,7 +220,7 @@ fn big_gpu_everything_in_vram() {
     )
     .unwrap();
     assert_eq!(p.vram_expert_bytes, total_experts(&l));
-    assert_eq!(p.ram_expert_bytes, 0);
+    assert_eq!(p.ram_bytes(), 0);
     assert!(p.expert_tier.iter().all(|t| *t == TIER_VRAM));
 }
 
@@ -148,16 +230,16 @@ fn ram_budget_override() {
     let mut r = req(32768);
     r.ram_budget = Some(5 * GB);
     let p = plan(&hw(8_600_000_000, None, 20_300_000_000), &l, 4 * GB, &r).unwrap();
-    assert!(p.ram_expert_bytes <= 5 * GB && p.ram_expert_bytes > 5 * GB - 40 * 2_301_952);
+    assert!(p.ram_bytes() <= 5 * GB && p.ram_bytes() > 5 * GB - 40 * 2_301_952);
     // A zero budget puts everything in the file tier.
     r.ram_budget = Some(0);
     let p = plan(&hw(8_600_000_000, None, 20_300_000_000), &l, 4 * GB, &r).unwrap();
-    assert_eq!(p.ram_expert_bytes, 0);
+    assert_eq!(p.ram_bytes(), 0);
     assert!(p.expert_tier.iter().all(|t| *t == TIER_FILE));
     // A budget above the available RAM is taken, with a note.
     r.ram_budget = Some(30 * GB);
     let p = plan(&hw(8_600_000_000, None, 20_300_000_000), &l, 4 * GB, &r).unwrap();
-    assert_eq!(p.ram_expert_bytes, total_experts(&l));
+    assert_eq!(p.ram_bytes(), total_experts(&l));
     assert!(
         p.notes.iter().any(|n| n.contains("available")),
         "{:?}",
@@ -363,9 +445,15 @@ fn pinned_memory_is_capped_by_os() {
     h.ram.total_bytes = 32 * GB;
     assert_eq!(pinned_ram_cap(&h), 14_400_000_000);
     let p = plan(&h, &l, 4 * GB, &req(32768)).unwrap();
-    let budget = 14_400_000_000 - l.host_pinned_bytes;
-    assert!(p.ram_expert_bytes <= budget && p.ram_expert_bytes > budget - 40 * 2_301_952);
-    // Linux keeps 70%: 22.4 GB, more than the 20.15 GB of experts, so every expert is in RAM.
+    // Every expert is in RAM, 14.4 GB less the engine's other pinned memory of them pinned.
+    assert_split(
+        &p,
+        &l,
+        14_400_000_000 - l.host_pinned_bytes,
+        total_experts(&l),
+    );
+    assert!(count(&p.expert_tier, TIER_FILE) == 0);
+    // Linux keeps 70%: 22.4 GB, more than the 20.15 GB of experts, so every expert is pinned.
     h.os = "linux".into();
     assert_eq!(pinned_ram_cap(&h), 22_400_000_000);
     let p = plan(&h, &l, 4 * GB, &req(32768)).unwrap();
@@ -379,14 +467,14 @@ fn pinned_memory_is_capped_by_os() {
     h.ram.available_bytes = 12 * GB;
     let p = plan(&h, &l, 4 * GB, &req(32768)).unwrap();
     assert!(p.ram_expert_bytes <= 10 * GB && p.ram_expert_bytes > 10 * GB - 40 * 2_301_952);
-    // An explicit budget above the cap is taken, with a note (the engine demotes what the driver
-    // refuses to pin).
+    // An explicit budget above the cap is taken; what may not be pinned is ordinary memory, with a
+    // note.
     let mut r = req(32768);
     r.ram_budget = Some(19 * GB);
     let p = plan(&author_hw(20 * GB), &l, 4 * GB, &r).unwrap();
-    assert!(p.ram_expert_bytes > 19 * GB - 40 * 2_301_952);
+    assert_split(&p, &l, 14_582_174_515, 19 * GB);
     assert!(
-        p.notes.iter().any(|n| n.contains("pinned-memory limit")),
+        p.notes.iter().any(|n| n.contains("45% of physical RAM")),
         "{:?}",
         p.notes
     );

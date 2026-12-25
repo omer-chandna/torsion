@@ -149,6 +149,7 @@ fn planned_placement(
     let plan = torsion_plan::plan(&hw, &layout, engine_vram, &req).expect("plan");
     base.vram_expert_bytes = plan.vram_expert_bytes;
     base.ram_expert_bytes = plan.ram_expert_bytes;
+    base.ram_pageable_bytes = plan.ram_pageable_bytes;
     base.expert_tier = plan.expert_tier;
     base
 }

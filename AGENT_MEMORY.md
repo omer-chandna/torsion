@@ -27,12 +27,12 @@
 
 ---
 
-## 2. Current Status Snapshot (2026-12-24)
+## 2. Current Status Snapshot (2026-12-25)
 
 - **State:** M3 is built, reviewed and GPU-tested on the author's RTX 4060 PC on `feat/m3-qwen4exp-engine-v2`, with `main`
-  merged in. Waiting for the author: the M3 gate decision (64/64 greedy tokens is not met, see Track B) and review of PR #13.
+  merged in. Its gate is met as changed on 2026-12-25 (see Track B). Waiting for the author: review and merge of PR #13.
   The Agent Connect live gates (C1–C4) are still open.
-- **Open PRs:** #13, M3 (`feat/m3-qwen4exp-engine-v2` into `main`): waiting for the author's review and gate decision.
+- **Open PRs:** #13, M3 (`feat/m3-qwen4exp-engine-v2` into `main`): waiting for the author's review and merge.
 - **Active unmerged branches on `origin`:**
   - `feat/m3-qwen4exp-engine-v2` — **the M3 to continue from.** Tasks 1–10, review fixes, `main` merged in.
   - `feat/m3-qwen4exp-engine` (HEAD `15f4b57`) — the earlier cloud build of Tasks 6–9, superseded by `-v2`. On the
@@ -97,7 +97,7 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | **M1** | Hardware detection, catalog, recommend, pull, GGUF parser + hardening | Done | PR #1, PR #2 (`main`) |
 | **M2** | Engine ABI, `qwen35/cuda` port, `torsion-server` OpenAI API | Done | PR #2 (`main`) |
 | **M2.5 (on M3 branch)** | Exact prompt-reading speedups for `qwen35` (`docs/plans/2026-12-16-prompt-reading.md`) | Done (unmerged) | `feat/m3-qwen4exp-engine-v2` |
-| **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Done and GPU-tested; gate decision open** | PR #13 (`feat/m3-qwen4exp-engine-v2`) |
+| **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Done, gate met as changed (unmerged)** | PR #13 (`feat/m3-qwen4exp-engine-v2`) |
 | **M4** | SSD tier + 2-layer lookahead | Not started | — |
 | **M5** | Hybrid CPU expert compute (AVX-512/AVX2) + autotuner | Not started | — |
 | **M6** | Speculative decoding, prefix cache, `k8v4` tiered KV on `qwen4exp`, perf push → **v1.0** | Not started | — |
@@ -107,12 +107,17 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 
 - **Done:** Tasks 1–10, a whole-branch review and its fixes. Results and measurements:
   `docs/perf/2026-12-18-qwen4exp.md`. GPU suites: `qwen4exp_gpu` and `qwen35_gpu` (commands in `CONTRIBUTING.md`).
-- **Gate not met as written:** the first 64 greedy tokens match the frozen llama.cpp reference on 0 of 6 prompts (2, 18,
-  17, 37, 29 and 35 tokens). llama.cpp's own configurations do not match each other for 64 tokens either.
-- **Gate being replaced by logit distance; the bound is the author's decision.** Torsion is 0.370 from the reference.
-  llama.cpp's batched configurations are at most 0.346 from it, its token-by-token one is 0.366, and any two of its
-  configurations are at most 0.389 apart (`bench/data/qwen4_35b_logits.json`). Until the bound is decided, the spec
-  still says 64 tokens and the floor tests stay.
+- **Gate (changed 2026-12-25, author's decision):** Torsion's logits are no farther from the llama.cpp reference than
+  llama.cpp's two farthest configurations are from each other. Torsion is at 0.370, the bound is 0.389
+  (`bench/data/qwen4_35b_logits.json`, test `qwen4exp_logits_are_within_llama_cpp_spread`). The same rule replaces the
+  64-token match in the v1.0 criteria, for `qwen4exp` only (spec §2).
+- **What the gate does not show:** the original gate, 64 equal greedy tokens, holds on 0 of 6 prompts (2, 18, 17, 37, 29
+  and 35 tokens). The bound was picked after measuring; the stricter one set before it (0.346, llama.cpp's farthest
+  batched configuration) is missed. An offset of about 0.15 RMS from llama.cpp is unexplained.
+- **Open issue, seen once (2026-12-25), cause unknown:** in `qwen4exp_placement_does_not_change_bits`, a prefill returned
+  `CUDA: out of memory` with the RAM tier pinned up to the driver's refusal (14,651 MiB; the planner's default stops at
+  13,906). The panic then unloaded the plugin, and `cuLibraryUnload` spun inside the NVIDIA driver until the process was
+  killed. Two reruns and 15 more engine starts, 10 of them pinned to the refusal, did not reproduce it.
 - **Speed:** 10.7 tok/s decode at `--ctx 32768` with the default placement (llama.cpp's best is 31.5, the v1.0 target 75).
   About 56% of the time is spent waiting for experts. The GPU link on this PC runs at PCIe 3.0 x4 (3.3 GB/s); the design
   spec assumed 4.0 x8.
@@ -144,3 +149,8 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
   - Opened PR #13 for M3.
   - Measured all seven llama.cpp configurations against each other in logits, and let `qwen4exp`'s prefill continue from
     the committed end. `qwen35_gpu` 18/18, `qwen4exp_gpu` 14/14.
+- **2026-12-25:**
+  - The author set the M3 gate to logit distance with a bound of 0.389. Replaced the 64-token floor tests with the gate
+    test and updated the spec, plan and perf log. The gate passes at 0.3698.
+  - `qwen4exp_gpu`: 12 of 13 passed first time; `qwen4exp_placement_does_not_change_bits` failed once, then passed twice
+    (see the open issue in Track B).

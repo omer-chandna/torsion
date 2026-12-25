@@ -392,8 +392,8 @@ recent-token window: the "tail" is 0-3 tokens. **[corrects §6.8, which assumed 
 attends to 512 of them plus its tail. Exact shortcut: skip scoring and top-k while `floor((r+1)/4) ≤ 512`, but
 compute and cache `k_raw` and the pooled keys from token 0.
 
-**For the M3 gate (64 greedy tokens on the six coding prompts):** prompt lengths with the template's default mode
-are 2378 (write tests), 1148 (refactor), 1690 (explain), 1083 (add comments), 96 (implement) and 994 (to python)
+**For the M3 gate (the reference's 64 tokens on each of the six coding prompts):** prompt lengths with the template's
+default mode are 2378 (write tests), 1148 (refactor), 1690 (explain), 1083 (add comments), 96 (implement) and 994 (to python)
 tokens (llama-server counts, `docs/perf` runs; +1 each with thinking off). Five prompts never pass rank 1753, so the
 indexer changes no computation. **"write tests" does**: ranks 2051-2377 of its prompt and all 64 generated tokens
 attend sparsely, in every one of the 10 trunk attention layers. The indexer must therefore be implemented exactly

@@ -3,6 +3,10 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or
 > superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+> **Gate changed on 2026-12-25 (author's decision).** The 64-token match below was not met and is replaced by the
+> logit distance in the spec's §2, tested by `qwen4exp_logits_are_within_llama_cpp_spread`. The text below is the plan
+> as it was carried out. Measurements: `docs/perf/2026-12-18-qwen4exp.md`.
+
 **Goal:** Torsion runs Qwen4 35B-A3B (GGUF architecture `qwen4exp`, Unsloth `UD-Q4_K_M`) on CUDA through the engine
 ABI. Routed experts live in a VRAM slot cache and a pinned RAM tier and are computed on the GPU. Greedy output
 matches llama.cpp for the first 64 tokens on 6 of 6 coding prompts.

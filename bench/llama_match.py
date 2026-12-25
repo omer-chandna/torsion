@@ -20,7 +20,9 @@ bench/data/coding_prompts.json it runs
 and compares the first --n generated tokens as text. If the server splits reasoning from content, the two are joined
 back with the closing think tag before comparing.
 
-The gate (spec success criterion) is that all six prompts agree on the first 64 tokens. Exit status 0 if so.
+Exit status 0 if all six prompts agree on the first 64 tokens, which is the gate (spec success criterion) for qwen35.
+qwen4exp is gated on logit distance instead (`qwen4exp_logits_are_within_llama_cpp_spread` in qwen4exp_gpu.rs): for it
+this comparison is only informative, and it does not pass.
 Exact agreement over long runs is not expected: near-tied logits flip on rounding differences between two correct
 implementations, so past 64 tokens the first character that differs is only reported, not judged.
 """

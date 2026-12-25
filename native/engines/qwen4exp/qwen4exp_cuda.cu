@@ -530,6 +530,14 @@ ak_status hc_mix(const Q4Engine& e, const float* R, const Mat& norm, const Mat& 
     cudaStream_t s = e.stream;
     k_hc_norm<<<dim3(kHc, T), 256, 0, s>>>(R, fp(norm), b.xn, b.xq, b.xd, e.m.cfg.eps);
     TRY(gemv(e, di, b.xq, b.xd, b.y, di.rows, T));
+    if (T == 1 && up.code == kTrunkCode) {
+        if (head) {
+            k_hc_up_pre<false><<<kD / 32, kHcUpThreads, 0, s>>>(b.y, up.w, b.xn, b.cur, b.cq, b.cd, nullptr);
+        } else {
+            k_hc_up_pre<true><<<kD / 32, kHcUpThreads, 0, s>>>(b.y, up.w, b.xn, b.cur, b.cq, b.cd, b.inj);
+        }
+        return AK_OK;
+    }
     k_hc_lo<<<T, 256, 0, s>>>(b.y, di.rows, b.loq, b.lod, head ? nullptr : b.inj);
     TRY(gemv(e, up, b.loq, b.lod, b.g, kDH, T));
     if (head) {
@@ -1153,7 +1161,7 @@ ak_status load_kernels(const Q4Engine& e, const std::set<int>& codes) {
         kernel_of(k_ple_gate_norm), kernel_of(k_ple_conv_add),
         // Hyper-connections
         kernel_of(k_hc_norm), kernel_of(k_hc_lo), kernel_of(k_hc_pre<false>), kernel_of(k_hc_pre<true>),
-        kernel_of(k_hc_post),
+        kernel_of(k_hc_post), kernel_of(k_hc_up_pre<false>), kernel_of(k_hc_up_pre<true>),
         // GDN
         kernel_of(k_gdn_conv), kernel_of(k_gdn), kernel_of(k_gdn_gated_norm),
         // Attention, dense and sparse

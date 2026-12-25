@@ -834,6 +834,39 @@ static void trunk_gemv(const uint8_t* W, const int8_t* xq, const float* xd, floa
                                                                                                rows, K, 1);
 }
 
+static void check_fused_hc(std::mt19937& rng) {
+    using namespace q4x;
+    Pool m;
+    const float* y = m.to(randn(kInjRows, rng, 6.f));
+    const float* xn = m.to(randn(kDH, rng));
+    const uint8_t* up = m.to(random_quant(kTrunkCode, kDH, kLow, rng));
+    struct Out {
+        float *cur, *cd, *inj;
+        int8_t* cq;
+    };
+    auto out = [&] { return Out{m.n<float>(kD), m.n<float>(kD / 32), m.n<float>(kHc), m.n<int8_t>(kD)}; };
+    for (const bool head : {false, true}) {
+        const Out a = out(), b = out();
+        int8_t* loq = m.n<int8_t>(kLow);
+        float *lod = m.n<float>(kLow / 32), *g = m.n<float>(kDH);
+        k_hc_lo<<<1, 256>>>(y, kInjRows, loq, lod, head ? nullptr : a.inj);
+        trunk_gemv(up, loq, lod, g, kDH, kLow);
+        if (head) {
+            k_hc_pre<false><<<kD / 256, 256>>>(xn, g, a.cur, a.cq, a.cd);
+            k_hc_up_pre<false><<<kD / 32, kHcUpThreads>>>(y, up, xn, b.cur, b.cq, b.cd, nullptr);
+        } else {
+            k_hc_pre<true><<<kD / 256, 256>>>(xn, g, a.cur, a.cq, a.cd);
+            k_hc_up_pre<true><<<kD / 32, kHcUpThreads>>>(y, up, xn, b.cur, b.cq, b.cd, b.inj);
+        }
+        CK(cudaGetLastError());
+        const std::string what = head ? "fused hc_up_pre (output head)" : "fused hc_up_pre (trunk)";
+        expect_same(what, b.cur, a.cur, kD);
+        expect_same(what + " q8_1 values", b.cq, a.cq, kD);
+        expect_same(what + " q8_1 scales", b.cd, a.cd, kD / 32);
+        expect_same(what + " inject", b.inj, a.inj, kHc);
+    }
+}
+
 // The shared expert with 8 routed ones of format `code`, some of them null.
 template <int code>
 static void check_fused_experts(const char* name, std::mt19937& rng) {
@@ -1451,6 +1484,7 @@ int main() {
     check_expert_group<akd::kQtQ5_K>("Q5_K", rng);
     check_expert_group<akd::kQtQ6_K>("Q6_K", rng);
     check_expert_group<akd::kQtIQ4_XS>("IQ4_XS", rng);
+    check_fused_hc(rng);
     check_fused_experts<akd::kQtQ8_0>("Q8_0", rng);
     check_fused_experts<akd::kQtQ4_K>("Q4_K", rng);
     check_fused_experts<akd::kQtQ5_K>("Q5_K", rng);

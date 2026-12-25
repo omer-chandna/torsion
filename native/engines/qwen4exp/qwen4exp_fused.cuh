@@ -35,6 +35,41 @@ __device__ __forceinline__ void trunk_rows(const uint8_t* W, int row0, int K, co
         1);
 }
 
+// ---- Hyper-connection mix, from the down_inject product on: k_hc_lo, k_gemv_ll of `up` and k_hc_pre<FUSED>. Every
+// block computes lo again, then the 4 x 32 rows of `up` that one q8_1 block of cur needs. y: rows of the down product;
+// inj may be null. The up product and the q8_1 form of lo are not written. grid kD / 32, kHcUpThreads threads (faster
+// than 256 or 1024 on an RTX 4060).
+constexpr int kHcUpThreads = 512;
+
+template <bool FUSED>
+__global__ void __launch_bounds__(kHcUpThreads) k_hc_up_pre(const float* y, const uint8_t* up, const float* xn,
+                                                            float* cur, int8_t* cq, float* cd, float* inj) {
+    __shared__ __align__(16) int8_t loq[kLow];
+    __shared__ float lod[kLow / 32];
+    __shared__ float g[kHc][32];
+    if (threadIdx.x < kLow) hc_lo_block(y, loq, lod);
+    if (inj && blockIdx.x == 0 && threadIdx.x < kHc) inj[threadIdx.x] = hc_inject(y, threadIdx.x);
+    __syncthreads();
+    const int i0 = blockIdx.x * 32;
+#pragma unroll
+    for (int s = 0; s < kHc; ++s) {
+        const size_t row0 = s * kD + i0;
+        akd::qgemv_ll_rows_mc<kTrunkCode, 1>(up + row0 * akd::qt_bytes(kTrunkCode, static_cast<size_t>(kLow)), loq,
+                                             lod, g[s], 0, 32, kLow, 1);
+    }
+    if (threadIdx.x >= 32) return;
+    const int lane = threadIdx.x;
+    float x[kHc], gate[kHc];
+#pragma unroll
+    for (int s = 0; s < kHc; ++s) {
+        x[s] = xn[s * kD + i0 + lane];
+        gate[s] = g[s][lane];
+    }
+    const float r = hc_mean<FUSED>(x, gate);
+    cur[i0 + lane] = r;
+    akd::q8_1_ll_lane(r, cq + i0, cd + i0 / 32, lane);
+}
+
 // ---- The shared expert together with the routed ones: the first blocks work on the shared expert, the others on the
 // 8 pairs, as the grouped expert kernels do. The launches follow wait A, because the pairs need the pointer table.
 constexpr int kSharedInBlocks = 1 + 2 * kFf / kTrunkRows;

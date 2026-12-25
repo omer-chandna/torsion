@@ -150,20 +150,42 @@ __global__ void __launch_bounds__(256) k_hc_norm(const float* R, const float* ga
 }
 
 // lo = silu(y[0:256] * 1/4) -> q8_1 for the up GEMV; inj = y[256:260] * 1/4 (ggml_scale before the split, scale.cu's
-// `scale * x + 0`, an exact product). y columns ystride apart; inj may be null (the output head has no inject).
-// grid T, 256 threads (warp w: block w of lo).
+// `scale * x + 0`, an exact product). One column, threads 0..255 (warp w: block w of lo).
+__device__ __forceinline__ void hc_lo_block(const float* y, int8_t* loq, float* lod) {
+    const int warp = threadIdx.x >> 5;
+    const float v = __fmul_rn(0.25f, y[threadIdx.x]);
+    akd::q8_1_ll_lane(g_silu(v), loq + 32 * warp, lod + warp, threadIdx.x & 31);
+}
+
+__device__ __forceinline__ float hc_inject(const float* y, int s) { return __fmul_rn(0.25f, y[kLow + s]); }
+
+// y columns ystride apart; inj may be null (the output head has no inject). grid T, 256 threads.
 __global__ void __launch_bounds__(256) k_hc_lo(const float* y, int ystride, int8_t* loq, float* lod, float* inj) {
     const size_t c = blockIdx.x;
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const float v = __fmul_rn(0.25f, y[c * ystride + 32 * warp + lane]);
-    akd::q8_1_ll_lane(g_silu(v), loq + c * kLow + 32 * warp, lod + c * (kLow / 32) + warp, lane);
-    if (inj && threadIdx.x < kHc) inj[c * kHc + threadIdx.x] = __fmul_rn(0.25f, y[c * ystride + kLow + threadIdx.x]);
+    const float* yc = y + c * ystride;
+    hc_lo_block(yc, loq + c * kLow, lod + c * (kLow / 32));
+    if (inj && threadIdx.x < kHc) inj[c * kHc + threadIdx.x] = hc_inject(yc, threadIdx.x);
 }
 
 // cur = (1/hc) sum_s xn_s * sigmoid(g_s), f32 and q8_1. FUSED (trunk layers, ggml_dsv4_hc_pre_gated, dsv4-hc.cu:
 // `sum += x * w` compiles to an FMA chain from 0, then `scale * sum`); otherwise the output head's unfused graph
 // (qwen4exp.cpp:414-423: ggml_mul(xn, sigmoid(g)) rounded per stream, ggml_add in stream order, ggml_scale).
+// One value; x and g: that of every stream.
+template <bool FUSED>
+__device__ __forceinline__ float hc_mean(const float (&x)[kHc], const float (&g)[kHc]) {
+    float sum;
+    if constexpr (FUSED) {
+        sum = 0.f;
+#pragma unroll
+        for (int s = 0; s < kHc; ++s) sum = __fmaf_rn(x[s], g_sigmoid(g[s]), sum);
+    } else {
+        sum = __fmul_rn(g_sigmoid(g[0]), x[0]);
+#pragma unroll
+        for (int s = 1; s < kHc; ++s) sum = __fadd_rn(sum, __fmul_rn(g_sigmoid(g[s]), x[s]));
+    }
+    return __fmul_rn(0.25f, sum);
+}
+
 // grid (d / 256, T), 256 threads.
 template <bool FUSED>
 __global__ void __launch_bounds__(256) k_hc_pre(const float* xn, const float* g, float* cur, int8_t* cq, float* cd) {
@@ -171,18 +193,13 @@ __global__ void __launch_bounds__(256) k_hc_pre(const float* xn, const float* g,
     const size_t c = blockIdx.y;
     const float* xc = xn + c * kDH;
     const float* gc = g + c * kDH;
-    float r;
-    if constexpr (FUSED) {
-        float sum = 0.f;
+    float x[kHc], gate[kHc];
 #pragma unroll
-        for (int s = 0; s < kHc; ++s) sum = __fmaf_rn(xc[s * kD + i], g_sigmoid(gc[s * kD + i]), sum);
-        r = __fmul_rn(0.25f, sum);
-    } else {
-        float sum = __fmul_rn(g_sigmoid(gc[i]), xc[i]);
-#pragma unroll
-        for (int s = 1; s < kHc; ++s) sum = __fadd_rn(sum, __fmul_rn(g_sigmoid(gc[s * kD + i]), xc[s * kD + i]));
-        r = __fmul_rn(0.25f, sum);
+    for (int s = 0; s < kHc; ++s) {
+        x[s] = xc[s * kD + i];
+        gate[s] = gc[s * kD + i];
     }
+    const float r = hc_mean<FUSED>(x, gate);
     cur[c * kD + i] = r;
     const int lane = threadIdx.x & 31;
     const int b0 = blockIdx.x * 256 + 32 * (threadIdx.x >> 5);

@@ -208,14 +208,18 @@ __global__ void __launch_bounds__(256) k_hc_pre(const float* xn, const float* g,
 
 // ---- Hyper-connection combine (facts §3.3, qwen4exp.cpp:435-463): R[:, s] += o * 2 sigmoid(inj[s]), as the fused
 // dsv4_hc_post computes it (dsv4-hc.cu: p = gate_scale_out * sigmoid(p); sum = x * p; sum += residual -> one FMA).
+// One value: r of stream s, inj_s its inject.
+__device__ __forceinline__ float hc_combine(float r, float o, float inj_s) {
+    return __fmaf_rn(o, __fmul_rn(g_sigmoid(inj_s), 2.0f), r);
+}
+
 // grid (D / 256, T), 256 threads.
 __global__ void __launch_bounds__(256) k_hc_post(float* R, const float* o, const float* inj) {
     const int idx = blockIdx.x * 256 + threadIdx.x;
     const size_t c = blockIdx.y;
     const int s = idx / kD;
     const int i = idx - s * kD;
-    const float p = __fmul_rn(g_sigmoid(inj[c * kHc + s]), 2.0f);
-    R[c * kDH + idx] = __fmaf_rn(o[c * kD + i], p, R[c * kDH + idx]);
+    R[c * kDH + idx] = hc_combine(R[c * kDH + idx], o[c * kD + i], inj[c * kHc + s]);
 }
 
 // ---- Gated DeltaNet (facts §3.7).
@@ -842,10 +846,9 @@ __global__ void __launch_bounds__(256) k_attn_sparse(const float* q, const __hal
 // Router, one warp per column, topk-moe.cu's topk_moe_cuda for 256 experts (8 per lane, lane l holds experts
 // l + 32 i): softmax_warp_inplace (max, expf(x - max), sum, * 1/sum, xor-butterfly warp reductions), NaN -> -FLT_MAX,
 // eight rounds of argmax with ties to the lower expert (the selected weight's lane accumulates it), then
-// weights * 1 / (max(sum, clamp) + 0). logits [T][256] (the F32 router GEMV); ids, w [T][8]. grid T, 32 threads.
-__global__ void __launch_bounds__(32) k_router(const float* logits, int* ids, float* wts) {
-    const size_t c = blockIdx.x;
-    const int lane = threadIdx.x;
+// weights * 1 / (max(sum, clamp) + 0). logits [T][256] (the F32 router GEMV); ids, w [T][8]. Column c, one warp.
+__device__ __forceinline__ void route_column(const float* logits, int* ids, float* wts, size_t c) {
+    const int lane = threadIdx.x & 31;
     float wt[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) wt[i] = logits[c * kNExp + lane + 32 * i];
@@ -905,6 +908,11 @@ __global__ void __launch_bounds__(32) k_router(const float* logits, int* ids, fl
     if (lane < kNUsed) wts[c * kNUsed + lane] = __fmul_rn(__fmul_rn(outw, inv_sum), 1.0f);
 }
 
+// grid T, 32 threads.
+__global__ void __launch_bounds__(32) k_router(const float* logits, int* ids, float* wts) {
+    route_column(logits, ids, wts, blockIdx.x);
+}
+
 // The shared expert's y = up * silu(gate) (MMVQ's fused SwiGLU, mmvq.cu: result *= silu(gate)) -> q8_1 for the down
 // GEMV: 256 values, a warp per block of 32.
 __device__ __forceinline__ void swiglu_block(const float* gate, const float* up, int8_t* yq, float* yd) {
@@ -938,17 +946,24 @@ __global__ void __launch_bounds__(256)
 
 // Expert sum and shared expert (moe-weighted-reduction.cu: sum = y_0 w_0, then sum += y_k w_k -> FMA, in selection
 // order; then ggml_add(moe, ggml_mul(sh, sigmoid(sg))), two roundings). ybuf [T][8][d]; w [T][8]; sh [T][d]; sg [T]
-// (the shared gate logit). grid (d / 256, T), 256 threads.
+// (the shared gate logit). One value of a column: y and w by selection order.
+__device__ __forceinline__ float moe_sum(const float (&y)[kNUsed], const float* w, float sh, float sg) {
+    float sum = __fmul_rn(y[0], w[0]);
+#pragma unroll
+    for (int k = 1; k < kNUsed; ++k) sum = __fmaf_rn(y[k], w[k], sum);
+    return __fadd_rn(sum, __fmul_rn(sh, g_sigmoid(sg)));
+}
+
+// grid (d / 256, T), 256 threads.
 __global__ void __launch_bounds__(256) k_moe_reduce(const float* ybuf, const float* w, const float* sh,
                                                     const float* sg, float* out) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     const size_t c = blockIdx.y;
     const float* yc = ybuf + c * kNUsed * kD;
-    const float* wc = w + c * kNUsed;
-    float sum = __fmul_rn(yc[i], wc[0]);
+    float y[kNUsed];
 #pragma unroll
-    for (int k = 1; k < kNUsed; ++k) sum = __fmaf_rn(yc[k * kD + i], wc[k], sum);
-    out[c * kD + i] = __fadd_rn(sum, __fmul_rn(sh[c * kD + i], g_sigmoid(sg[c])));
+    for (int k = 0; k < kNUsed; ++k) y[k] = yc[k * kD + i];
+    out[c * kD + i] = moe_sum(y, w + c * kNUsed, sh[c * kD + i], sg[c]);
 }
 
 // Gathers the q8_1 activation columns cols[0..n) of K values (xd: K / 32 per column) into consecutive columns.

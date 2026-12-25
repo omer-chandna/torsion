@@ -10,6 +10,8 @@
 //   the grouped expert kernels (null = skip); with one column they run the shared expert too
 //   k_hand_wait   waits (B)                    <-    outputs
 //   k_hand_fetch  takes the CPU's outputs
+// With one column, k_router_post is the router and the post, and k_hand_finish everything from wait B to the end of the
+// layer.
 //
 // One Handoff serves all layers. The kernels of a layer are queued behind those of the layer before it on one stream,
 // so when the host sees `posted` for layer L, layer L - 1 has read its table and outputs for the last time. And the GPU
@@ -88,8 +90,8 @@ __device__ __forceinline__ unsigned long long global_ns() {
     return t;
 }
 
-// Spins until flag holds `layer`; false if the pass was given up. One thread of one block. idle: this wait's running
-// total in device memory, copied to idle_out.
+// Spins until flag holds `layer`; false if the pass was given up. One thread of a block. idle: this wait's running
+// total in device memory, copied to idle_out; null if another block of the kernel keeps it.
 __device__ bool hand_wait(const HandFlag& flag, unsigned long long layer, HandFlag& aborted, unsigned long long pass,
                           unsigned long long* idle, unsigned long long* idle_out) {
     const volatile unsigned long long* f = &flag.value;
@@ -109,30 +111,55 @@ __device__ bool hand_wait(const HandFlag& flag, unsigned long long layer, HandFl
             break;
         }
     }
-    *idle += global_ns() - t0;
-    *static_cast<volatile unsigned long long*>(idle_out) = *idle;
+    if (idle) {
+        *idle += global_ns() - t0;
+        *static_cast<volatile unsigned long long*>(idle_out) = *idle;
+    }
     __threadfence_system();
     return ok;
+}
+
+// Copies n values to host memory. Threads 0..threads-1 of a block, this one t.
+template <class T>
+__device__ __forceinline__ void hand_copy(T* to, const T* from, int n, int t, int threads) {
+    volatile T* out = to;
+    for (int i = t; i < n; i += threads) out[i] = from[i];
+}
+
+// Sets `posted` after everything the block has written. Block-wide.
+__device__ __forceinline__ void hand_set_posted(Handoff* h, unsigned long long layer) {
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        *static_cast<volatile unsigned long long*>(&h->posted.value) = layer;
+        __threadfence_system();
+    }
 }
 
 // Posts T columns: the router's choices and the MoE input. One block of 256 threads.
 __global__ void __launch_bounds__(256)
     k_hand_post(const int* ids, const int8_t* xq, const float* xd, Handoff* h, int T, unsigned long long layer) {
     const int t = threadIdx.x;
-    volatile int* h_ids = h->ids;
-    for (int i = t; i < T * kNUsed; i += 256) h_ids[i] = ids[i];
-    const int* xq4 = reinterpret_cast<const int*>(xq);
-    volatile int* h_xq = reinterpret_cast<volatile int*>(h->xq);
-    for (int i = t; i < T * kD / 4; i += 256) h_xq[i] = xq4[i];
-    volatile float* h_xd = h->xd;
-    for (int i = t; i < T * kD / 32; i += 256) h_xd[i] = xd[i];
-    __threadfence_system();
-    __syncthreads();
-    if (t == 0) {
-        __threadfence_system();
-        *static_cast<volatile unsigned long long*>(&h->posted.value) = layer;
-        __threadfence_system();
+    hand_copy(h->ids, ids, T * kNUsed, t, 256);
+    hand_copy(reinterpret_cast<int*>(h->xq), reinterpret_cast<const int*>(xq), T * kD / 4, t, 256);
+    hand_copy(h->xd, xd, T * kD / 32, t, 256);
+    hand_set_posted(h, layer);
+}
+
+// k_router and k_hand_post of one column: warp 0 routes while the others copy the MoE input. One block of 256 threads.
+__global__ void __launch_bounds__(256) k_router_post(const float* logits, int* ids, float* wts, const int8_t* xq,
+                                                     const float* xd, Handoff* h, unsigned long long layer) {
+    const int t = threadIdx.x;
+    if (t < 32) {
+        route_column(logits, ids, wts, 0);
+    } else {
+        hand_copy(reinterpret_cast<int*>(h->xq), reinterpret_cast<const int*>(xq), kD / 4, t - 32, 224);
+        hand_copy(h->xd, xd, kD / 32, t - 32, 224);
     }
+    __syncthreads();
+    hand_copy(h->ids, ids, kNUsed, t, 256);
+    hand_set_posted(h, layer);
 }
 
 // Wait A, then the layer's pointer table into device memory. One block of kMaxPairs threads.
@@ -157,6 +184,27 @@ __global__ void __launch_bounds__(256) k_hand_fetch(const Handoff* h, const uint
     if (ptrs[blockIdx.y]) return;
     const size_t i = static_cast<size_t>(blockIdx.y) * kD + blockIdx.x * 256 + threadIdx.x;
     ybuf[i] = static_cast<const volatile float*>(h->out)[i];
+}
+
+// k_hand_wait, k_hand_fetch, k_moe_reduce and k_hc_post of one column. Every block waits for `outputs` itself, then
+// reads the pairs whose pointer is null from host memory and the others from ybuf. The CPU's outputs are not copied to
+// ybuf and the layer's output is not written, only its combine into R. grid kD / 256, 256 threads.
+__global__ void __launch_bounds__(256)
+    k_hand_finish(Handoff* h, const uint8_t* const* ptrs, const float* ybuf, const float* w, const float* sh,
+                  const float* sg, const float* inj, float* R, unsigned long long layer, unsigned long long pass,
+                  unsigned long long* idle) {
+    if (threadIdx.x == 0) {
+        (void)hand_wait(h->outputs, layer, h->aborted, pass, blockIdx.x == 0 ? idle + 1 : nullptr, h->idle_ns + 1);
+    }
+    __syncthreads();
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const volatile float* cpu = h->out;
+    float y[kNUsed];
+#pragma unroll
+    for (int k = 0; k < kNUsed; ++k) y[k] = ptrs[k] ? ybuf[k * kD + i] : cpu[k * kD + i];
+    const float o = moe_sum(y, w, sh[i], sg[0]);
+#pragma unroll
+    for (int s = 0; s < kHc; ++s) R[s * kD + i] = hc_combine(R[s * kD + i], o, inj[s]);
 }
 
 }  // namespace

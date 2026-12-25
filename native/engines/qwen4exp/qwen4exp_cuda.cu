@@ -751,6 +751,13 @@ ak_status launch_router(const Q4Engine& e, const Layer& L, int T) {
     return AK_OK;
 }
 
+// The end of a MoE layer: the sum of its experts and the combine (facts §3.3) into R.
+void launch_moe_out(const Q4Engine& e, int T) {
+    const Bufs& b = e.b;
+    k_moe_reduce<<<dim3(kD / 256, T), 256, 0, e.stream>>>(b.ybuf, b.wts, b.sh, b.sg, b.blk);
+    k_hc_post<<<dim3(kDH / 256, T), 256, 0, e.stream>>>(b.R, b.blk, b.inj);
+}
+
 ak_status launch_shared_expert(const Q4Engine& e, const Layer& L, int T) {
     const Bufs& b = e.b;
     TRY(fgemv(e, L.sh_gate_inp, b.cur, b.sg, 1, T));
@@ -823,7 +830,7 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
                 TRY(run_expert(e, L, d_ptrs, static_cast<int>(j), start[x], count[x], n_sel));
             }
         }
-        k_moe_reduce<<<dim3(kD / 256, T), 256, 0, s>>>(b.ybuf, b.wts, b.sh, b.sg, b.blk);
+        launch_moe_out(e, T);
         return AK_OK;
     }
 
@@ -983,7 +990,7 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
         for (int sl : wave_slot) ex.slot_pinned[sl] = 0;
     }
     guard.done = true;
-    k_moe_reduce<<<dim3(kD / 256, T), 256, 0, s>>>(b.ybuf, b.wts, b.sh, b.sg, b.blk);
+    launch_moe_out(e, T);
     return AK_OK;
 }
 
@@ -998,11 +1005,17 @@ ak_status launch_moe_hybrid(const Q4Engine& e, const Layer& L, const HybridPass&
     const uint64_t number = hp.first + static_cast<uint64_t>(layer);
     ExpertGroup g;
     TRY(expert_group_of(L, &g));
-    TRY(launch_router(e, L, hp.T));
-    k_hand_post<<<1, 256, 0, s>>>(b.ids, b.cq, b.cd, h, hp.T, number);
+    const bool one = hp.T == 1;
+    if (one) {
+        TRY(fgemv(e, L.router, b.cur, b.rlog, kNExp, 1));
+        k_router_post<<<1, 256, 0, s>>>(b.rlog, b.ids, b.wts, b.cq, b.cd, h, number);
+    } else {
+        TRY(launch_router(e, L, hp.T));
+        k_hand_post<<<1, 256, 0, s>>>(b.ids, b.cq, b.cd, h, hp.T, number);
+    }
     // One column runs the shared expert along with the others, after wait A: 5 launches less.
     FusedExperts f;
-    const bool fused = hp.T == 1 && fused_experts_of(L, &f);
+    const bool fused = one && fused_experts_of(L, &f);
     if (!fused) TRY(launch_shared_expert(e, L, hp.T));
     k_hand_table<<<1, kMaxPairs, 0, s>>>(h, b.pair_ptrs, pairs, number, hp.first, b.hand_idle);
     if (fused) {
@@ -1010,9 +1023,14 @@ ak_status launch_moe_hybrid(const Q4Engine& e, const Layer& L, const HybridPass&
     } else {
         launch_group(e, L, g, pairs);
     }
+    if (one) {
+        k_hand_finish<<<kD / 256, 256, 0, s>>>(h, b.pair_ptrs, b.ybuf, b.wts, b.sh, b.sg, b.inj, b.R, number, hp.first,
+                                               b.hand_idle);
+        return AK_OK;
+    }
     k_hand_wait<<<1, 1, 0, s>>>(h, number, hp.first, b.hand_idle);
     k_hand_fetch<<<dim3(kD / 256, pairs), 256, 0, s>>>(h, b.pair_ptrs, b.ybuf);
-    k_moe_reduce<<<dim3(kD / 256, hp.T), 256, 0, s>>>(b.ybuf, b.wts, b.sh, b.sg, b.blk);
+    launch_moe_out(e, hp.T);
     return AK_OK;
 }
 
@@ -1127,7 +1145,6 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out) {
         } else {
             TRY(moe_block(e, L, l, T));
         }
-        k_hc_post<<<dim3(kDH / 256, T), 256, 0, s>>>(b.R, b.blk, b.inj);
         if (hybrid) {
             hp.launched = l + 1;
             if (l % kFlushLayers == 0) {
@@ -1170,6 +1187,7 @@ ak_status load_kernels(const Q4Engine& e, const std::set<int>& codes) {
         kernel_of(k_quant),
         // MoE and handoff
         kernel_of(k_router), kernel_of(k_swiglu), kernel_of(k_swiglu_expert_group), kernel_of(k_moe_reduce),
+        kernel_of(k_router_post), kernel_of(k_hand_finish),
         kernel_of(k_hand_post), kernel_of(k_hand_table), kernel_of(k_hand_wait), kernel_of(k_hand_fetch),
         // Output
         kernel_of(k_argmax), kernel_of(k_argmax_final),

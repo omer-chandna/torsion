@@ -13,6 +13,7 @@
 // Exit code 1 on any failure. Build with --use_fast_math (the header refuses otherwise) and run from the repository
 // root: see CONTRIBUTING.md ("Kernel bit-equality checks").
 #include "qwen4exp_fused.cuh"
+#include "qwen4exp_hybrid.cuh"
 #include "qwen4exp_ops.cuh"
 #include "qwen4exp_ref.h"
 #include "quant_ref.h"
@@ -867,6 +868,60 @@ static void check_fused_hc(std::mt19937& rng) {
     }
 }
 
+// k_router_post and k_hand_finish: the kernels at both ends of a layer's handoff, here with a host that has already
+// answered (or, given_up, with a pass that was given up).
+static void check_fused_handoff(std::mt19937& rng) {
+    using namespace q4x;
+    Pool m;
+    Handoff* h[2];
+    for (Handoff*& x : h) {
+        CK(cudaHostAlloc(reinterpret_cast<void**>(&x), sizeof(Handoff), cudaHostAllocDefault));
+        std::memset(static_cast<void*>(x), 0, sizeof(Handoff));
+    }
+    const float* logits = m.to(randn(kNExp, rng, 3.f));
+    const float* cur = m.to(randn(kD, rng));
+    int8_t* cq = m.n<int8_t>(kD);
+    float* cd = m.n<float>(kD / 32);
+    k_quant<<<kD / 256, 256>>>(cur, cq, cd, kD);
+    int* ids[2] = {m.n<int>(kNUsed), m.n<int>(kNUsed)};
+    float* w[2] = {m.n<float>(kNUsed), m.n<float>(kNUsed)};
+    k_router<<<1, 32>>>(logits, ids[0], w[0]);
+    k_hand_post<<<1, 256>>>(ids[0], cq, cd, h[0], 1, 7);
+    k_router_post<<<1, 256>>>(logits, ids[1], w[1], cq, cd, h[1], 7);
+    CK(cudaDeviceSynchronize());
+    expect_bits("fused router_post: ids", to_host(ids[1], kNUsed).data(), to_host(ids[0], kNUsed).data(), kNUsed);
+    expect_same("fused router_post: weights", w[1], w[0], kNUsed);
+    expect_bits("fused router_post: posted ids", h[1]->ids, h[0]->ids, kMaxPairs);
+    expect_bits("fused router_post: posted q8_1 values", h[1]->xq, h[0]->xq, kMaxCols * kD);
+    expect_bits("fused router_post: posted q8_1 scales", h[1]->xd, h[0]->xd, kMaxCols * kD / 32);
+    expect_bits("fused router_post: posted", &h[1]->posted.value, &h[0]->posted.value, 1);
+
+    const float *y0 = m.to(randn(kNUsed * kD, rng)), *sh = m.to(randn(kD, rng)), *sg = m.to(randn(1, rng)),
+                *inj = m.to(randn(kHc, rng, 2.f));
+    const std::vector<float> out = randn(kNUsed * kD, rng), R0 = randn(kDH, rng, 3.f);
+    std::vector<const uint8_t*> ptrs(kNUsed);  // only null or not matters here
+    for (int k = 0; k < kNUsed; ++k) ptrs[k] = k % 3 != 1 ? reinterpret_cast<const uint8_t*>(y0) : nullptr;
+    const uint8_t** dptrs = m.to(ptrs);
+    for (const bool given_up : {false, true}) {
+        const unsigned long long layer = given_up ? 9 : 8, pass = given_up ? 9 : 8;
+        float *R[2], *ybuf = m.to(to_host(y0, kNUsed * kD)), *blk = m.n<float>(kD);
+        unsigned long long* idle = m.to(std::vector<unsigned long long>(2, 0));
+        for (int i = 0; i < 2; ++i) {
+            R[i] = m.to(R0);
+            std::copy(out.begin(), out.end(), h[i]->out);
+            (given_up ? h[i]->aborted : h[i]->outputs).value = given_up ? pass : layer;
+        }
+        k_hand_wait<<<1, 1>>>(h[0], layer, pass, idle);
+        k_hand_fetch<<<dim3(kD / 256, kNUsed), 256>>>(h[0], dptrs, ybuf);
+        k_moe_reduce<<<kD / 256, 256>>>(ybuf, w[0], sh, sg, blk);
+        k_hc_post<<<kDH / 256, 256>>>(R[0], blk, inj);
+        k_hand_finish<<<kD / 256, 256>>>(h[1], dptrs, y0, w[0], sh, sg, inj, R[1], layer, pass, idle);
+        CK(cudaDeviceSynchronize());
+        expect_same(given_up ? "fused hand_finish: R, pass given up" : "fused hand_finish: R", R[1], R[0], kDH);
+    }
+    for (Handoff* x : h) CK(cudaFreeHost(x));
+}
+
 // The shared expert with 8 routed ones of format `code`, some of them null.
 template <int code>
 static void check_fused_experts(const char* name, std::mt19937& rng) {
@@ -1485,6 +1540,7 @@ int main() {
     check_expert_group<akd::kQtQ6_K>("Q6_K", rng);
     check_expert_group<akd::kQtIQ4_XS>("IQ4_XS", rng);
     check_fused_hc(rng);
+    check_fused_handoff(rng);
     check_fused_experts<akd::kQtQ8_0>("Q8_0", rng);
     check_fused_experts<akd::kQtQ4_K>("Q4_K", rng);
     check_fused_experts<akd::kQtQ5_K>("Q5_K", rng);

@@ -5,6 +5,7 @@
 //     with the approximate functions (expf, sigmoid, SiLU, 1 / x, softplus) taken from the GPU for the same
 //     arguments (an oracle: the reference records the arguments, a probe kernel evaluates them with the kernels'
 //     own device functions), so everything around them must match bit for bit;
+//     The routed experts' activation needs no oracle: native/cpu/expert_act.cpp computes the same bits on the CPU;
 //   - within a tolerance against libm, for the approximate functions themselves and for the ops built on a
 //     reduction (the grouped RMSNorm, the GDN delta rule and gated norm, attention prep and attention); each line
 //     prints the largest error found.
@@ -13,6 +14,9 @@
 #include "qwen4exp_ops.cuh"
 #include "qwen4exp_ref.h"
 #include "quant_ref.h"
+
+#include "cpu/expert_kernels.h"
+#include "torsion/cpu.h"
 
 #include <cmath>
 #include <cstdio>
@@ -550,6 +554,103 @@ static void check_attn(std::mt19937& rng) {
 
 // ---- 6. MoE (§3.9): router, SwiGLU, expert sum.
 
+// The routed experts' activation (core/expert_act.h): GPU = CPU bitwise.
+
+static __global__ void k_expert_silu_probe(const float* x, float* y, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = torsion::expert::expert_silu(x[i]);
+}
+
+static void check_expert_silu() {
+    // Every 257th float, infinities and NaN left out.
+    std::vector<float> x;
+    for (uint32_t b = 0; b < 0x7f800000u; b += 257) {
+        for (const uint32_t u : {b, b | 0x80000000u}) {
+            float v;
+            std::memcpy(&v, &u, 4);
+            x.push_back(v);
+        }
+    }
+    float *dx = to_dev(x), *dy = dev_n<float>(x.size());
+    k_expert_silu_probe<<<static_cast<int>((x.size() + 255) / 256), 256>>>(dx, dy, static_cast<int>(x.size()));
+    CK(cudaGetLastError());
+    const std::vector<float> got = to_host(dy, x.size());
+    std::vector<float> want(x.size());
+    for (size_t i = 0; i < x.size(); ++i) want[i] = torsion_cpu_expert_silu(x[i]);
+    expect_bits("expert_silu, every 257th float", got.data(), want.data(), x.size());
+    CK(cudaFree(dx));
+    CK(cudaFree(dy));
+}
+
+// gate, up: whole columns of kFf values.
+static void check_expert_swiglu(const std::string& what, const std::vector<float>& gate, const std::vector<float>& up) {
+    const int n = q4x::kFf, N = static_cast<int>(gate.size()), cols = N / n;
+    float *dg = to_dev(gate), *du = to_dev(up), *dd = dev_n<float>(N / 32);
+    int8_t* dq = dev_n<int8_t>(N);
+    q4x::k_swiglu_expert<<<dim3(n / 256, cols), 256>>>(dg, du, dq, dd, n);
+    CK(cudaGetLastError());
+    std::vector<int8_t> q(N);
+    std::vector<float> d(N / 32);
+    torsion::cpu::expert_swiglu_quant(torsion::cpu::Isa::Scalar, gate.data(), up.data(), q.data(), d.data(), N);
+    expect_bits("expert swiglu q8_1 values, " + what, to_host(dq, N).data(), q.data(), q.size());
+    expect_bits("expert swiglu q8_1 scales, " + what, to_host(dd, N / 32).data(), d.data(), d.size());
+    CK(cudaFree(dg));
+    CK(cudaFree(du));
+    CK(cudaFree(dd));
+    CK(cudaFree(dq));
+}
+
+static void check_expert_act(std::mt19937& rng) {
+    check_expert_silu();
+    const size_t N = static_cast<size_t>(2048) * q4x::kFf;
+    const std::vector<float> gate = randn(N, rng, 3.f), up = randn(N, rng);
+    check_expert_swiglu("model-like", gate, up);
+    // Blocks of every magnitude: the scales leave the fp16 range below, the products and quotients the normal floats.
+    std::vector<float> small = randn(N, rng);
+    for (size_t i = 0; i < N; ++i) small[i] = std::ldexp(small[i], -static_cast<int>(i / 32 % 150));
+    check_expert_swiglu("small up", gate, small);
+    check_expert_swiglu("small gate", small, up);
+    std::vector<float> a(N), b(N);
+    for (std::vector<float>* v : {&a, &b}) {
+        for (float& x : *v) {
+            const uint32_t u = static_cast<uint32_t>(rng()) & 0xbfffffffu;  // any magnitude below 2
+            std::memcpy(&x, &u, 4);
+        }
+    }
+    check_expert_swiglu("any bits", a, b);
+    // Pairs of special values, each in a block whose other values are zero, small or ordinary.
+    const float special[] = {0.f,    87.f,   88.5f,  1e30f,  0x1p-126f, 0x1.fffffcp-127f, 0x1.fffffep-126f, 0x1p-125f,
+                             1e-45f, 1e-40f, 1.f,    0.3465736f, 1e-20f, 0x1p-24f, 0x1p-25f, 0x1p-14f, 127.f, 30.f};
+    std::vector<float> sg, su;
+    for (const float g : special) {
+        for (const float u : special) {
+            for (int signs = 0; signs < 4; ++signs) {
+                const float gs = signs & 1 ? -g : g, us = signs & 2 ? -u : u;
+                if (std::fabs(us * torsion_cpu_expert_silu(gs)) > 8e6f) continue;  // no fp16 scale
+                for (const float filler : {0.f, 1e-37f, 1e-5f, 1.f}) {
+                    const size_t at = sg.size() + rng() % 32;
+                    for (const float x : randn(32, rng, 4.f)) sg.push_back(x);
+                    for (const float x : randn(32, rng)) su.push_back(x * filler);
+                    sg[at] = gs;
+                    su[at] = us;
+                }
+            }
+        }
+    }
+    // Quotients of k + 1/2 and their neighbours: silu(128) = 128, and d = 128.
+    for (int k = 0; k < 127; ++k) {
+        for (int i = 0; i < 32; ++i) sg.push_back(128.f);
+        const float half = k + 0.5f, below = std::nextafter(half, 0.f), above = std::nextafter(half, 128.f);
+        for (const float x : {127.f, half, -half, below, -below, above, -above, 0.f}) su.push_back(x);
+        su.resize(sg.size(), 0.f);
+    }
+    while (sg.size() % q4x::kFf != 0) {
+        sg.push_back(0.f);
+        su.push_back(0.f);
+    }
+    check_expert_swiglu("special values", sg, su);
+}
+
 static void check_moe(std::mt19937& rng) {
     const int T = 5;
     // Router: random logits, plus a column with exact ties (lower expert wins) and one with a NaN.
@@ -629,7 +730,7 @@ static void check_moe(std::mt19937& rng) {
         }
     }
     // End-to-end MoE layer (router F32 GEMV + k_router + grouped k_gather_q8 + k_gemv_ll_ind through GPU
-    // indirection table + k_swiglu + k_scatter + shared expert + k_moe_reduce) vs scalar CPU reference, bitwise.
+    // indirection table + k_swiglu_expert + k_scatter + shared expert + k_moe_reduce) vs scalar CPU reference, bitwise.
     {
         const int M = 3;
         const std::vector<float> cur = randn(static_cast<size_t>(M) * R::kD, rng, 1.f);
@@ -724,7 +825,7 @@ static void check_moe(std::mt19937& rng) {
                 dptrs, static_cast<int>(j), 0, dxgq, dxgd, deg, q4x::kFf, q4x::kFf, R::kD, n);
             q4x::k_gemv_ll_ind<akd::kQtIQ4_XS, 4><<<dim3(q4x::kFf / 8, 1), 128>>>(
                 dptrs, static_cast<int>(j), sg_sz, dxgq, dxgd, deu, q4x::kFf, q4x::kFf, R::kD, n);
-            q4x::k_swiglu<<<dim3(q4x::kFf / 256, n), 256>>>(deg, deu, desq, desd, q4x::kFf);
+            q4x::k_swiglu_expert<<<dim3(q4x::kFf / 256, n), 256>>>(deg, deu, desq, desd, q4x::kFf);
             q4x::k_gemv_ll_ind<akd::kQtQ5_K, 4><<<dim3(R::kD / 8, 1), 128>>>(
                 dptrs, static_cast<int>(j), 2 * sg_sz, desq, desd, dedn, R::kD, R::kD, q4x::kFf, n);
             q4x::k_scatter<<<n, 256>>>(dedn, didx + M * R::kNUsed + start[x], dybuf);
@@ -775,8 +876,8 @@ static void check_moe(std::mt19937& rng) {
                         gs[r] = akd::ref::qgemv_ll_dot(akd::kQtIQ4_XS, ep + r * iq4_rb, cq.data(), cd.data(), R::kD);
                         us[r] = akd::ref::qgemv_ll_dot(akd::kQtIQ4_XS, ep + sg_sz + r * iq4_rb, cq.data(), cd.data(), R::kD);
                     }
-                    R::swiglu(gs.data(), us.data(), sw.data(), q4x::kFf, m);
-                    akd::ref::quantize_q8_1_ll(sw.data(), swq.data(), swd.data(), q4x::kFf, g_rcp.data());
+                    torsion::cpu::expert_swiglu_quant(torsion::cpu::Isa::Scalar, gs.data(), us.data(), swq.data(),
+                                                      swd.data(), q4x::kFf);
                     for (int r = 0; r < R::kD; ++r) {
                         ybuf[k * R::kD + r] = akd::ref::qgemv_ll_dot(akd::kQtQ5_K, ep + 2 * sg_sz + r * q5_rb, swq.data(),
                                                                     swd.data(), q4x::kFf);
@@ -1104,6 +1205,7 @@ int main() {
     check_gdn(rng);
     check_attn(rng);
     check_moe(rng);
+    check_expert_act(rng);
     check_ple(rng);
     check_qsa(rng);
     if (g_bad == 0) {

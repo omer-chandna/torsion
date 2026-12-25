@@ -102,7 +102,8 @@ void attn(const float* q, const float* kc, const float* vc, const float* qg, int
 // sum and comparison is the kernel's.
 void router(const float* logits, int* ids, float* w, const Math& m);
 
-// §3.9 y = up * silu(gate) over n values (llama.cpp's MMVQ-fused SwiGLU).
+// §3.9 y = up * silu(gate) over n values (llama.cpp's MMVQ-fused SwiGLU), for the shared expert. The routed experts'
+// activation is defined in native/core/expert_act.h; its CPU version is torsion::cpu::expert_swiglu_quant.
 void swiglu(const float* gate, const float* up, float* y, int n, const Math& m);
 
 // §3.9, one column: out = (y_0 w_0 + fma over the selection order) + sh * sigmoid(sg). ybuf [kNUsed][kD].

@@ -1624,7 +1624,7 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
             k_gather_q8<<<n, 256, 0, s>>>(b.cq, b.cd, b.idx + start[x], b.xgq, b.xgd, kD);
             TRY(gemv_ind(e, L.e_gate.code, d_ptrs, static_cast<int>(j), og, b.xgq, b.xgd, b.eg, kFf, kFf, kD, n));
             TRY(gemv_ind(e, L.e_up.code, d_ptrs, static_cast<int>(j), ou, b.xgq, b.xgd, b.eu, kFf, kFf, kD, n));
-            k_swiglu<<<dim3(kFf / 256, n), 256, 0, s>>>(b.eg, b.eu, b.esq, b.esd, kFf);
+            k_swiglu_expert<<<dim3(kFf / 256, n), 256, 0, s>>>(b.eg, b.eu, b.esq, b.esd, kFf);
             TRY(gemv_ind(e, L.e_down.code, d_ptrs, static_cast<int>(j), od, b.esq, b.esd, b.edn, kD, kD, kFf, n));
             k_scatter<<<n, 256, 0, s>>>(b.edn, b.idx + n_sel + start[x], b.ybuf);
         }
@@ -1784,7 +1784,7 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
             k_gather_q8<<<n, 256, 0, s>>>(b.cq, b.cd, b.idx + start[x], b.xgq, b.xgd, kD);
             TRY(gemv_ind(e, L.e_gate.code, d_ptrs, static_cast<int>(w0 + k), og, b.xgq, b.xgd, b.eg, kFf, kFf, kD, n));
             TRY(gemv_ind(e, L.e_up.code, d_ptrs, static_cast<int>(w0 + k), ou, b.xgq, b.xgd, b.eu, kFf, kFf, kD, n));
-            k_swiglu<<<dim3(kFf / 256, n), 256, 0, s>>>(b.eg, b.eu, b.esq, b.esd, kFf);
+            k_swiglu_expert<<<dim3(kFf / 256, n), 256, 0, s>>>(b.eg, b.eu, b.esq, b.esd, kFf);
             TRY(gemv_ind(e, L.e_down.code, d_ptrs, static_cast<int>(w0 + k), od, b.esq, b.esd, b.edn, kD, kD, kFf, n));
             k_scatter<<<n, 256, 0, s>>>(b.edn, b.idx + n_sel + start[x], b.ybuf);
             TRY(ck(cudaEventRecord(ex.ev_slot_used[sl], s)));

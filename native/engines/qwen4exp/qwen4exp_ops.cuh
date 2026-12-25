@@ -14,7 +14,8 @@
 // product into an FMA or rounds it (read from the PTX of those kernels under -use_fast_math), the kernels say so
 // with __fmaf_rn / __fmul_rn / __fadd_rn, which no compiler setting can contract differently. Reductions (sums of
 // squares, softmax, attention, the delta rule) keep their own order (ruling PF5); the router's warp reductions are
-// topk-moe.cu's, lane for lane.
+// topk-moe.cu's, lane for lane. The routed experts' activation differs from llama.cpp's in the last bits,
+// because it must give the same bits on the CPU (core/expert_act.h).
 //
 // CPU reference: native/core/ref/qwen4exp_ref.cpp. Harness: native/tools/qwen4exp_check.
 // Kernels live in an anonymous namespace: their host stubs must not merge with any other TU's (qwen35's TU includes
@@ -24,6 +25,7 @@
 #include <cstdint>
 
 #include "dequant.cuh"
+#include "expert_act.h"
 #include "qgemv.cuh"
 #include "qtypes.h"
 
@@ -886,14 +888,28 @@ __global__ void __launch_bounds__(32) k_router(const float* logits, int* ids, fl
     if (lane < kNUsed) wts[c * kNUsed + lane] = __fmul_rn(__fmul_rn(outw, inv_sum), 1.0f);
 }
 
-// y = up * silu(gate) (MMVQ's fused SwiGLU, mmvq.cu: result *= silu(gate)) -> q8_1 for the down GEMV. gate and up
-// columns n apart, n a multiple of 256. grid (n / 256, ncols), 256 threads.
+// The shared expert's y = up * silu(gate) (MMVQ's fused SwiGLU, mmvq.cu: result *= silu(gate)) -> q8_1 for the down
+// GEMV. gate and up columns n apart, n a multiple of 256. grid (n / 256, ncols), 256 threads.
 __global__ void __launch_bounds__(256) k_swiglu(const float* gate, const float* up, int8_t* yq, float* yd, int n) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     const size_t c = blockIdx.y;
     const float v = __fmul_rn(up[c * n + i], g_silu(gate[c * n + i]));
     const size_t b0 = c * n + blockIdx.x * 256 + 32 * (threadIdx.x >> 5);
     akd::q8_1_ll_lane(v, yq + b0, yd + b0 / 32, threadIdx.x & 31);
+}
+
+// k_swiglu for the routed experts, which may also run on the CPU: the arithmetic of core/expert_act.h, equal bit
+// for bit to torsion::cpu::expert_swiglu_quant (native/cpu). Same arguments and grid.
+__global__ void __launch_bounds__(256)
+    k_swiglu_expert(const float* gate, const float* up, int8_t* yq, float* yd, int n) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const size_t c = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const size_t b0 = c * n + blockIdx.x * 256 + 32 * (threadIdx.x >> 5);
+    const float v = torsion::expert::expert_swiglu(gate[c * n + i], up[c * n + i]);
+    const float d = torsion::expert::expert_quant_scale(akd::qg_warp_max(fabsf(v)));
+    yq[b0 + lane] = torsion::expert::expert_quantize(v, d);
+    if (lane == 0) yd[b0 / 32] = torsion::expert::expert_round_fp16(d);
 }
 
 // Expert sum and shared expert (moe-weighted-reduction.cu: sum = y_0 w_0, then sum += y_k w_k -> FMA, in selection

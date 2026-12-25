@@ -57,7 +57,7 @@ experts are read ahead by a router-based predictor. A tuner picks the settings p
 - `void gemv(Isa, int code, const uint8_t* W, const ActBlock* acts, const int8_t* xq, const float* xd, float* y,
   int row0, int row1, int K);` writes `y[row0..row1)`; codes `kQtQ8_0, kQtQ4_K, kQtQ5_K, kQtQ6_K, kQtIQ4_XS`.
 - C test entry in `torsion/cpu.h`: `torsion_status torsion_cpu_gemv(int32_t isa, int32_t code, const uint8_t* w,
-  const int8_t* xq, const float* xd, float* y, int32_t rows, int32_t k)`, `isa = -1` for the reference
+  const int8_t* xq, const float* xd, float* y, int32_t row0, int32_t row1, int32_t k)`, `isa = -1` for the reference
   (`akd::ref::qgemv_ll_dot`), `TORSION_ERR_UNSUPPORTED` for an ISA this CPU lacks; `int32_t torsion_cpu_best_isa(void)`.
 
 - [ ] Write failing tests: for every code, K in {512, 2048} (also 256 and 768 for odd super-block counts), 64 rows of

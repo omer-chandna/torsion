@@ -14,7 +14,11 @@
 // One Handoff serves all layers. The kernels of a layer are queued behind those of the layer before it on one stream,
 // so when the host sees `posted` for layer L, layer L - 1 has read its table and outputs for the last time. And the GPU
 // posts layer L + 1 only after wait B of layer L, which ends when the host has read ids and activations of layer L for
-// the last time. After an abort neither holds, but then the host stops using the buffers.
+// the last time.
+//
+// After an abort neither holds. The host stops at the next layer, but if a kernel gives up while the host serves a
+// layer, later layers may post over the inputs it is reading. That is harmless: the host copies each id once and checks
+// its range, the outputs computed from mixed activations are never used, and the call fails because `aborted` is set.
 //
 // Order: whoever writes data puts a fence between the data and the flag, and whoever sees the flag puts one before
 // reading the data. Kernels read and write host memory with volatile accesses, which no cache of the GPU may serve.

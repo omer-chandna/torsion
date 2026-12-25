@@ -680,6 +680,10 @@ enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads
 // copying them; 1 on the CPU; 2 on the CPU, along with a pseudo-random half of the uses found in VRAM (a test hook).
 // cpu_threads 0 is one per physical core, at most kCpuThreadsDefault. promote_max bounds the experts such a pass copies
 // to VRAM in the background for later ones. None of them changes a bit of the output.
+//
+// With expert_compute 1 or 2 the GPU waits at most 1 s (kHandWaitNs) for a layer's missing experts, file reads
+// included: up to 128 of them at 16 columns. On a disk too slow for that such a pass fails every time with
+// TORSION_ERR_DEVICE. expert_compute 0 has no such limit.
 const torsion_tunable kTunables[kTCount] = {
     {"pf_cols", 0, 1, 4096, kPfColsDefault, nullptr},
     {"gemv_cols", 0, 1, kMaxCols, kGemvColsDefault, nullptr},
@@ -2401,6 +2405,9 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out) {
     if (hybrid) {
         e.hy.pool->begin();
     } else {
+        // moe_block orders its copies after earlier reads of a slot by ev_slot_used, which hybrid passes do not record.
+        // It need not know of theirs: within a call only the last pass can be narrow (or all are), and a call ends
+        // with the compute stream empty.
         TRY(finish_promotions(e.ex, true));
     }
     // §3.1: token_embd rows (pinned host) -> four streams.

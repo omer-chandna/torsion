@@ -523,6 +523,23 @@ fn a_scale_beyond_fp16_is_infinite_and_an_overflow_gives_zeros() {
     }
 }
 
+/// Gates where fusing the smallest step of the range reduction, `n * kLn2Lo`, or not changes the
+/// last bit of silu. Only 38 floats have this property, so random ones do not find it.
+const FUSED_STEP_GATES: [u32; 12] = [
+    0xC0C7_994E, // -6.24
+    0xC147_987D,
+    0xC147_9AE4,
+    0xC1C7_9985,
+    0xC1C7_9BEB,
+    0xC247_9868,
+    0xC247_A800,
+    0xC266_1811,
+    0xC266_2708,
+    0xC279_86EB,
+    0xC280_ECED,
+    0xC292_F22C, // -73.47
+];
+
 /// Quantizing hides most last-bit differences in silu(gate). Here each product is the first one at or
 /// the last one below a threshold between two integers, so that a silu one ulp off shows.
 #[test]
@@ -533,7 +550,10 @@ fn every_isa_computes_silu_to_the_last_bit() {
     for b in 0..BLOCKS {
         (gate[32 * b], up[32 * b]) = (128.0, 127.0); // the largest value: the block's scale is 128
         for i in (2..32).step_by(2) {
-            let g = uniform(&mut rng, if b % 2 == 0 { 80.0 } else { 4.0 });
+            let g = match FUSED_STEP_GATES.get(b) {
+                Some(&bits) => f32::from_bits(bits),
+                None => uniform(&mut rng, if b % 2 == 0 { 80.0 } else { 4.0 }),
+            };
             let s = expert_silu(g).abs();
             let threshold = 128.0 * (rng.below(126) as f32 + 0.5);
             let mut u = threshold / s;

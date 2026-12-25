@@ -1,11 +1,12 @@
 //! The CPU expert kernels (`native/cpu/`) against the scalar reference
-//! `native/core/ref/quant_ref.cpp`, which the GPU kernels equal bit for bit. Every instruction set
-//! this CPU has is checked; no GPU needed.
+//! `native/core/ref/quant_ref.cpp`, which the GPU kernels equal bit for bit, and the routed experts'
+//! activation (`native/core/expert_act.h`) against its definition. Every instruction set this CPU
+//! has is checked; no GPU needed.
 
 use std::io::Write as _;
 use std::sync::Once;
 
-use torsion_sys::cpu::{Format, Isa, best_isa, gemv};
+use torsion_sys::cpu::{Format, Isa, best_isa, expert_silu, expert_swiglu_quant, gemv};
 use torsion_sys::engine::Status;
 
 const FORMATS: [Format; 5] = [
@@ -254,4 +255,279 @@ fn a_row_length_that_is_not_whole_super_blocks_is_refused() {
         gemv(Isa::Scalar, Format::Q8_0, &w, &xq, &xd, 1, 128),
         Err(Status::Invalid)
     );
+}
+
+// ---- The routed experts' activation: q8_1 of up * silu(gate).
+
+/// Inputs where a step of the activation changes behaviour.
+const SPECIALS: [f32; 30] = [
+    0.0,
+    -0.0,
+    87.0,
+    -87.0,
+    88.5,
+    -88.5,
+    1e30,
+    -1e30,
+    f32::MIN_POSITIVE,
+    -f32::MIN_POSITIVE,
+    1.175_494_2e-38, // the largest subnormal
+    -1.175_494_2e-38,
+    2.350_988_6e-38, // half of it rounds up to the smallest normal
+    -2.350_988_6e-38,
+    2.350_988_7e-38,
+    1e-45, // the smallest subnormal
+    -1e-45,
+    1e-40,
+    -1e-40,
+    1.0,
+    -1.0,
+    0.346_573_6, // ln2 / 2, where the range reduction changes n
+    -0.346_573_6,
+    1e-20,
+    -1e-20,
+    5.96e-8, // about 2^-24, the smallest fp16
+    6.1e-5,  // about 2^-14, the smallest normal fp16
+    127.0,
+    16_376.0,
+    -30.0,
+];
+
+fn flush(x: f32) -> f32 {
+    if x.abs() <= f32::MIN_POSITIVE { 0.0 } else { x }
+}
+
+/// The nearest fp16 (ties to even) of a non-negative number below 65,504.
+fn nearest_fp16(x: f32) -> f32 {
+    let x = f64::from(x);
+    let unit = if x < 2f64.powi(-14) {
+        2f64.powi(-24)
+    } else {
+        2f64.powi(x.log2().floor() as i32 - 10)
+    };
+    ((x / unit).round_ties_even() * unit) as f32
+}
+
+/// The activation of one block, as `expert_act.h` defines it on top of [`expert_silu`].
+fn swiglu_quant_block(gate: &[f32], up: &[f32]) -> (Vec<i8>, f32) {
+    let v: Vec<f32> = gate
+        .iter()
+        .zip(up)
+        .map(|(&g, &u)| flush(flush(u) * expert_silu(g)))
+        .collect();
+    let d = flush(v.iter().fold(0f32, |m, x| m.max(x.abs())) / 127.0);
+    if d == 0.0 {
+        return (vec![0; v.len()], 0.0);
+    }
+    // f32::round rounds halves away from zero, as the GPU's roundf.
+    let q = v.iter().map(|x| (x / d).round() as i8).collect();
+    (q, nearest_fp16(d))
+}
+
+/// The scalar version follows the definition, and every other instruction set the scalar version.
+fn check_swiglu(what: &str, gate: &[f32], up: &[f32]) {
+    let (q, d) = expert_swiglu_quant(Isa::Scalar, gate, up).expect("scalar runs everywhere");
+    for (b, (g, u)) in gate.chunks(32).zip(up.chunks(32)).enumerate() {
+        let (want_q, want_d) = swiglu_quant_block(g, u);
+        assert_eq!(d[b].to_bits(), want_d.to_bits(), "{what}: scale {b}");
+        assert_eq!(
+            q[32 * b..32 * b + 32],
+            want_q,
+            "{what}: values of block {b}"
+        );
+    }
+    for isa in isas() {
+        let (got_q, got_d) = expert_swiglu_quant(isa, gate, up).expect("a supported ISA runs");
+        for b in 0..d.len() {
+            let at = 32 * b..32 * b + 32;
+            assert_eq!(
+                (&got_q[at.clone()], got_d[b].to_bits()),
+                (&q[at.clone()], d[b].to_bits()),
+                "{what}, {isa:?}: block {b}, gate {:?}, up {:?}",
+                &gate[at.clone()],
+                &up[at],
+            );
+        }
+    }
+}
+
+/// Uniform in `[-scale, scale)`.
+fn uniform(rng: &mut Rng, scale: f32) -> f32 {
+    ((rng.next() >> 40) as f32 / (1u32 << 23) as f32 - 1.0) * scale
+}
+
+#[test]
+fn expert_silu_is_within_4_ulp() {
+    let ulp = |x: f64| {
+        let next = f32::from_bits((x.abs() as f32).to_bits() + 1);
+        f64::from(next) - f64::from(x.abs() as f32)
+    };
+    let mut worst = (0f64, 0f32);
+    let mut check = |x: f32| {
+        let want = f64::from(x) / (1.0 + (-f64::from(x)).exp());
+        let err = (f64::from(expert_silu(x)) - want).abs() / ulp(want);
+        if err > worst.0 {
+            worst = (err, x);
+        }
+    };
+    for i in -(1 << 19)..=(1 << 19) {
+        check(80.0 * i as f32 / (1 << 19) as f32);
+    }
+    // Every magnitude down to the smallest whose half is still a normal number.
+    let mut rng = Rng(10);
+    for bits in (f32::to_bits(2.4e-38)..f32::to_bits(80.0)).step_by(4099) {
+        let x = f32::from_bits(bits + rng.below(4096) as u32);
+        check(x.min(80.0));
+        check(-x.min(80.0));
+    }
+    assert!(worst.0 <= 4.0, "{} ulp at {:e}", worst.0, worst.1);
+}
+
+#[test]
+fn expert_silu_of_special_values() {
+    let bits = |x: f32| expert_silu(x).to_bits();
+    assert_eq!(bits(0.0), 0f32.to_bits());
+    assert_eq!(bits(-0.0), (-0f32).to_bits());
+    for x in [1e-45f32, 1e-40, f32::MIN_POSITIVE, 2.350_988_6e-38] {
+        assert_eq!(bits(x), 0f32.to_bits(), "{x:e}");
+        assert_eq!(bits(-x), (-0f32).to_bits(), "-{x:e}");
+    }
+    assert_eq!(expert_silu(2.4e-38), 1.2e-38);
+    for x in [87.0f32, 88.5, 200.0, 1e30, f32::MAX] {
+        assert_eq!(expert_silu(x), x);
+    }
+    // Below -87 the value stays that of -87.
+    for x in [-87.0f32, -88.5, -200.0, -1e30, f32::MIN] {
+        assert_eq!(bits(x), bits(-87.0), "{x:e}");
+    }
+    assert!((-1.5e-36..-1.4e-36).contains(&expert_silu(-87.0)));
+}
+
+#[test]
+fn expert_activation_of_random_values_is_the_same_on_every_isa() {
+    const N: usize = 1 << 20;
+    let mut rng = Rng(11);
+    // As in the model; then blocks of every magnitude, where scales leave the fp16 range below and
+    // products and quotients the normal floats; then any finite bits.
+    let mut draw = |f: &mut dyn FnMut(&mut Rng, usize) -> f32| -> Vec<f32> {
+        (0..N).map(|i| f(&mut rng, i)).collect()
+    };
+    let gate = draw(&mut |r, _| uniform(r, 12.0));
+    let up = draw(&mut |r, _| uniform(r, 6.0));
+    check_swiglu("model-like values", &gate, &up);
+
+    let scale = |i: usize| 2f32.powi(-((i / 32 % 150) as i32));
+    let small = draw(&mut |r, i| uniform(r, 1.0) * scale(i));
+    check_swiglu("small up", &gate, &small);
+    check_swiglu("small gate", &small, &up);
+
+    let any = |r: &mut Rng, _: usize| f32::from_bits(r.next() as u32 & 0xBFFF_FFFF);
+    let (gate, up) = (draw(&mut { any }), draw(&mut { any }));
+    check_swiglu("any magnitude below 2", &gate, &up);
+}
+
+/// Every pair of special inputs, in blocks whose other values are zero, small or ordinary.
+#[test]
+fn expert_activation_of_special_values_is_the_same_on_every_isa() {
+    let (mut gate, mut up) = (Vec::new(), Vec::new());
+    let mut rng = Rng(12);
+    for g in SPECIALS {
+        for u in SPECIALS {
+            if (u * expert_silu(g)).abs() > 8e6 {
+                continue; // the scale would not fit an fp16
+            }
+            for filler in [0.0, 1e-37, 1e-5, 1.0] {
+                let at = gate.len() + rng.below(32) as usize;
+                gate.extend((0..32).map(|_| uniform(&mut rng, 4.0)));
+                up.extend((0..32).map(|_| uniform(&mut rng, filler)));
+                (gate[at], up[at]) = (g, u);
+            }
+        }
+    }
+    check_swiglu("special values", &gate, &up);
+}
+
+/// Quotients of exactly k + 1/2, which round away from zero, and their neighbours.
+#[test]
+fn expert_quantization_rounds_halves_away_from_zero() {
+    // silu(x) = x from 87 up, so up * silu(gate) is up * 128 exactly. The largest value is 127 * 128:
+    // d = 128 and a quotient is its up.
+    for sign in [1.0f32, -1.0] {
+        let mut up = vec![0f32; 32 * 128];
+        let mut want = vec![0i8; up.len()];
+        for k in 0..127usize {
+            let half = k as f32 + 0.5;
+            up[32 * k] = 127.0;
+            want[32 * k] = 127;
+            for (i, x, q) in [
+                (1, half, k + 1),
+                (2, f32::from_bits(half.to_bits() - 1), k),
+                (3, f32::from_bits(half.to_bits() + 1), k + 1),
+                (4, k as f32, k),
+            ] {
+                up[32 * k + i] = sign * x;
+                want[32 * k + i] = (sign * q as f32) as i8;
+            }
+        }
+        let gate = vec![128f32; up.len()];
+        for isa in isas() {
+            let (q, d) = expert_swiglu_quant(isa, &gate, &up).expect("a supported ISA runs");
+            assert!(q == want, "{isa:?}, sign {sign}");
+            assert!(d[..127].iter().all(|&d| d == 128.0), "{isa:?}");
+        }
+        check_swiglu("halves", &gate, &up);
+    }
+}
+
+/// Quantizing hides most last-bit differences in silu(gate). Here each product is the first one at or
+/// the last one below a threshold between two integers, so that a silu one ulp off shows.
+#[test]
+fn every_isa_computes_silu_to_the_last_bit() {
+    const BLOCKS: usize = 1 << 14;
+    let mut rng = Rng(13);
+    let (mut gate, mut up) = (vec![0f32; 32 * BLOCKS], vec![0f32; 32 * BLOCKS]);
+    for b in 0..BLOCKS {
+        (gate[32 * b], up[32 * b]) = (128.0, 127.0); // the largest value: the block's scale is 128
+        for i in (2..32).step_by(2) {
+            let g = uniform(&mut rng, if b % 2 == 0 { 80.0 } else { 4.0 });
+            let s = expert_silu(g).abs();
+            let threshold = 128.0 * (rng.below(126) as f32 + 0.5);
+            let mut u = threshold / s;
+            while u * s >= threshold {
+                u = u.next_down();
+            }
+            while u * s < threshold {
+                u = u.next_up();
+            }
+            let at = 32 * b + i;
+            (gate[at], up[at]) = (g, u);
+            (gate[at + 1], up[at + 1]) = (g, u.next_down());
+        }
+    }
+    check_swiglu("thresholds", &gate, &up);
+}
+
+/// Infinities and NaN need no agreed result, but must not crash.
+#[test]
+fn expert_activation_survives_non_finite_values() {
+    for x in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        let (mut gate, mut up) = (vec![1f32; 64], vec![1f32; 64]);
+        gate[3] = x;
+        up[40] = x;
+        for isa in isas() {
+            expert_swiglu_quant(isa, &gate, &up).expect("a supported ISA runs");
+        }
+    }
+}
+
+#[test]
+fn expert_activation_refuses_partial_blocks_and_missing_isas() {
+    let x = [1f32; 48];
+    let run = |isa, n: usize| expert_swiglu_quant(isa, &x[..n], &x[..n]);
+    assert_eq!(run(Isa::Scalar, 48), Err(Status::Invalid));
+    assert_eq!(run(Isa::Reference, 32), Err(Status::Invalid));
+    assert_eq!(run(Isa::Scalar, 0), Ok((vec![], vec![])));
+    for isa in ISAS.into_iter().filter(|&i| i > best_isa()) {
+        assert_eq!(run(isa, 32), Err(Status::Unsupported));
+    }
 }

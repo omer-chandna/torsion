@@ -23,6 +23,7 @@
 
 #include <immintrin.h>
 
+#include "core/expert_act.h"
 #include "cuda/qtypes.h"
 
 namespace torsion::cpu::avx2 {
@@ -296,7 +297,71 @@ void gemv_q8_0(const uint8_t* W, const int8_t* xq, const float* xd, float* y, in
     }
 }
 
+// ---- The activation
+
+// core/expert_act.h, step for step, on 8 values. The sign of a flushed zero is dropped, as no later step reads it.
+
+inline __m256 absolute(__m256 x) { return _mm256_andnot_ps(_mm256_set1_ps(-0.0f), x); }
+
+inline __m256 flush(__m256 x) {
+    return _mm256_and_ps(x, _mm256_cmp_ps(absolute(x), _mm256_set1_ps(expert::kMinNormal), _CMP_GT_OQ));
+}
+
+inline __m256 swiglu(__m256 gate, __m256 up) {
+    const auto k = [](float v) { return _mm256_set1_ps(v); };
+    const __m256 c = _mm256_max_ps(gate, k(-expert::kExpMax));
+    const __m256 y = _mm256_sub_ps(_mm256_setzero_ps(), _mm256_min_ps(c, k(expert::kExpMax)));
+    const __m256 t = _mm256_fmadd_ps(y, k(expert::kInvLn2), k(expert::kRoundInt));
+    const __m256 n = _mm256_sub_ps(t, k(expert::kRoundInt));
+    const __m256 r = _mm256_fnmadd_ps(n, k(expert::kLn2Lo), _mm256_fnmadd_ps(n, k(expert::kLn2Hi), y));
+    __m256 p = _mm256_fmadd_ps(k(expert::kExp6), r, k(expert::kExp5));
+    p = _mm256_fmadd_ps(p, r, k(expert::kExp4));
+    p = _mm256_fmadd_ps(p, r, k(expert::kExp3));
+    p = _mm256_fmadd_ps(p, r, k(expert::kExp2));
+    p = _mm256_fmadd_ps(p, r, k(1.0f));
+    p = _mm256_fmadd_ps(p, r, k(1.0f));
+    // t's low bits hold n; the shift drops the rest of it.
+    const __m256i exponent = _mm256_add_epi32(_mm256_castps_si256(t), _mm256_set1_epi32(127));
+    const __m256 pow2 = _mm256_castsi256_ps(_mm256_slli_epi32(exponent, 23));
+    const __m256 silu = flush(_mm256_div_ps(c, _mm256_add_ps(k(1.0f), _mm256_mul_ps(p, pow2))));
+    return flush(_mm256_mul_ps(flush(up), silu));
+}
+
+inline __m256i quantize(__m256 v, __m256 d) {
+    const __m256 x = _mm256_div_ps(v, d);
+    const __m256 sign = _mm256_and_ps(x, _mm256_set1_ps(-0.0f));
+    return _mm256_cvttps_epi32(_mm256_add_ps(x, _mm256_or_ps(sign, _mm256_set1_ps(expert::kBelowHalf))));
+}
+
+inline float largest(__m256 v) {
+    __m128 m = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    return _mm_cvtss_f32(_mm_max_ps(m, _mm_movehdup_ps(m)));
+}
+
 }  // namespace
+
+void expert_swiglu_quant(const float* gate, const float* up, int8_t* q, float* d, int n) {
+    for (int b = 0; b < n / 32; ++b, gate += 32, up += 32, q += 32) {
+        __m256 v[4];
+        for (int i = 0; i < 4; ++i) v[i] = swiglu(_mm256_loadu_ps(gate + 8 * i), _mm256_loadu_ps(up + 8 * i));
+        const float amax = largest(_mm256_max_ps(_mm256_max_ps(absolute(v[0]), absolute(v[1])),
+                                                 _mm256_max_ps(absolute(v[2]), absolute(v[3]))));
+        const float scale = expert::expert_quant_scale(amax);
+        d[b] = expert::expert_round_fp16(scale);
+        __m256i* out = reinterpret_cast<__m256i*>(q);
+        if (scale == 0.0f) {
+            _mm256_storeu_si256(out, _mm256_setzero_si256());
+            continue;
+        }
+        const __m256 ds = _mm256_set1_ps(scale);
+        const __m256i q01 = _mm256_packs_epi32(quantize(v[0], ds), quantize(v[1], ds));
+        const __m256i q23 = _mm256_packs_epi32(quantize(v[2], ds), quantize(v[3], ds));
+        // The packs work within 128-bit halves, which leaves the values in groups of 4 in the order below.
+        _mm256_storeu_si256(out, _mm256_permutevar8x32_epi32(_mm256_packs_epi16(q01, q23),
+                                                             _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7)));
+    }
+}
 
 void gemv(int code, const uint8_t* W, const ActBlock* acts, const int8_t* xq, const float* xd, float* y, int row0,
           int row1, int K) {

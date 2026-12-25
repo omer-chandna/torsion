@@ -17,6 +17,7 @@
 
 #include <immintrin.h>
 
+#include "core/expert_act.h"
 #include "cuda/qtypes.h"
 
 namespace torsion::cpu::avx512 {
@@ -322,7 +323,61 @@ void gemv_q8_0(const uint8_t* W, const ActBlock* acts, const int8_t* xq, const f
     }
 }
 
+// ---- The activation
+
+// core/expert_act.h, step for step, on 16 values. The sign of a flushed zero is dropped, as no later step reads it.
+
+inline __m512 flush(__m512 x) {
+    const __mmask16 keep = _mm512_cmp_ps_mask(_mm512_abs_ps(x), _mm512_set1_ps(expert::kMinNormal), _CMP_GT_OQ);
+    return _mm512_maskz_mov_ps(keep, x);
+}
+
+inline __m512 swiglu(__m512 gate, __m512 up) {
+    const auto k = [](float v) { return _mm512_set1_ps(v); };
+    const __m512 c = _mm512_max_ps(gate, k(-expert::kExpMax));
+    const __m512 y = _mm512_sub_ps(_mm512_setzero_ps(), _mm512_min_ps(c, k(expert::kExpMax)));
+    const __m512 t = _mm512_fmadd_ps(y, k(expert::kInvLn2), k(expert::kRoundInt));
+    const __m512 n = _mm512_sub_ps(t, k(expert::kRoundInt));
+    const __m512 r = _mm512_fnmadd_ps(n, k(expert::kLn2Lo), _mm512_fnmadd_ps(n, k(expert::kLn2Hi), y));
+    __m512 p = _mm512_fmadd_ps(k(expert::kExp6), r, k(expert::kExp5));
+    p = _mm512_fmadd_ps(p, r, k(expert::kExp4));
+    p = _mm512_fmadd_ps(p, r, k(expert::kExp3));
+    p = _mm512_fmadd_ps(p, r, k(expert::kExp2));
+    p = _mm512_fmadd_ps(p, r, k(1.0f));
+    p = _mm512_fmadd_ps(p, r, k(1.0f));
+    // t's low bits hold n; the shift drops the rest of it.
+    const __m512i exponent = _mm512_add_epi32(_mm512_castps_si512(t), _mm512_set1_epi32(127));
+    const __m512 pow2 = _mm512_castsi512_ps(_mm512_slli_epi32(exponent, 23));
+    const __m512 silu = flush(_mm512_div_ps(c, _mm512_add_ps(k(1.0f), _mm512_mul_ps(p, pow2))));
+    return flush(_mm512_mul_ps(flush(up), silu));
+}
+
+inline __m128i quantize(__m512 v, __m512 d) {
+    const __m512 x = _mm512_div_ps(v, d);
+    const __m512 sign = _mm512_and_ps(x, _mm512_set1_ps(-0.0f));
+    const __m512 y = _mm512_add_ps(x, _mm512_or_ps(sign, _mm512_set1_ps(expert::kBelowHalf)));
+    return _mm512_cvtepi32_epi8(_mm512_cvttps_epi32(y));
+}
+
 }  // namespace
+
+void expert_swiglu_quant(const float* gate, const float* up, int8_t* q, float* d, int n) {
+    for (int b = 0; b < n / 32; ++b, gate += 32, up += 32, q += 32) {
+        const __m512 v0 = swiglu(_mm512_loadu_ps(gate), _mm512_loadu_ps(up));
+        const __m512 v1 = swiglu(_mm512_loadu_ps(gate + 16), _mm512_loadu_ps(up + 16));
+        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(v0), _mm512_abs_ps(v1)));
+        const float scale = expert::expert_quant_scale(amax);
+        d[b] = expert::expert_round_fp16(scale);
+        __m128i* out = reinterpret_cast<__m128i*>(q);
+        if (scale == 0.0f) {
+            _mm_storeu_si128(out, _mm_setzero_si128());
+            _mm_storeu_si128(out + 1, _mm_setzero_si128());
+            continue;
+        }
+        _mm_storeu_si128(out, quantize(v0, _mm512_set1_ps(scale)));
+        _mm_storeu_si128(out + 1, quantize(v1, _mm512_set1_ps(scale)));
+    }
+}
 
 void gemv(int code, const uint8_t* W, const ActBlock* acts, const int8_t* xq, const float* xd, float* y, int row0,
           int row1, int K) {

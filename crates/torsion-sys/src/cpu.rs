@@ -14,6 +14,15 @@ unsafe extern "C" {
         rows: i32,
         k: i32,
     ) -> i32;
+    fn torsion_cpu_expert_silu(x: f32) -> f32;
+    fn torsion_cpu_expert_swiglu_quant(
+        isa: i32,
+        gate: *const f32,
+        up: *const f32,
+        q: *mut i8,
+        d: *mut f32,
+        n: i32,
+    ) -> i32;
 }
 
 /// Version of the kernels, slowest first.
@@ -98,6 +107,44 @@ pub fn gemv(
     };
     match status {
         0 => Ok(y),
+        raw => Err(Status::from_raw(raw)),
+    }
+}
+
+/// The routed experts' SiLU (`native/core/expert_act.h`), the same bits as on the GPU.
+pub fn expert_silu(x: f32) -> f32 {
+    // SAFETY: a pure function of its argument.
+    unsafe { torsion_cpu_expert_silu(x) }
+}
+
+/// `up * expert_silu(gate)` quantized to q8_1: one value per input and one scale per 32. The length
+/// must be a multiple of 32 (else [`Status::Invalid`], as for [`Isa::Reference`]); a version this
+/// CPU lacks gives [`Status::Unsupported`].
+///
+/// # Panics
+/// If `gate` and `up` differ in length.
+pub fn expert_swiglu_quant(
+    isa: Isa,
+    gate: &[f32],
+    up: &[f32],
+) -> Result<(Vec<i8>, Vec<f32>), Status> {
+    assert_eq!(gate.len(), up.len(), "gate and up differ in length");
+    let n = i32::try_from(gate.len()).map_err(|_| Status::Invalid)?;
+    let (mut q, mut d) = (vec![0i8; gate.len()], vec![0f32; gate.len() / 32]);
+    // SAFETY: the native side reads `n` floats from each input, writes `n` values and `n / 32`
+    // scales, and refuses an `n` that is not a multiple of 32.
+    let status = unsafe {
+        torsion_cpu_expert_swiglu_quant(
+            isa as i32,
+            gate.as_ptr(),
+            up.as_ptr(),
+            q.as_mut_ptr(),
+            d.as_mut_ptr(),
+            n,
+        )
+    };
+    match status {
+        0 => Ok((q, d)),
         raw => Err(Status::from_raw(raw)),
     }
 }

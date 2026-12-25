@@ -26,7 +26,7 @@ check_cxx_source_compiles("
   #error not x86-64
   #endif
   int main() { return 0; }" TORSION_TARGET_X86_64)
-set(TORSION_CPU_SOURCES cpu/dispatch.cpp cpu/expert_scalar.cpp core/ref/quant_ref.cpp)
+set(TORSION_CPU_SOURCES cpu/dispatch.cpp cpu/expert_act.cpp cpu/expert_scalar.cpp core/ref/quant_ref.cpp)
 if(TORSION_TARGET_X86_64)
   list(APPEND TORSION_CPU_SOURCES cpu/expert_avx2.cpp cpu/expert_avx512.cpp)
 endif()
@@ -40,7 +40,7 @@ else()
 endif()
 set_source_files_properties(${TORSION_CPU_SOURCES} PROPERTIES COMPILE_OPTIONS "${TORSION_CPU_FLAGS}")
 if(TORSION_TARGET_X86_64)
-  set_source_files_properties(cpu/dispatch.cpp PROPERTIES COMPILE_DEFINITIONS TORSION_CPU_X86)
+  set_source_files_properties(cpu/dispatch.cpp cpu/expert_act.cpp PROPERTIES COMPILE_DEFINITIONS TORSION_CPU_X86)
   if(MSVC)
     set(TORSION_AVX2_FLAGS /arch:AVX2)
     set(TORSION_AVX512_FLAGS /arch:AVX512)

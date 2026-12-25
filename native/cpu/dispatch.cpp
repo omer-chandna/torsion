@@ -1,4 +1,5 @@
-// Picks the version of the expert kernels for this CPU, and the C entry points of torsion/cpu.h.
+// Picks the version of the expert kernels for this CPU, and the C entry points of torsion/cpu.h
+// (torsion_cpu_expert_silu is in expert_act.cpp).
 
 // The bits are defined operation by operation. An older MSVC contracts a * b + c into an FMA under /fp:precise.
 #if defined(_MSC_VER)
@@ -137,6 +138,23 @@ extern "C" torsion_status torsion_cpu_gemv(int32_t isa, int32_t code, const uint
         std::vector<ActBlock> acts(static_cast<size_t>(k) / 256);
         prepare_acts(xq, xd, k, acts.data());
         gemv(static_cast<Isa>(isa), code, w, acts.data(), xq, xd, y, 0, rows, k);
+        return TORSION_OK;
+    });
+}
+
+extern "C" torsion_status torsion_cpu_expert_swiglu_quant(int32_t isa, const float* gate, const float* up, int8_t* q,
+                                                          float* d, int32_t n) {
+    using namespace torsion::cpu;
+    return torsion_guard([&]() -> torsion_status {
+        if (!gate || !up || !q || !d) return torsion_fail(TORSION_ERR_INVALID, "null argument");
+        if (n < 0 || n % 32 != 0) return torsion_fail(TORSION_ERR_INVALID, "%d values: need whole blocks of 32", n);
+        if (isa < 0 || isa > static_cast<int32_t>(Isa::Avx512)) {
+            return torsion_fail(TORSION_ERR_INVALID, "instruction set %d", isa);
+        }
+        if (isa > static_cast<int32_t>(best_isa())) {
+            return torsion_fail(TORSION_ERR_UNSUPPORTED, "this CPU or OS lacks instruction set %d", isa);
+        }
+        expert_swiglu_quant(static_cast<Isa>(isa), gate, up, q, d, n);
         return TORSION_OK;
     });
 }

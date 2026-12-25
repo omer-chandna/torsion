@@ -26,6 +26,18 @@ int32_t torsion_cpu_best_isa(void);
 torsion_status torsion_cpu_gemv(int32_t isa, int32_t code, const uint8_t *w, const int8_t *xq, const float *xd,
                                 float *y, int32_t rows, int32_t k);
 
+/* The routed experts' SiLU, x / (1 + exp(-x)), as native/core/expert_act.h defines it for the CPU and the GPU. */
+float torsion_cpu_expert_silu(float x);
+
+/* The routed experts' activation: up[i] * silu(gate[i]) for i in [0, n), quantized to q8_1 on the calling thread.
+ *   isa       0, 1 or 2 as above; TORSION_ERR_UNSUPPORTED if this CPU lacks it.
+ *   gate, up  n finite values each, any alignment.
+ *   q         receives n values in [-127, 127]; d: n / 32 scales, one per 32 values.
+ *   n         a multiple of 32, may be 0.
+ * TORSION_ERR_INVALID for a null pointer or an isa or n out of range. */
+torsion_status torsion_cpu_expert_swiglu_quant(int32_t isa, const float *gate, const float *up, int8_t *q, float *d,
+                                               int32_t n);
+
 #ifdef __cplusplus
 }
 #endif

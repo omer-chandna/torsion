@@ -1,9 +1,10 @@
 #pragma once
 
-// CPU matrix-vector products for the routed experts, equal bit for bit to the GPU's qgemv_ll_rows_mc
-// (native/cuda/qgemv.cuh) and its scalar reference akd::ref::qgemv_ll_dot (native/core/ref/quant_ref.cpp).
+// CPU matrix-vector products and activation for the routed experts, equal bit for bit to the GPU's: the products to
+// qgemv_ll_rows_mc (native/cuda/qgemv.cuh) and its scalar reference akd::ref::qgemv_ll_dot
+// (native/core/ref/quant_ref.cpp), the activation to k_swiglu_expert (native/engines/qwen4exp/qwen4exp_ops.cuh).
 //
-// What the bits depend on, and every version here keeps (names as in qgemv.cuh):
+// What the products' bits depend on, and every version here keeps (names as in qgemv.cuh):
 //   - A row is a set of "calls". A call sums the integer products of a few weights and activations exactly, then
 //     combines them with the block's scales in float, with fixed fused and unfused steps.
 //   - Q4_K, Q5_K and Q6_K have 16 calls per super-block of 256 values, IQ4_XS 8. A row has 16 accumulators ("lanes").
@@ -56,18 +57,27 @@ void prepare_acts(const int8_t* xq, const float* xd, int K, ActBlock* out);
 void gemv(Isa isa, int code, const uint8_t* W, const ActBlock* acts, const int8_t* xq, const float* xd, float* y,
           int row0, int row1, int K);
 
-// One version per instruction set, with gemv's contract. avx2 and avx512 exist only where TORSION_CPU_X86 is defined.
+// up * silu(gate) in q8_1 form, as core/expert_act.h defines it. gate, up: n finite values, n a multiple of 32, any
+// alignment. q[n] gets the values, in [-127, 127], and d[n / 32] the scales; a scale of 65,520 or more is beyond fp16
+// and becomes infinite. The caller checks that the CPU has `isa`. No allocation, no global state.
+void expert_swiglu_quant(Isa isa, const float* gate, const float* up, int8_t* q, float* d, int n);
+
+// One version per instruction set, with the contracts above. avx2 and avx512 exist only where TORSION_CPU_X86 is
+// defined.
 namespace scalar {
 void gemv(int code, const uint8_t* W, const ActBlock* acts, const int8_t* xq, const float* xd, float* y, int row0,
           int row1, int K);
+void expert_swiglu_quant(const float* gate, const float* up, int8_t* q, float* d, int n);
 }
 namespace avx2 {
 void gemv(int code, const uint8_t* W, const ActBlock* acts, const int8_t* xq, const float* xd, float* y, int row0,
           int row1, int K);
+void expert_swiglu_quant(const float* gate, const float* up, int8_t* q, float* d, int n);
 }
 namespace avx512 {
 void gemv(int code, const uint8_t* W, const ActBlock* acts, const int8_t* xq, const float* xd, float* y, int row0,
           int row1, int K);
+void expert_swiglu_quant(const float* gate, const float* up, int8_t* q, float* d, int n);
 }
 
 // ggml's kvalues_iq4nl: the weight an IQ4_XS nibble stands for.

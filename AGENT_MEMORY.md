@@ -108,9 +108,11 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 - **Done:** Tasks 1–10, a whole-branch review and its fixes. Results and measurements:
   `docs/perf/2026-12-18-qwen4exp.md`. GPU suites: `qwen4exp_gpu` and `qwen35_gpu` (commands in `CONTRIBUTING.md`).
 - **Gate not met as written:** the first 64 greedy tokens match the frozen llama.cpp reference on 0 of 6 prompts (2, 18,
-  17, 37, 29 and 35 tokens). llama.cpp's own configurations do not match each other for 64 tokens either. In logits
-  Torsion is 0.370 RMS from the reference; llama.cpp's configurations are 0.301 and 0.341. The author decides whether
-  to accept M3 on a different measure.
+  17, 37, 29 and 35 tokens). llama.cpp's own configurations do not match each other for 64 tokens either.
+- **Gate being replaced by logit distance; the bound is the author's decision.** Torsion is 0.370 from the reference.
+  llama.cpp's batched configurations are at most 0.346 from it, its token-by-token one is 0.366, and any two of its
+  configurations are at most 0.389 apart (`bench/data/qwen4_35b_logits.json`). Until the bound is decided, the spec
+  still says 64 tokens and the floor tests stay.
 - **Speed:** 10.7 tok/s decode at `--ctx 32768` with the default placement (llama.cpp's best is 31.5, the v1.0 target 75).
   About 56% of the time is spent waiting for experts. The GPU link on this PC runs at PCIe 3.0 x4 (3.3 GB/s); the design
   spec assumed 4.0 x8.
@@ -140,3 +142,5 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
     The runtime suite's `decode_speed_close_to_qck` is borderline with desktop apps on the GPU: it failed once, then
     passed alone at 141.8 tok/s against a floor of 141.6. The merge changed no engine or runtime code.
   - Opened PR #13 for M3.
+  - Measured all seven llama.cpp configurations against each other in logits, and let `qwen4exp`'s prefill continue from
+    the committed end. `qwen35_gpu` 18/18, `qwen4exp_gpu` 14/14.

@@ -1,12 +1,18 @@
 //! The CPU expert kernels (`native/cpu/`) against the scalar reference
 //! `native/core/ref/quant_ref.cpp`, which the GPU kernels equal bit for bit, and the routed experts'
-//! activation (`native/core/expert_act.h`) against its definition. Every instruction set this CPU
+//! activation (`native/core/expert_act.h`) against its definition, and the worker pool
+//! (`native/cpu/expert_pool.h`) against the scalar kernels. Every instruction set this CPU
 //! has is checked; no GPU needed.
 
 use std::io::Write as _;
-use std::sync::Once;
+use std::sync::{Once, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use torsion_sys::cpu::{Format, Isa, best_isa, expert_silu, expert_swiglu_quant, gemv, gemv_rows};
+use torsion_sys::cpu::{
+    EXPERT_DIM, EXPERT_FFN, ExpertJob, ExpertPool, Format, Isa, best_isa, expert_silu,
+    expert_swiglu_quant, gemv, gemv_rows,
+};
 use torsion_sys::engine::Status;
 
 const FORMATS: [Format; 5] = [
@@ -635,5 +641,217 @@ fn expert_activation_refuses_partial_blocks_and_missing_isas() {
     assert_eq!(run(Isa::Scalar, 0), Ok((vec![], vec![])));
     for isa in ISAS.into_iter().filter(|&i| i > best_isa()) {
         assert_eq!(run(isa, 32), Err(Status::Unsupported));
+    }
+}
+
+// ---- The worker pool.
+
+/// An expert's gate, up and down matrices.
+struct Expert {
+    w: [Vec<u8>; 3],
+    formats: [Format; 3],
+}
+
+struct Column {
+    xq: Vec<i8>,
+    xd: Vec<f32>,
+}
+
+/// Five experts, between them with every format in every place, and eight columns, with the outputs
+/// of the scalar kernels.
+struct PoolData {
+    experts: Vec<Expert>,
+    columns: Vec<Column>,
+    /// Of expert `e` on column `c`, at `5 * c + e`.
+    want: Vec<Vec<f32>>,
+}
+
+impl PoolData {
+    /// Computes the outputs of the first `columns` columns.
+    fn new(seed: u64, columns: usize) -> Self {
+        let mut rng = Rng(seed);
+        let experts: Vec<Expert> = (0..FORMATS.len())
+            .map(|e| {
+                let formats = [0, 1, 2].map(|m| FORMATS[(e + m) % FORMATS.len()]);
+                let mut w =
+                    |m: usize, rows, k| matrix(&mut rng, formats[m], rows, k, Scales::Close);
+                let w = [
+                    w(0, EXPERT_FFN, EXPERT_DIM),
+                    w(1, EXPERT_FFN, EXPERT_DIM),
+                    w(2, EXPERT_DIM, EXPERT_FFN),
+                ];
+                Expert { w, formats }
+            })
+            .collect();
+        let columns: Vec<Column> = (0..columns)
+            .map(|_| Column {
+                xq: random_xq(&mut rng, EXPERT_DIM),
+                // Small enough for the activation's scales to stay within fp16.
+                xd: random_xd(&mut rng, EXPERT_DIM)
+                    .iter()
+                    .map(|d| d / 32.0)
+                    .collect(),
+            })
+            .collect();
+        let want = columns
+            .iter()
+            .flat_map(|c| experts.iter().map(|e| scalar_expert(e, c)))
+            .collect();
+        Self {
+            experts,
+            columns,
+            want,
+        }
+    }
+
+    fn job(&self, i: usize) -> ExpertJob<'_> {
+        let (expert, column) = (&self.experts[i % 5], &self.columns[i / 5]);
+        ExpertJob {
+            w: [0, 1, 2].map(|m| &expert.w[m][..]),
+            formats: expert.formats,
+            xq: &column.xq,
+            xd: &column.xd,
+        }
+    }
+
+    /// Runs the (expert, column) pairs `ids` as one batch and compares every output bit.
+    fn check(&self, what: &str, pool: &mut ExpertPool, ids: &[usize]) {
+        let jobs: Vec<ExpertJob<'_>> = ids.iter().map(|&i| self.job(i)).collect();
+        let mut out = vec![f32::NAN; jobs.len() * EXPERT_DIM];
+        pool.run(&jobs, &mut out).expect("run");
+        for (at, (&i, got)) in ids.iter().zip(out.as_chunks::<EXPERT_DIM>().0).enumerate() {
+            let bad = (0..EXPERT_DIM).find(|&r| got[r].to_bits() != self.want[i][r].to_bits());
+            assert!(
+                bad.is_none(),
+                "{what}, {} threads: job {at} of {} (pair {i}) differs first at {bad:?}",
+                pool.threads(),
+                ids.len(),
+            );
+        }
+    }
+}
+
+/// One expert on one column with the scalar kernels, whole matrices at a time.
+fn scalar_expert(expert: &Expert, column: &Column) -> Vec<f32> {
+    let run = |m: usize, xq: &[i8], xd: &[f32], rows, k| {
+        let y = gemv(
+            Isa::Scalar,
+            expert.formats[m],
+            &expert.w[m],
+            xq,
+            xd,
+            rows,
+            k,
+        );
+        y.expect("scalar runs everywhere")
+    };
+    let gate = run(0, &column.xq, &column.xd, EXPERT_FFN, EXPERT_DIM);
+    let up = run(1, &column.xq, &column.xd, EXPERT_FFN, EXPERT_DIM);
+    let (q, d) = expert_swiglu_quant(Isa::Scalar, &gate, &up).expect("scalar runs everywhere");
+    let out = run(2, &q, &d, EXPERT_DIM, EXPERT_FFN);
+    assert!(
+        out.iter().all(|v| v.is_finite()) && out.iter().any(|&v| v != 0.0),
+        "bad test data: the output is not finite or all zero"
+    );
+    out
+}
+
+fn all_threads() -> usize {
+    thread::available_parallelism().map_or(1, usize::from)
+}
+
+#[test]
+fn pool_runs_equal_the_scalar_path() {
+    let data = PoolData::new(20, 8);
+    for threads in [1, 2, 4, all_threads()] {
+        let mut pool = ExpertPool::new(threads).expect("pool");
+        assert!((1..=threads).contains(&pool.threads()));
+        pool.begin().expect("begin");
+        for n in [1, 2, 3, 8, 40] {
+            // From a different pair each time, so that experts, columns and their order vary.
+            let ids: Vec<usize> = (0..n).map(|i| (7 * i + n) % 40).collect();
+            data.check("between begin and end", &mut pool, &ids);
+        }
+        data.check("no jobs", &mut pool, &[]);
+        pool.end().expect("end");
+        data.check("after end", &mut pool, &[3, 9]);
+    }
+}
+
+/// Back-to-back batches of changing size: a worker that comes late to one batch must do no harm to the
+/// next.
+#[test]
+fn pool_runs_in_a_row_keep_apart() {
+    let data = PoolData::new(21, 2);
+    let mut rng = Rng(22);
+    for threads in [2, 4] {
+        let mut pool = ExpertPool::new(threads).expect("pool");
+        pool.begin().expect("begin");
+        for _ in 0..150 {
+            let n = rng.below(5) as usize;
+            let ids: Vec<usize> = (0..n).map(|_| rng.below(10) as usize).collect();
+            data.check("in a row", &mut pool, &ids);
+        }
+    }
+}
+
+#[test]
+fn pool_survives_1000_cycles() {
+    let data = PoolData::new(23, 1);
+    let mut pool = ExpertPool::new(4).expect("pool");
+    for i in 0..1000 {
+        pool.begin().expect("begin");
+        data.check("cycle", &mut pool, &[i % 5]);
+        pool.end().expect("end");
+    }
+}
+
+/// Destroying a pool takes less than a second in every state it can be in.
+#[test]
+fn pool_is_destroyed_quickly_in_every_state() {
+    type Setup = fn(&mut ExpertPool);
+    let states: [(&str, Setup); 6] = [
+        ("just started", |_| {}),
+        ("parked from the start", |_| {
+            thread::sleep(Duration::from_millis(50));
+        }),
+        ("parked after end", |pool| {
+            pool.begin().expect("begin");
+            pool.end().expect("end");
+            thread::sleep(Duration::from_millis(50));
+        }),
+        ("right after end", |pool| {
+            pool.begin().expect("begin");
+            pool.end().expect("end");
+        }),
+        ("right after begin", |pool| pool.begin().expect("begin")),
+        ("spinning", |pool| {
+            pool.begin().expect("begin");
+            thread::sleep(Duration::from_millis(50));
+        }),
+    ];
+    for (state, setup) in states {
+        for _ in 0..5 {
+            // On its own thread, so that a hang fails the test instead of hanging it.
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let mut pool = ExpertPool::new(4).expect("pool");
+                setup(&mut pool);
+                let start = Instant::now();
+                drop(pool);
+                let _ = tx.send(start.elapsed());
+            });
+            let took = rx
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap_or_else(|e| panic!("{state}: {e}"));
+            assert!(took < Duration::from_secs(1), "{state}: took {took:?}");
+        }
+    }
+}
+
+#[test]
+fn pool_refuses_impossible_thread_counts() {
+    for threads in [0, 1025, usize::MAX] {
+        assert_eq!(ExpertPool::new(threads).err(), Some(Status::Invalid));
     }
 }

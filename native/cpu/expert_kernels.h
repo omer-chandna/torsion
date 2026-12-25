@@ -29,6 +29,9 @@ enum class Isa { Scalar = 0, Avx2 = 1, Avx512 = 2 };
 // The fastest version this CPU and OS can run. Safe to call from any thread.
 Isa best_isa();
 
+// Whether gemv takes weights of this format code.
+bool is_expert_format(int code);
+
 // One super-block (256 values) of activations, arranged as the kernels read them. Filled by prepare_acts; the same for
 // every weight format, so gate and up (and all experts of one column) share it.
 struct alignas(64) ActBlock {

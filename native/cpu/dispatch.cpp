@@ -86,12 +86,12 @@ Isa detect_isa() { return Isa::Scalar; }
 
 #endif
 
+}  // namespace
+
 bool is_expert_format(int code) {
     return code == akd::kQtQ8_0 || code == akd::kQtQ4_K || code == akd::kQtQ5_K || code == akd::kQtQ6_K ||
            code == akd::kQtIQ4_XS;
 }
-
-}  // namespace
 
 Isa best_isa() {
     static const Isa isa = detect_isa();

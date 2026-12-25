@@ -165,6 +165,10 @@ fn main() {
         _ => {
             println!("cargo:rustc-link-lib=stdc++");
             println!("cargo:rustc-link-lib=m");
+            if target_os == "linux" {
+                // Threads: a library of its own before glibc 2.34.
+                println!("cargo:rustc-link-lib=pthread");
+            }
         }
     }
 

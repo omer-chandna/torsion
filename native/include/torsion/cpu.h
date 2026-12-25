@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-/* Entry points for testing the CPU expert kernels (native/cpu). Engines call the kernels directly. */
+/* Entry points for testing the CPU expert kernels and their thread pool (native/cpu). Engines call those directly. */
 
 /* The fastest instruction set the kernels can use on this CPU under this OS: 0 scalar, 1 AVX2 (with FMA3 and F16C),
  * 2 AVX-512 (F, BW, DQ, VL, CD, VNNI). */
@@ -38,6 +38,30 @@ float torsion_cpu_expert_silu(float x);
  * TORSION_ERR_INVALID for a null pointer or an isa or n out of range. */
 torsion_status torsion_cpu_expert_swiglu_quant(int32_t isa, const float *gate, const float *up, int8_t *q, float *d,
                                                int32_t n);
+
+/* One routed expert applied to one column. Weights and formats as for torsion_cpu_gemv, in the order gate, up, down:
+ * gate and up are 512 rows of 2048 weights, down 2048 rows of 512. */
+typedef struct torsion_cpu_expert_job {
+    const uint8_t *w[3];
+    int32_t code[3];
+    const int8_t *xq; /* the column: 2048 activations in [-127, 127] */
+    const float *xd;  /* and its 64 scales */
+    float *out;       /* receives 2048 values */
+} torsion_cpu_expert_job;
+
+/* A torsion::cpu::ExpertPool (native/cpu/expert_pool.h). Use one from one thread at a time. */
+typedef struct torsion_cpu_pool torsion_cpu_pool;
+
+/* A pool of `threads` threads, 1 to 1024, the calling one included. It gets fewer if the OS refuses to start some. */
+torsion_status torsion_cpu_pool_create(int32_t threads, torsion_cpu_pool **out);
+/* Allowed in every state between two calls, also after a begin without an end. Null is ignored. */
+void torsion_cpu_pool_destroy(torsion_cpu_pool *pool);
+int32_t torsion_cpu_pool_threads(const torsion_cpu_pool *pool);
+/* Wakes the threads and keeps them spinning until torsion_cpu_pool_end. */
+torsion_status torsion_cpu_pool_begin(torsion_cpu_pool *pool);
+torsion_status torsion_cpu_pool_end(torsion_cpu_pool *pool);
+/* Computes n jobs and returns when all outputs are written. Works outside begin and end too, more slowly. */
+torsion_status torsion_cpu_pool_run(torsion_cpu_pool *pool, const torsion_cpu_expert_job *jobs, int32_t n);
 
 #ifdef __cplusplus
 }

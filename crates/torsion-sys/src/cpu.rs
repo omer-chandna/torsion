@@ -1,8 +1,26 @@
-//! Safe view of the test entry of the CPU expert kernels (`native/include/torsion/cpu.h`).
+//! Safe view of the test entry of the CPU expert kernels and their thread pool
+//! (`native/include/torsion/cpu.h`).
 
 use std::ops::Range;
+use std::ptr::{self, NonNull};
 
 use crate::engine::Status;
+
+/// `torsion_cpu_expert_job`.
+#[repr(C)]
+struct RawExpertJob {
+    w: [*const u8; 3],
+    code: [i32; 3],
+    xq: *const i8,
+    xd: *const f32,
+    out: *mut f32,
+}
+
+/// `torsion_cpu_pool`.
+#[repr(C)]
+struct RawPool {
+    _opaque: [u8; 0],
+}
 
 unsafe extern "C" {
     fn torsion_cpu_best_isa() -> i32;
@@ -26,6 +44,12 @@ unsafe extern "C" {
         d: *mut f32,
         n: i32,
     ) -> i32;
+    fn torsion_cpu_pool_create(threads: i32, out: *mut *mut RawPool) -> i32;
+    fn torsion_cpu_pool_destroy(pool: *mut RawPool);
+    fn torsion_cpu_pool_threads(pool: *const RawPool) -> i32;
+    fn torsion_cpu_pool_begin(pool: *mut RawPool) -> i32;
+    fn torsion_cpu_pool_end(pool: *mut RawPool) -> i32;
+    fn torsion_cpu_pool_run(pool: *mut RawPool, jobs: *const RawExpertJob, n: i32) -> i32;
 }
 
 fn check(status: i32) -> Result<(), Status> {
@@ -177,4 +201,98 @@ pub fn expert_swiglu_quant(
         )
     })?;
     Ok((q, d))
+}
+
+/// Values of a column that goes through the experts.
+pub const EXPERT_DIM: usize = 2048;
+/// Rows of an expert's gate and up matrices.
+pub const EXPERT_FFN: usize = 512;
+
+/// One expert applied to one column.
+#[derive(Debug, Clone, Copy)]
+pub struct ExpertJob<'a> {
+    /// Gate and up, [`EXPERT_FFN`] rows of [`EXPERT_DIM`] weights each, and down, the transposed
+    /// shape.
+    pub w: [&'a [u8]; 3],
+    pub formats: [Format; 3],
+    /// [`EXPERT_DIM`] activations in `[-127, 127]`, and one scale per 32.
+    pub xq: &'a [i8],
+    pub xd: &'a [f32],
+}
+
+/// The worker pool that computes batches of experts (`native/cpu/expert_pool.h`).
+#[derive(Debug)]
+pub struct ExpertPool(NonNull<RawPool>);
+
+impl ExpertPool {
+    /// A pool of `threads` threads, the calling one included: 1 to 1024 (else [`Status::Invalid`]).
+    pub fn new(threads: usize) -> Result<Self, Status> {
+        let threads = i32::try_from(threads).map_err(|_| Status::Invalid)?;
+        let mut pool = ptr::null_mut();
+        // SAFETY: `pool` is a valid place for the handle.
+        check(unsafe { torsion_cpu_pool_create(threads, &mut pool) })?;
+        Ok(Self(NonNull::new(pool).expect("a created pool")))
+    }
+
+    /// Threads that take part: fewer than asked for if the OS refused to start some.
+    pub fn threads(&self) -> usize {
+        // SAFETY: the handle is live until drop.
+        unsafe { torsion_cpu_pool_threads(self.0.as_ptr()) as usize }
+    }
+
+    /// Wakes the workers; they spin until [`Self::end`].
+    pub fn begin(&mut self) -> Result<(), Status> {
+        // SAFETY: the handle is live, and `&mut` keeps other calls away.
+        check(unsafe { torsion_cpu_pool_begin(self.0.as_ptr()) })
+    }
+
+    /// Sends the workers to sleep.
+    pub fn end(&mut self) -> Result<(), Status> {
+        // SAFETY: as in `begin`.
+        check(unsafe { torsion_cpu_pool_end(self.0.as_ptr()) })
+    }
+
+    /// Computes all jobs; job `i` writes the `i`-th [`EXPERT_DIM`] values of `out`.
+    ///
+    /// # Panics
+    /// If a slice of a job is too short, or `out` has not [`EXPERT_DIM`] values per job.
+    pub fn run(&mut self, jobs: &[ExpertJob<'_>], out: &mut [f32]) -> Result<(), Status> {
+        assert_eq!(out.len(), jobs.len() * EXPERT_DIM, "length of out");
+        let shapes = [
+            (EXPERT_FFN, EXPERT_DIM),
+            (EXPERT_FFN, EXPERT_DIM),
+            (EXPERT_DIM, EXPERT_FFN),
+        ];
+        let raw: Vec<RawExpertJob> = jobs
+            .iter()
+            .zip(out.as_chunks_mut::<EXPERT_DIM>().0)
+            .map(|(job, out)| {
+                for ((w, format), (rows, k)) in job.w.iter().zip(job.formats).zip(shapes) {
+                    assert!(w.len() >= rows * format.row_bytes(k), "w is too short");
+                }
+                assert!(
+                    job.xq.len() >= EXPERT_DIM && job.xd.len() >= EXPERT_DIM / 32,
+                    "xq or xd is too short"
+                );
+                RawExpertJob {
+                    w: job.w.map(<[u8]>::as_ptr),
+                    code: job.formats.map(|f| f as i32),
+                    xq: job.xq.as_ptr(),
+                    xd: job.xd.as_ptr(),
+                    out: out.as_mut_ptr(),
+                }
+            })
+            .collect();
+        let n = i32::try_from(raw.len()).map_err(|_| Status::Invalid)?;
+        // SAFETY: every matrix, column and output has the size the native side uses, checked above;
+        // they are borrowed until the call returns, which is after the workers' last access.
+        check(unsafe { torsion_cpu_pool_run(self.0.as_ptr(), raw.as_ptr(), n) })
+    }
+}
+
+impl Drop for ExpertPool {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from `torsion_cpu_pool_create` and is not used again.
+        unsafe { torsion_cpu_pool_destroy(self.0.as_ptr()) }
+    }
 }

@@ -10,9 +10,11 @@
 #include <windows.h>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
+#include <sys/mman.h>
 #else
 #include <fstream>
 #include <string>
+#include <sys/mman.h>
 #endif
 
 namespace torsion {
@@ -44,6 +46,16 @@ uint64_t available_ram() {
         std::getline(in, unit);
     }
     return 0;
+#endif
+}
+
+bool can_commit(uint64_t bytes) {
+#if defined(_WIN32)
+    void* p = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    return p && VirtualFree(p, 0, MEM_RELEASE);
+#else
+    void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    return p != MAP_FAILED && munmap(p, bytes) == 0;
 #endif
 }
 

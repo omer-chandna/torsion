@@ -1,6 +1,6 @@
 // Qwen4 35B-A3B ("qwen4exp" GGUF architecture) on CUDA: the dense trunk with hyper-connections, Gated DeltaNet,
 // gated attention with the QSA sparse attention indexer, PLE n-gram injection at layer 1, MoE with VRAM slot cache /
-// pinned RAM tier / file-tier reads, and the output head. Facts: docs/specs/2026-12-18-qwen4exp-facts.md (section
+// RAM tier / file-tier reads, and the output head. Facts: docs/specs/2026-12-18-qwen4exp-facts.md (section
 // numbers below are its own).
 //
 // Per token column (facts §3.4): R = [x0, x0, x0, x0] (four residual streams, §3.1); at layer 1, PLE n-gram
@@ -21,10 +21,10 @@
 // are queued (qwen4exp_hybrid.cuh); wider passes, which read prompts, copy them to VRAM.
 //
 // Memory: dense trunk weights in VRAM (one allocation), expert VRAM slot cache (LFU with aging, or full preload),
-// chunked pinned RAM expert tier, token_embd (Q5_K, 1408 B per row) in pinned host memory with one row copied per
-// token, an fp16 KV cache and fp16 raw + pooled QSA indexer caches for the ten attention layers, f32 GDN states, and
-// a 9-token PLE conv history. Everything is read through torsion_host_io::read_at from the shards placement->files
-// names; the model is never mapped.
+// chunked RAM expert tier (pinned memory, then ordinary memory), token_embd (Q5_K, 1408 B per row) in pinned host
+// memory with one row copied per token, an fp16 KV cache and fp16 raw + pooled QSA indexer caches for the ten attention
+// layers, f32 GDN states, and a 9-token PLE conv history. Everything is read through torsion_host_io::read_at from the
+// shards placement->files names; the model is never mapped.
 //
 // This file and the headers of its folder are one translation unit: qwen4exp_model.cuh (GGUF headers, model
 // description), qwen4exp_experts.cuh (the experts' memory), qwen4exp_engine.cuh (the engine's state),
@@ -369,9 +369,8 @@ ak_status pin_rows(uint64_t rows, uint64_t row_bytes, PinnedRows* p) {
         bool ok = true;
         for (uint64_t r = 0; r < rows; r += chunk_rows) {
             const uint64_t n = std::min(chunk_rows, rows - r);
-            void* q = nullptr;
-            if (cudaHostAlloc(&q, n * row_bytes, cudaHostAllocDefault) != cudaSuccess) {
-                cudaGetLastError();
+            void* q = try_pin(n * row_bytes);
+            if (!q) {
                 ok = false;
                 break;
             }
@@ -685,7 +684,7 @@ ak_status launch_shared_expert(const Q4Engine& e, const Layer& L, int T) {
     return gemv(e, L.sh_down, b.swq, b.swd, b.sh, kD, T);
 }
 
-// MoE + shared expert (facts §3.9) with every expert on the GPU: VRAM slot cache (LFU with aging) + pinned RAM tier +
+// MoE + shared expert (facts §3.9) with every expert on the GPU: VRAM slot cache (LFU with aging) + RAM tier +
 // file-tier reads, all H2D copies on copy_stream with event sync before the experts' GEMVs. A pass of up to kMaxCols
 // columns runs them in groups (expert_group), a prompt chunk one expert at a time through the GPU indirection table.
 ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
@@ -1220,7 +1219,9 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     TRY(check_inside(pl->h));
     int dev = 0;
     size_t free_b = 0, total_b = 0;
+    TRY(check_reserve());
     TRY(init_device(&dev, &free_b, &total_b));
+    TRY(check_reserve());
     if (pl->total > free_b) {
         return torsion_fail(TORSION_ERR_OOM,
                             "qwen4exp: needs %.0f MiB of VRAM (dense weights %.0f MiB, buffers and caches %.0f MiB for "
@@ -1244,7 +1245,9 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     TRY(ck(cudaEventCreateWithFlags(&e->ev_ids, cudaEventDisableTiming)));
     TRY(check_fast_math(e->stream));
     // Weights: Mats point into the blob (describe fills their offsets directly into e->m).
-    TRY(ck(cudaMalloc(&e->wblob, pl->wp.bytes)));
+    void* q = nullptr;
+    TRY(alloc_vram(pl->wp.bytes, &q));
+    e->wblob = static_cast<uint8_t*>(q);
     WeightPlan wp;
     TRY(describe(pl->h, &e->m, &wp));
     TRY(load_weights(e.get(), wp));
@@ -1267,14 +1270,14 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     }
     // Buffers, caches, states.
     const uint64_t bb = buffer_bytes(e->m, e->tc, max_seq);
-    TRY(ck(cudaMalloc(&e->arena, bb)));
+    TRY(alloc_vram(bb, &q));
+    e->arena = static_cast<char*>(q);
     Arena a{e->arena, 0};
     carve(a, e->m, e->tc, max_seq, &e->b, &e->m.layers);
     TRY(ck(cudaMemsetAsync(e->b.best, 0, sizeof(unsigned long long) * kMaxCols, e->stream)));
     // Pinned host memory + expert tiers.
     TRY(load_embd(e.get()));
     e->eset = expert_set_bytes(e->m);
-    void* q = nullptr;
     TRY(pin(static_cast<uint64_t>(e->tc) * e->m.embd_row_bytes, "embedding rows", &q));
     e->h_rows = static_cast<uint8_t*>(q);
     TRY(pin(static_cast<uint64_t>(e->tc) * kPleHeads * e->m.ple_row_bytes, "PLE rows", &q));
@@ -1287,9 +1290,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     e->h_wave_ptrs = static_cast<const uint8_t**>(q);
     TRY(pin(sizeof(const uint8_t*) * kMaxGroups * kMaxPairs, "expert pair tables", &q));
     e->h_pair_ptrs = static_cast<const uint8_t**>(q);
-    auto mib = [&](int tunable) { return static_cast<uint64_t>(t[tunable]) << 20; };
-    const RamLimits limits{mib(kTRamMargin), mib(kTRamAvailable), mib(kTPinLimit)};
-    TRY(init_experts(e->ex, e->m, e->io, placement, e->eset, limits, e->copy_stream, free_b, total_b));
+    TRY(init_experts(e->ex, e->m, e->io, placement, e->eset, e->copy_stream, free_b, total_b));
     e->vram = pl->total + e->ex.vram_bytes;
     if (t[kTExpertCompute] != 0 && !e->ex.full_preload) {  // a full preload misses nothing
         TRY(pin(sizeof(Handoff), "the experts' handoff", &q));
@@ -1304,6 +1305,9 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
         TRY(load_kernels(*e, codes));
     }
     TRY(ck(cudaStreamSynchronize(e->stream)));
+    // Last, so that it takes what is left and not what the others need.
+    auto mib = [&](int tunable) { return static_cast<uint64_t>(t[tunable]) << 20; };
+    TRY(load_ram_tier(e->ex, e->m, e->io, *placement, {mib(kTRamMargin), mib(kTRamAvailable), mib(kTPinLimit)}));
     info->vocab = e->m.cfg.vocab;
     info->n_layers = e->m.cfg.n_layers;
     info->d_model = kD;

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "cuda")]
 use sha2::{Digest, Sha256};
 #[cfg(feature = "cuda")]
-use torsion_sys::engine::{Engine, EngineDesc, NativeEngine, Status};
+use torsion_sys::engine::{Engine, EngineDesc, EngineError, NativeEngine, Status};
 #[cfg(feature = "cuda")]
 use torsion_sys::io::{HostIo, Placement, ShardIo, TIER_FILE, TIER_RAM};
 #[cfg(feature = "cuda")]
@@ -101,6 +101,16 @@ fn create_with_placement(
     overrides: &[(&str, i32)],
     placement: &Placement,
 ) -> NativeEngine {
+    try_create(desc, max_seq, overrides, placement).expect("qwen4exp engine creates")
+}
+
+#[cfg(feature = "cuda")]
+fn try_create(
+    desc: &EngineDesc,
+    max_seq: usize,
+    overrides: &[(&str, i32)],
+    placement: &Placement,
+) -> Result<NativeEngine, EngineError> {
     let io = Arc::new(ShardIo::open(&placement.files).expect("open shards"));
     desc.create_with(
         &placement.files[0],
@@ -109,7 +119,6 @@ fn create_with_placement(
         Some(placement),
         Some(io),
     )
-    .expect("qwen4exp engine creates")
 }
 
 #[cfg(feature = "cuda")]
@@ -631,6 +640,29 @@ fn qwen4exp_pin_refusal_demotes_to_the_file_tier() {
     assert_eq!(none.hits[1], 0, "{none:?}");
     assert!(none.hits[2] > 0, "{none:?}");
     assert_eq!((none.ram_pinned_bytes, none.ram_pageable_bytes), (0, 0));
+
+    // With ordinary memory in the placement the tier goes on there when pinning is refused, up to
+    // ram_pageable_bytes and not a byte further.
+    let mut mixed = pl.clone();
+    mixed.ram_pageable_bytes = 1 << 30;
+    let total = pl.ram_expert_bytes;
+    mixed.ram_expert_bytes = total - mixed.ram_pageable_bytes;
+    for limit_mib in [2048, 1] {
+        let mut eng =
+            create_with_placement(&desc, MAX_SEQ, &[("pin_limit_mib", limit_mib)], &mixed);
+        assert_eq!(prefill_sha(&mut eng, prompt), want, "{limit_mib} MiB");
+        let st = eng.expert_stats().expect("expert_stats");
+        let limit = (limit_mib as u64) << 20;
+        assert!(
+            st.ram_pinned_bytes <= limit && st.ram_pinned_bytes + LARGEST_EXPERT > limit,
+            "{limit_mib} MiB: {st:?}"
+        );
+        assert!(
+            st.ram_pageable_bytes <= 1 << 30 && st.ram_pageable_bytes + LARGEST_EXPERT > 1 << 30,
+            "{limit_mib} MiB: {st:?}"
+        );
+        assert!(st.hits[1] > 0 && st.hits[2] > 0, "{limit_mib} MiB: {st:?}");
+    }
 }
 
 /// `pl` with its RAM tier split anew: `pinned` bytes of pinned memory at most, ordinary memory for the
@@ -739,6 +771,166 @@ fn qwen4exp_ram_shortage_demotes_to_the_file_tier() {
         assert_eq!(st.layer_hits[0][1] > 0, fits > 0, "{fits} MiB: {st:?}");
         assert_eq!(st.layer_hits[39][1] > 0, fits > 0, "{fits} MiB: {st:?}");
     }
+}
+
+/// Windows' limit on what this process may commit, and what it has committed.
+#[cfg(all(windows, feature = "cuda"))]
+mod commit {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobLimits {
+        times: [i64; 2],
+        flags: u32,
+        working_set: [usize; 2],
+        active_processes: u32,
+        affinity: usize,
+        classes: [u32; 2],
+        io: [u64; 6],
+        process_memory: usize,
+        job_memory: usize,
+        peaks: [usize; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        size: u32,
+        page_faults: u32,
+        /// Peak and current working set, two pairs of pool sizes, the commit charge and its peak.
+        sizes: [usize; 8],
+    }
+
+    unsafe extern "system" {
+        fn CreateJobObjectW(security: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            class: i32,
+            info: *const c_void,
+            size: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32GetProcessMemoryInfo(process: *mut c_void, out: *mut Counters, size: u32) -> i32;
+    }
+
+    pub fn used() -> u64 {
+        let mut c = Counters::default();
+        let size = size_of::<Counters>() as u32;
+        // SAFETY: PROCESS_MEMORY_COUNTERS, with its size.
+        assert!(unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, size) } != 0);
+        c.sizes[6] as u64
+    }
+
+    /// For the rest of this process's life.
+    pub fn limit(bytes: u64) {
+        const PROCESS_MEMORY: u32 = 0x100;
+        const EXTENDED_LIMIT_INFORMATION: i32 = 9;
+        let limits = JobLimits {
+            flags: PROCESS_MEMORY,
+            process_memory: bytes as usize,
+            ..Default::default()
+        };
+        // SAFETY: JOBOBJECT_EXTENDED_LIMIT_INFORMATION, with its size; the job is never closed.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            assert!(!job.is_null());
+            assert!(
+                SetInformationJobObject(
+                    job,
+                    EXTENDED_LIMIT_INFORMATION,
+                    (&raw const limits).cast(),
+                    size_of::<JobLimits>() as u32,
+                ) != 0
+            );
+            assert!(AssignProcessToJobObject(job, GetCurrentProcess()) != 0);
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "cuda"))]
+const COMMIT_ROOM: &str = "TORSION_TEST_COMMIT_ROOM_MIB";
+
+/// The system refuses memory for a part of the RAM tier (a real limit on a child process): the tier
+/// leaves enough for what the engine and the CUDA driver need afterwards. The driver writes to a null
+/// pointer when it gets no memory for an event.
+#[cfg(all(windows, feature = "cuda"))]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_survives_refused_host_memory() {
+    let _g = gpu();
+    // MiB beyond an engine without a RAM tier, for a tier of 2 GiB pinned and 2 GiB ordinary memory:
+    // ordinary memory is refused, pinned memory is, and there is too little for any tier.
+    for room in [2900, 1200, 100] {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "--nocapture",
+                "commit_limited_child",
+            ])
+            .env(COMMIT_ROOM, room.to_string())
+            .output()
+            .expect("run the child");
+        let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && text.contains("child done"),
+            "{room} MiB: {}\n{text}",
+            out.status
+        );
+    }
+}
+
+/// The child of `qwen4exp_survives_refused_host_memory`; does nothing by itself.
+#[cfg(all(windows, feature = "cuda"))]
+#[test]
+#[ignore = "run by qwen4exp_survives_refused_host_memory"]
+fn commit_limited_child() {
+    let Ok(room) = std::env::var(COMMIT_ROOM) else {
+        return;
+    };
+    let room = room.parse::<u64>().unwrap() << 20;
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let planned = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let pl = with_pinned(&planned, 2 << 30);
+    let total = planned.ram_expert_bytes + planned.ram_pageable_bytes;
+
+    let mut no_tier = pl.clone();
+    no_tier.expert_tier.fill(TIER_FILE);
+    let eng = create_with_placement(&desc, MAX_SEQ, &[], &no_tier);
+    let needs = commit::used();
+    drop(eng);
+    commit::limit(needs + room);
+
+    let mut eng = match try_create(&desc, MAX_SEQ, &[], &pl) {
+        Ok(eng) => eng,
+        Err(e) => {
+            assert!(room < 256 << 20, "create: {e}");
+            assert_eq!(e.status, Status::Oom, "{e}");
+            println!("child done: {e}");
+            return;
+        }
+    };
+    assert_eq!(
+        prefill_sha(&mut eng, &task.prompt_tokens),
+        pinned_sha("implement")
+    );
+    let mut pos = task.prompt_tokens.len();
+    for next in task.greedy_tokens.windows(2).take(16) {
+        let got = eng.forward(&next[..1], pos).expect("forward");
+        assert_eq!(got[0], next[1], "at {pos}");
+        pos += 1;
+    }
+    let st = eng.expert_stats().expect("expert_stats");
+    let got = st.ram_pinned_bytes + st.ram_pageable_bytes;
+    assert!(got < total && got < room, "{st:?}");
+    // Most of the room is used: what is left out is the reserve and at most a chunk.
+    assert!(got + (1 << 30) > room, "{st:?}");
+    assert!(st.hits[1] > 0 && st.hits[2] > 0, "{st:?}");
+    println!("child done: {} MiB in RAM", got >> 20);
 }
 
 #[cfg(feature = "cuda")]

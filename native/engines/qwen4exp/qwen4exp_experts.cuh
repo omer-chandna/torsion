@@ -22,13 +22,38 @@ constexpr int kExpGroup = 16;           // fallback VRAM slots when placement->v
 constexpr int kFileStage = 16;          // pinned staging slots (ring)
 constexpr uint64_t kRamChunkMax = 256ull << 20;  // the RAM tier is allocated in chunks of at most this size
 
+// Host memory the process must still be able to get after each large allocation. The CUDA driver allocates in most
+// calls and does not survive a refusal: cuEventCreate, for one, then writes to a null pointer. The first passes of an
+// engine take about 2 MiB (measured); the rest is for the host, whose needs differ, and its other threads.
+constexpr uint64_t kHostReserve = 512ull << 20;
+
+ak_status check_reserve() {
+    if (torsion::can_commit(kHostReserve)) return AK_OK;
+    return torsion_fail(TORSION_ERR_OOM, "qwen4exp: the system has less than %.0f MiB of memory left for this process",
+                        kHostReserve / kMiB);
+}
+
+// Pinned memory, or null if the driver refuses it or it would not leave the reserve.
+void* try_pin(uint64_t bytes) {
+    void* p = nullptr;
+    if (!torsion::can_commit(bytes + kHostReserve)) return nullptr;
+    if (cudaHostAlloc(&p, bytes, cudaHostAllocDefault) == cudaSuccess) return p;
+    cudaGetLastError();
+    return nullptr;
+}
+
 ak_status pin(uint64_t bytes, const char* what, void** out) {
-    if (cudaHostAlloc(out, bytes, cudaHostAllocDefault) != cudaSuccess) {
-        cudaGetLastError();
-        *out = nullptr;
+    *out = try_pin(bytes);
+    if (!*out) {
         return torsion_fail(TORSION_ERR_OOM, "qwen4exp: cannot pin %.1f MiB of host memory for %s", bytes / kMiB, what);
     }
     return AK_OK;
+}
+
+// VRAM. Windows backs it with host memory.
+ak_status alloc_vram(uint64_t bytes, void** out) {
+    TRY(ck(cudaMalloc(out, bytes)));
+    return check_reserve();
 }
 
 ak_status read_at(const torsion_host_io& io, int file, uint64_t off, uint64_t len, void* dst) {
@@ -203,31 +228,37 @@ struct RamLimits {
     uint64_t pin_limit = 0;  // test hook: pinned memory past this is refused, 0 = no limit
 };
 
-// Allocates and fills the RAM tier, `needed` bytes of experts: pinned memory up to placement.ram_expert_bytes, then
-// ordinary memory. The order is expert 0 of every layer, expert 1 of every layer, ...: the planner's, so that every
+// Allocates and fills the RAM tier, after everything else the engine allocates: pinned memory up to
+// placement.ram_expert_bytes, then ordinary memory. The order is expert 0 of every layer, expert 1 of every layer, ...: the planner's, so that every
 // layer has the same share in pinned memory, and what does not get RAM is spread over the layers too.
 //
 // Memory is taken a chunk at a time, and filled before the next one, after a look at the RAM available now: this
 // process's own buffers and other programs may have taken some since the placement was planned. A chunk takes only what
 // leaves `margin` available. Ordinary memory counts as used once it is written, hence the filling in between.
 //
-// A refused chunk is tried again at half the size. When not even one expert can be pinned, the tier goes on in ordinary
-// memory, up to placement.ram_pageable_bytes. The experts that find no place start in the file tier: they keep a null
+// A refused chunk is tried again at half the size. A chunk that would not leave kHostReserve counts as refused, before
+// the driver is asked. When not even one expert can be pinned, the tier goes on in ordinary memory, up to
+// placement.ram_pageable_bytes. The experts that find no place start in the file tier: they keep a null
 // ram_ptr, which reads as a miss there (every expert is readable from the files, so this changes no bit). The
 // allocations that are required (token_embd, staging, host buffers) were made before and fail with TORSION_ERR_OOM.
 ak_status load_ram_tier(ExpertManager& ex, const Model& m, const torsion_host_io& io, const torsion_placement& pl,
-                        const RamLimits& limits, uint64_t needed) {
+                        const RamLimits& limits) {
     struct Item {
         int l, x;
         uint64_t bytes;
     };
     std::vector<Item> items;
+    uint64_t needed = 0;
     for (int x = 0; x < kNExp; ++x) {
         for (int l = 0; l < m.cfg.n_layers; ++l) {
             if (ex.home_tier[ExpertManager::key(l, x)] != TORSION_TIER_RAM) continue;
             items.push_back({l, x, layer_expert_bytes(m.layers[l])});
+            needed += items.back().bytes;
         }
     }
+    // Filled below without growing: that could throw and lose a chunk.
+    ex.pinned_chunks.reserve(items.size());
+    ex.ordinary_chunks.reserve(items.size());
     // Bytes that may be taken now.
     auto room = [&]() -> uint64_t {
         const uint64_t used = ex.pinned_bytes + ex.ordinary_bytes;
@@ -253,12 +284,9 @@ ak_status load_ram_tier(ExpertManager& ex, const Model& m, const torsion_host_io
             if (end == idx) break;
             void* chunk = nullptr;
             if (ordinary) {
-                chunk = ::operator new(want, kPage, std::nothrow);
+                if (torsion::can_commit(want + kHostReserve)) chunk = ::operator new(want, kPage, std::nothrow);
             } else if (limits.pin_limit == 0 || used + want <= limits.pin_limit) {
-                if (cudaHostAlloc(&chunk, want, cudaHostAllocDefault) != cudaSuccess) {
-                    cudaGetLastError();
-                    chunk = nullptr;
-                }
+                chunk = try_pin(want);
             }
             if (!chunk) {
                 if (end == idx + 1) break;
@@ -269,7 +297,7 @@ ak_status load_ram_tier(ExpertManager& ex, const Model& m, const torsion_host_io
             if (ordinary) {
                 ex.ordinary_chunks.emplace_back(at);
             } else {
-                ex.pinned_chunks.push_back(at);
+                ex.pinned_chunks.emplace_back(at);
             }
             used += want;
             for (; idx < end; ++idx) {
@@ -298,10 +326,10 @@ void stage_ram(ExpertManager& ex, size_t key, uint64_t bytes, int fi) {
     std::memcpy(ex.h_fstage[fi], ex.ram_ptr[key], bytes);
 }
 
-// Initializes the VRAM slot cache (or full VRAM preload), the RAM tier, and the staging ring.
+// Initializes the VRAM slot cache (or full VRAM preload) and the staging ring. The RAM tier is left to load_ram_tier:
+// until then its experts read as misses of the file tier.
 ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io& io, const torsion_placement* pl,
-                       uint64_t eset, const RamLimits& limits, cudaStream_t copy_stream, size_t free_b,
-                       size_t total_b) {
+                       uint64_t eset, cudaStream_t copy_stream, size_t free_b, size_t total_b) {
     const int NL = m.cfg.n_layers;
     const size_t total_ex = static_cast<size_t>(NL) * kNExp;
     ex.home_tier.assign(total_ex, TORSION_TIER_FILE);
@@ -403,10 +431,11 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
                                 ex.vram_bytes / kMiB, usable_vram / kMiB);
         }
     }
-    TRY(ck(cudaMalloc(&ex.vram_blob, ex.vram_bytes)));
+    void* q = nullptr;
+    TRY(alloc_vram(ex.vram_bytes, &q));
+    ex.vram_blob = static_cast<uint8_t*>(q);
 
     // 3. Allocate the pinned staging ring + timing events.
-    void* q = nullptr;
     for (int i = 0; i < kFileStage; ++i) {
         TRY(pin(eset, "expert staging", &q));
         ex.h_fstage[i] = static_cast<uint8_t*>(q);
@@ -417,10 +446,7 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
     ex.ev_stall.resize(4 * kNExp, nullptr);
     for (cudaEvent_t& ev : ex.ev_stall) TRY(ck(cudaEventCreate(&ev)));
 
-    // 4. The RAM tier.
-    if (needed_ram > 0) TRY(load_ram_tier(ex, m, io, *pl, limits, needed_ram));
-
-    // 5. Initialize VRAM slot metadata / preload VRAM-tier experts.
+    // 4. Initialize VRAM slot metadata / preload VRAM-tier experts.
     if (ex.full_preload) {
         ex.preload_ptr.assign(total_ex, nullptr);
         uint64_t off = 0;

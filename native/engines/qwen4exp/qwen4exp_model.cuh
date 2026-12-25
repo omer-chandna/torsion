@@ -607,9 +607,17 @@ ak_status describe(const Header& h, Model* m, WeightPlan* wp) {
     return AK_OK;
 }
 
-uint64_t layer_expert_bytes(const Layer& L) {
-    return align256(L.e_gate.slice) + align256(L.e_up.slice) + align256(L.e_down.slice);
+// Where the matrices of one expert of a layer begin in its place in VRAM or RAM (gate at 0), and the bytes it takes.
+struct ExpertLayout {
+    uint64_t up, down, bytes;
+};
+
+ExpertLayout expert_layout(const Layer& L) {
+    const uint64_t up = align256(L.e_gate.slice), down = up + align256(L.e_up.slice);
+    return {up, down, down + align256(L.e_down.slice)};
 }
+
+uint64_t layer_expert_bytes(const Layer& L) { return expert_layout(L).bytes; }
 
 uint64_t expert_set_bytes(const Model& m) {  // the largest gate + up + down of one expert over the layers
     uint64_t b = 0;

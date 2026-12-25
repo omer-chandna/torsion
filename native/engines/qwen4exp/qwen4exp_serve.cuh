@@ -198,10 +198,10 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp) {
     int n_waiting = 0;
     std::vector<Missed> missed;
 
-    const uint64_t ou = align256(L.e_gate.slice), od = ou + align256(L.e_up.slice);
+    const ExpertLayout at = expert_layout(L);
     auto add_job = [&](int p, const uint8_t* w) {
         const int c = p / kNUsed;
-        hy.jobs.push_back({{w, w + ou, w + od},
+        hy.jobs.push_back({{w, w + at.up, w + at.down},
                            {L.e_gate.code, L.e_up.code, L.e_down.code},
                            h.xq + static_cast<size_t>(c) * kD,
                            h.xd + static_cast<size_t>(c) * (kD / 32),

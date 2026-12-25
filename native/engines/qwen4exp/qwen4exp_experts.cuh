@@ -174,10 +174,10 @@ struct ExpertManager {
 };
 
 ak_status read_expert(const torsion_host_io& io, const Layer& L, int x, uint8_t* dst) {
-    const uint64_t og = 0, ou = align256(L.e_gate.slice), od = ou + align256(L.e_up.slice);
-    TRY(read_at(io, L.e_gate.file, L.e_gate.offset + static_cast<uint64_t>(x) * L.e_gate.slice, L.e_gate.slice, dst + og));
-    TRY(read_at(io, L.e_up.file, L.e_up.offset + static_cast<uint64_t>(x) * L.e_up.slice, L.e_up.slice, dst + ou));
-    TRY(read_at(io, L.e_down.file, L.e_down.offset + static_cast<uint64_t>(x) * L.e_down.slice, L.e_down.slice, dst + od));
+    const ExpertLayout at = expert_layout(L);
+    TRY(read_at(io, L.e_gate.file, L.e_gate.offset + static_cast<uint64_t>(x) * L.e_gate.slice, L.e_gate.slice, dst));
+    TRY(read_at(io, L.e_up.file, L.e_up.offset + static_cast<uint64_t>(x) * L.e_up.slice, L.e_up.slice, dst + at.up));
+    TRY(read_at(io, L.e_down.file, L.e_down.offset + static_cast<uint64_t>(x) * L.e_down.slice, L.e_down.slice, dst + at.down));
     return AK_OK;
 }
 
@@ -360,21 +360,21 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
         // Populate RAM-tier experts in sequential shard/tensor order (gate, then up, then down per layer).
         for (int l = 0; l < NL; ++l) {
             const Layer& L = m.layers[l];
-            const uint64_t og = 0, ou = align256(L.e_gate.slice), od = ou + align256(L.e_up.slice);
+            const ExpertLayout at = expert_layout(L);
             for (int x = 0; x < kNExp; ++x) {
                 uint8_t* dst = ex.ram_ptr[static_cast<size_t>(l) * kNExp + x];
                 if (dst) TRY(read_at(io, L.e_gate.file, L.e_gate.offset + static_cast<uint64_t>(x) * L.e_gate.slice,
-                                     L.e_gate.slice, dst + og));
+                                     L.e_gate.slice, dst));
             }
             for (int x = 0; x < kNExp; ++x) {
                 uint8_t* dst = ex.ram_ptr[static_cast<size_t>(l) * kNExp + x];
                 if (dst) TRY(read_at(io, L.e_up.file, L.e_up.offset + static_cast<uint64_t>(x) * L.e_up.slice,
-                                     L.e_up.slice, dst + ou));
+                                     L.e_up.slice, dst + at.up));
             }
             for (int x = 0; x < kNExp; ++x) {
                 uint8_t* dst = ex.ram_ptr[static_cast<size_t>(l) * kNExp + x];
                 if (dst) TRY(read_at(io, L.e_down.file, L.e_down.offset + static_cast<uint64_t>(x) * L.e_down.slice,
-                                     L.e_down.slice, dst + od));
+                                     L.e_down.slice, dst + at.down));
             }
         }
     }

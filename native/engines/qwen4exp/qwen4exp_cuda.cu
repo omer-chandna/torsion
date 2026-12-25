@@ -622,11 +622,11 @@ ak_status expert_group_of(const Layer& L, ExpertGroup* g) {
 void launch_group(const Q4Engine& e, const Layer& L, const ExpertGroup& g, int pairs) {
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
-    const uint64_t ou = align256(L.e_gate.slice), od = ou + align256(L.e_up.slice);
-    g.gate_up.launch(b.pair_ptrs, 0, ou, kNUsed, b.cq, b.cd, b.eg, b.eu, kFf, kD, pairs, s);
-    if (g.up.launch) g.up.launch(b.pair_ptrs, ou, 0, kNUsed, b.cq, b.cd, b.eu, nullptr, kFf, kD, pairs, s);
+    const ExpertLayout at = expert_layout(L);
+    g.gate_up.launch(b.pair_ptrs, 0, at.up, kNUsed, b.cq, b.cd, b.eg, b.eu, kFf, kD, pairs, s);
+    if (g.up.launch) g.up.launch(b.pair_ptrs, at.up, 0, kNUsed, b.cq, b.cd, b.eu, nullptr, kFf, kD, pairs, s);
     k_swiglu_expert_group<<<dim3(kFf / 256, pairs), 256, 0, s>>>(b.pair_ptrs, b.eg, b.eu, b.esq, b.esd);
-    g.down.launch(b.pair_ptrs, od, 0, 1, b.esq, b.esd, b.ybuf, nullptr, kD, kFf, pairs, s);
+    g.down.launch(b.pair_ptrs, at.down, 0, 1, b.esq, b.esd, b.ybuf, nullptr, kD, kFf, pairs, s);
 }
 
 // Runs one group of a layer's experts on every column that chose them (T <= kMaxCols). weights[x] is expert x's place
@@ -653,12 +653,12 @@ ak_status run_expert(const Q4Engine& e, const Layer& L, const uint8_t* const* pt
                      int n_sel) {
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
-    const uint64_t ou = align256(L.e_gate.slice), od = ou + align256(L.e_up.slice);
+    const ExpertLayout o = expert_layout(L);
     k_gather_q8<<<n, 256, 0, s>>>(b.cq, b.cd, b.idx + start, b.xgq, b.xgd, kD);
     TRY(gemv_ind(e, L.e_gate.code, ptrs, at, 0, b.xgq, b.xgd, b.eg, kFf, kFf, kD, n));
-    TRY(gemv_ind(e, L.e_up.code, ptrs, at, ou, b.xgq, b.xgd, b.eu, kFf, kFf, kD, n));
+    TRY(gemv_ind(e, L.e_up.code, ptrs, at, o.up, b.xgq, b.xgd, b.eu, kFf, kFf, kD, n));
     k_swiglu_expert<<<dim3(kFf / 256, n), 256, 0, s>>>(b.eg, b.eu, b.esq, b.esd, kFf);
-    TRY(gemv_ind(e, L.e_down.code, ptrs, at, od, b.esq, b.esd, b.edn, kD, kD, kFf, n));
+    TRY(gemv_ind(e, L.e_down.code, ptrs, at, o.down, b.esq, b.esd, b.edn, kD, kD, kFf, n));
     k_scatter<<<n, 256, 0, s>>>(b.edn, b.idx + n_sel + start, b.ybuf);
     return AK_OK;
 }

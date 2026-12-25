@@ -1065,9 +1065,14 @@ ak_status submit_ple_rows(Q4Engine& e, const int32_t* tokens, int T, int pos0) {
     return AK_OK;
 }
 
-// Waits for the rows and queues their copy to the GPU.
-ak_status upload_ple_rows(Q4Engine& e, int T) {
-    TRY(e.reads.finish());
+// Waits for the rows and queues their copy to the GPU. The layers launched so far run meanwhile, and are served: their
+// waits for the host give up after 1 s, and a read may take longer. That is also why nothing that needs the rows is
+// launched before they are here.
+ak_status upload_ple_rows(Q4Engine& e, HybridPass& hp, int T) {
+    while (e.reads.under_way()) {
+        TRY(serve(e, hp, kMaxLead));
+        TRY(e.reads.poll(hp.served < hp.launched ? 0 : 100));
+    }
     const uint64_t rb = e.m.ple_row_bytes;
     for (const auto& [to, from] : e.ple_repeats) std::memcpy(e.h_ple_raw + to * rb, e.h_ple_raw + from * rb, rb);
     return ck(cudaMemcpyAsync(e.b.ple_raw, e.h_ple_raw, static_cast<size_t>(T) * kPleHeads * rb, cudaMemcpyHostToDevice,
@@ -1130,9 +1135,7 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out) {
     const uint64_t erb = e.m.embd_row_bytes;
     for (int c = 0; c < T; ++c) std::memcpy(e.h_rows + static_cast<size_t>(c) * erb, e.embd.row(tokens[c]), erb);
     TRY(ck(cudaMemcpyAsync(b.rows, e.h_rows, static_cast<size_t>(T) * erb, cudaMemcpyHostToDevice, s)));
-    // Before the launches, so that no kernel waits for them.
     TRY(submit_ple_rows(e, tokens, T, pos0));
-    TRY(upload_ple_rows(e, T));
     if (e.m.embd_code == akd::kQtQ5_K) {
         k_embed<akd::kQtQ5_K><<<T, 256, 0, s>>>(b.rows, erb, b.R);
     } else {
@@ -1142,6 +1145,7 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out) {
     if (hybrid) hp = begin_hybrid(e, T);
     for (int l = 0; l < e.m.cfg.n_layers; ++l) {
         if (l == e.m.cfg.ple_layer) {
+            TRY(upload_ple_rows(e, hp, T));
             TRY(ple_block(e, T));
         }
         const Layer& L = e.m.layers[l];

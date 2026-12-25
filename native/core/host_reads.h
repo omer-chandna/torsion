@@ -11,8 +11,8 @@
 namespace torsion {
 
 // The requests one engine has in the queue of its host. It knows whether any are under way, so that none outlives the
-// memory it writes to: before a destination is freed or used for something else, either finish() has succeeded or
-// cancel() has returned. The destructor cancels. For one thread at a time.
+// memory it writes to: before a destination is freed or used for something else, either under_way() is false or cancel()
+// has returned. The destructor cancels. For one thread at a time.
 class HostReads {
 public:
     HostReads() = default;

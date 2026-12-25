@@ -119,10 +119,10 @@ p = (column, k) reads `ptrs[p]`, null = skip; `k_swiglu_expert_group`; output st
 `promoted`), `crates/torsion-sys/tests/qwen4exp_gpu.rs`.
 
 **Interfaces — produces:** tunables `expert_compute` (0 = GPU by copy, 1 = CPU, 2 = pseudo-random per use, a test hook;
-default 1), `cpu_threads` (0 = min(4, physical cores)), `promote_max` (background copies per token, default 16).
+default 1), `cpu_threads` (0 = min(4, physical cores)), `promote_max` (background copies per token, default 64).
 
 - [ ] Failing GPU tests: decode logits over 32 tokens are bitwise equal for `expert_compute` 0, 1, 2 and `promote_max` 0,
-  16, 256; `forward` of T = 1, 3, 16 columns likewise; a failed read during decode returns `Status::Io` within 2 s and
+  64, 256; `forward` of T = 1, 3, 16 columns likewise; a failed read during decode returns `Status::Io` within 2 s and
   the next prefill gives the pinned logits; destroy right after a decode step returns.
 - [ ] Implement as the spec's "Decode pass", "VRAM cache in decode" and "Failures". Flush the queue
   (`cudaStreamQuery`) every few layers so Windows submits it.

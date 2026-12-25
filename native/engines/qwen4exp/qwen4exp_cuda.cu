@@ -72,10 +72,10 @@ constexpr int kLfuAgeDefault = 1024;    // lookups between LFU counter halvings 
 constexpr int kExpGroup = 16;           // fallback VRAM slots when placement->vram_expert_bytes == 0
 constexpr int kFileStage = 16;          // pinned file-tier staging slots (ring)
 constexpr int kExpertComputeDefault = 1;
-constexpr int kPromoteMaxDefault = 16;
+constexpr int kPromoteMaxDefault = 64;
 // By how much more than its victim an expert of the RAM tier must have been used to be copied to VRAM by a hybrid pass.
 // The kernels that run beside a copy lose about 0.35 ms (RTX 4060, PCIe 3.0 x4), and the CPU computes such an expert in
-// 0.04 ms, so only a lasting user pays. An expert of the file tier costs 0.8 ms to read: one more use than its victim
+// 0.04 ms, so only a lasting user pays. An expert of the file tier costs 0.9 ms to read: one more use than its victim
 // is enough.
 constexpr uint32_t kRamPromoteMargin = 4;
 constexpr int kCpuThreadsDefault = 4;   // more do not help: they share the RAM's bandwidth

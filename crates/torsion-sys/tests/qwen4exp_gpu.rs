@@ -754,7 +754,7 @@ fn qwen4exp_expert_compute_does_not_change_bits() {
     let pinned = pinned_sha("implement");
     let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
     let mut want: Option<Trace> = None;
-    for (mode, promote, threads) in [(0, 16, 0), (1, 0, 1), (1, 16, 0), (1, 256, 3), (2, 16, 6)] {
+    for (mode, promote, threads) in [(0, 64, 0), (1, 0, 1), (1, 64, 0), (1, 256, 3), (2, 64, 6)] {
         let what = format!("expert_compute {mode}, promote_max {promote}, cpu_threads {threads}");
         let set = [
             ("expert_compute", mode),
@@ -898,7 +898,7 @@ fn qwen4exp_expert_stats_add_up() {
     // The two decode steps computed their misses on the CPU, the prompt's were copied.
     assert!(stats.cpu_uses > 0 && stats.cpu_ms > 0.0, "{stats:?}");
     assert!(stats.cpu_uses <= 2 * 8 * 40, "{stats:?}");
-    assert!(stats.promoted <= 2 * 16, "{stats:?}");
+    assert!(stats.promoted <= 2 * 64, "{stats:?}");
 }
 
 #[cfg(feature = "cuda")]

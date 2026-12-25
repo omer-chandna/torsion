@@ -756,54 +756,82 @@ fn scalar_expert(expert: &Expert, column: &Column) -> Vec<f32> {
     out
 }
 
+/// Runs `f` on a thread of its own, so that a pool that hangs fails the test by name instead of hanging
+/// the run. The limit is far above what a busy two-core machine needs.
+fn within_limit(what: &str, f: impl FnOnce() + Send + 'static) {
+    const LIMIT: Duration = Duration::from_secs(120);
+    let (tx, rx) = mpsc::channel();
+    let thread = thread::spawn(move || {
+        f();
+        let _ = tx.send(());
+    });
+    match rx.recv_timeout(LIMIT) {
+        Ok(()) => {}
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("{what}: hangs, not done in {LIMIT:?}"),
+        // `f` panicked: fail with its message.
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let panic = thread
+                .join()
+                .expect_err("only a panic drops the sender early");
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
 fn all_threads() -> usize {
     thread::available_parallelism().map_or(1, usize::from)
 }
 
 #[test]
 fn pool_runs_equal_the_scalar_path() {
-    let data = PoolData::new(20, 8);
-    for threads in [1, 2, 4, all_threads()] {
-        let mut pool = ExpertPool::new(threads).expect("pool");
-        assert!((1..=threads).contains(&pool.threads()));
-        pool.begin().expect("begin");
-        for n in [1, 2, 3, 8, 40] {
-            // From a different pair each time, so that experts, columns and their order vary.
-            let ids: Vec<usize> = (0..n).map(|i| (7 * i + n) % 40).collect();
-            data.check("between begin and end", &mut pool, &ids);
+    within_limit("pool_runs_equal_the_scalar_path", || {
+        let data = PoolData::new(20, 8);
+        for threads in [1, 2, 4, all_threads()] {
+            let mut pool = ExpertPool::new(threads).expect("pool");
+            assert!((1..=threads).contains(&pool.threads()));
+            pool.begin().expect("begin");
+            for n in [1, 2, 3, 8, 40] {
+                // From a different pair each time, so that experts, columns and their order vary.
+                let ids: Vec<usize> = (0..n).map(|i| (7 * i + n) % 40).collect();
+                data.check("between begin and end", &mut pool, &ids);
+            }
+            data.check("no jobs", &mut pool, &[]);
+            pool.end().expect("end");
+            data.check("after end", &mut pool, &[3, 9]);
         }
-        data.check("no jobs", &mut pool, &[]);
-        pool.end().expect("end");
-        data.check("after end", &mut pool, &[3, 9]);
-    }
+    });
 }
 
 /// Back-to-back batches of changing size: a worker that comes late to one batch must do no harm to the
 /// next.
 #[test]
 fn pool_runs_in_a_row_keep_apart() {
-    let data = PoolData::new(21, 2);
-    let mut rng = Rng(22);
-    for threads in [2, 4] {
-        let mut pool = ExpertPool::new(threads).expect("pool");
-        pool.begin().expect("begin");
-        for _ in 0..150 {
-            let n = rng.below(5) as usize;
-            let ids: Vec<usize> = (0..n).map(|_| rng.below(10) as usize).collect();
-            data.check("in a row", &mut pool, &ids);
+    within_limit("pool_runs_in_a_row_keep_apart", || {
+        let data = PoolData::new(21, 2);
+        let mut rng = Rng(22);
+        for threads in [2, 4] {
+            let mut pool = ExpertPool::new(threads).expect("pool");
+            pool.begin().expect("begin");
+            for _ in 0..150 {
+                let n = rng.below(5) as usize;
+                let ids: Vec<usize> = (0..n).map(|_| rng.below(10) as usize).collect();
+                data.check("in a row", &mut pool, &ids);
+            }
         }
-    }
+    });
 }
 
 #[test]
 fn pool_survives_1000_cycles() {
-    let data = PoolData::new(23, 1);
-    let mut pool = ExpertPool::new(4).expect("pool");
-    for i in 0..1000 {
-        pool.begin().expect("begin");
-        data.check("cycle", &mut pool, &[i % 5]);
-        pool.end().expect("end");
-    }
+    within_limit("pool_survives_1000_cycles", || {
+        let data = PoolData::new(23, 1);
+        let mut pool = ExpertPool::new(4).expect("pool");
+        for i in 0..1000 {
+            pool.begin().expect("begin");
+            data.check("cycle", &mut pool, &[i % 5]);
+            pool.end().expect("end");
+        }
+    });
 }
 
 /// Destroying a pool takes less than a second in every state it can be in.
@@ -832,19 +860,14 @@ fn pool_is_destroyed_quickly_in_every_state() {
     ];
     for (state, setup) in states {
         for _ in 0..5 {
-            // On its own thread, so that a hang fails the test instead of hanging it.
-            let (tx, rx) = mpsc::channel();
-            thread::spawn(move || {
+            within_limit(state, move || {
                 let mut pool = ExpertPool::new(4).expect("pool");
                 setup(&mut pool);
                 let start = Instant::now();
                 drop(pool);
-                let _ = tx.send(start.elapsed());
+                let took = start.elapsed();
+                assert!(took < Duration::from_secs(1), "{state}: took {took:?}");
             });
-            let took = rx
-                .recv_timeout(Duration::from_secs(20))
-                .unwrap_or_else(|e| panic!("{state}: {e}"));
-            assert!(took < Duration::from_secs(1), "{state}: took {took:?}");
         }
     }
 }

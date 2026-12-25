@@ -87,7 +87,7 @@ nvcc -O3 -std=c++17 -arch=sm_89 -I native/cuda -I native/core/ref -o check_qgemv
 nvcc -O3 -std=c++17 --use_fast_math -arch=sm_89 -I native -I native/include -I native/core -I native/cuda -I native/core/ref -I native/engines/qwen4exp -o check_ops native/tools/qwen4exp_check/check_ops.cu native/core/ref/qwen4exp_ref.cpp native/core/ref/quant_ref.cpp native/cpu/expert_act.cpp && ./check_ops
 ```
 
-(`-arch` is your GPU's compute capability, at least `sm_80`; on Windows run from a shell with the MSVC environment loaded.)
+(`-arch` is your GPU's compute capability, at least `sm_80`; on Windows run from a shell with the MSVC environment loaded. With GCC or Clang as the host compiler add `-Xcompiler -ffp-contract=off` to the `check_ops` command: the CPU's bits are defined without contraction. The sources turn it off themselves for MSVC.)
 
 Prompt-reading speed: `cargo run --release --features cuda -p torsion-sys --example prompt_timing -- [--reps N] [--set name=value]...` prints Torsion's prefill times as JSON, and `python bench/prompt_speed.py --model <gguf> --llama-bin <llama.cpp build/bin>` compares them with `llama-bench` in interleaved rounds.
 

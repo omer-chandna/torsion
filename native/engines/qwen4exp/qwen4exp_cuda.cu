@@ -2130,16 +2130,32 @@ torsion_status q_prefill(torsion_engine* eng, const int32_t* tokens, int32_t n, 
         if (!eng || !tokens || !first) return torsion_fail(TORSION_ERR_INVALID, "prefill: NULL argument");
         Q4Engine& e = *E(eng);
         if (n < 1 || n > e.max_seq) return torsion_fail(TORSION_ERR_INVALID, "prefill: n %d outside 1..%d", n, e.max_seq);
-        if (start != 0) {
-            return torsion_fail(TORSION_ERR_INVALID, "prefill: start %d, but qwen4exp has no snapshot slots", start);
+        if (start < 0 || start >= n) {
+            return torsion_fail(TORSION_ERR_INVALID, "prefill: start %d outside 0..%d", start, n - 1);
         }
         if (n_snaps != 0) return torsion_fail(TORSION_ERR_INVALID, "prefill: qwen4exp has no snapshot slots");
         TRY(check_tokens(e, tokens, n, "prefill"));
+        // Without snapshot slots the only position to continue from is the committed end.
+        if (start > 0) {
+            if (!e.ready) return torsion_fail(TORSION_ERR_INVALID, "prefill: start %d but no sequence is loaded", start);
+            if (start != e.p) {
+                return torsion_fail(TORSION_ERR_INVALID, "prefill: start %d but the engine holds %d tokens", start, e.p);
+            }
+            if (!std::equal(tokens, tokens + start, e.seq_tokens.begin())) {
+                return torsion_fail(TORSION_ERR_INVALID,
+                                    "prefill: tokens [0, %d) differ from the sequence the engine holds", start);
+            }
+        }
         TRY(use_device(e));
         e.ready = false;
-        e.p = 0;
-        ak_status st = reset_state(e);
-        for (int c0 = 0; c0 < n && st == AK_OK; c0 += e.pf_cols) {
+        ak_status st = AK_OK;
+        if (start == 0) {
+            e.p = 0;
+            st = reset_state(e);
+        } else {
+            e.seq_tokens.resize(static_cast<size_t>(start));
+        }
+        for (int c0 = start; c0 < n && st == AK_OK; c0 += e.pf_cols) {
             const int T = std::min(e.pf_cols, n - c0);
             st = pass(e, tokens + c0, T, c0, c0 + T == n ? 1 : 0);
             if (st == AK_OK) e.seq_tokens.insert(e.seq_tokens.end(), tokens + c0, tokens + c0 + T);

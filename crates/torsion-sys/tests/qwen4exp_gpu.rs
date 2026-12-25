@@ -809,6 +809,56 @@ fn qwen4exp_short_prompt_agrees_with_llama_floor() {
     );
 }
 
+/// A prefill whose `start` is the committed end continues the sequence, bit for bit as if the whole
+/// sequence had been read at once; any other `start`, or other tokens before it, is refused.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_prefill_continues_a_sequence() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let ids = &task.prompt_tokens;
+    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+    let bits = |l: Option<Vec<f32>>| -> Vec<u32> {
+        l.expect("logits").iter().map(|v| v.to_bits()).collect()
+    };
+    let whole = bits(eng.prefill(ids, 0, &[], true).expect("whole").logits);
+
+    let cut = ids.len() / 2;
+    eng.prefill(&ids[..cut], 0, &[], false).expect("first half");
+    let mut other = ids.clone();
+    other[cut - 1] += 1;
+    for (tokens, start) in [(ids, cut - 1), (ids, cut + 1), (&other, cut)] {
+        let e = eng
+            .prefill(tokens, start, &[], false)
+            .expect_err("not a continuation");
+        assert_eq!(e.status, Status::Invalid, "{e:?}");
+    }
+    // A refusal leaves the sequence as it was. One token by forward, the rest by prefill.
+    eng.forward(&ids[cut..=cut], cut).expect("forward");
+    let rest = eng.prefill(ids, cut + 1, &[], true).expect("second half");
+    assert!(
+        bits(rest.logits) == whole,
+        "the continued prefill's logits differ from the whole prefill's"
+    );
+
+    // Generating with forward and with one-token prefills gives the same tokens, so what is
+    // measured through prefill holds for decoding.
+    let n = 32;
+    let decoded = greedy(&mut eng, ids, n);
+    let mut seq = ids.clone();
+    let mut start = 0;
+    while seq.len() < ids.len() + n {
+        let next = eng.prefill(&seq, start, &[], false).expect("prefill").first;
+        start = seq.len();
+        seq.push(next);
+    }
+    assert_eq!(decoded, seq[ids.len()..]);
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]

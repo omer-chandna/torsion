@@ -120,10 +120,10 @@ typedef struct {
  *             `dst` belongs to the host from the call on, until poll has returned the completion or a
  *             later cancel has returned: until then the engine neither reads, writes nor frees it.
  *   poll      writes up to `cap` completions to `done` and their number to `n`. A completion with
- *             TORSION_OK means that all `len` bytes are in `dst`; with any other status `dst` is
- *             unspecified. If there is none yet, it waits up to `wait_ms` for the first, but never
- *             when no request is outstanding; 0 does not wait. If poll itself fails, `n` is 0 and
- *             completions may be lost: the engine then cancels.
+ *             TORSION_OK means that all `len` bytes are in `dst`; the only other status is
+ *             TORSION_ERR_IO, and `dst` is then unspecified. If there is none yet, it waits up to
+ *             `wait_ms` for the first, but never when no request is outstanding; 0 does not wait. If
+ *             poll itself fails, `n` is 0 and completions may be lost: the engine then cancels.
  *   cancel    ends every request accepted before the call, read or not. When it returns, the host
  *             writes to none of their `dst` any more, now or later, and their completions (those not
  *             polled yet) are ready: a poll with wait_ms 0 returns them, the requests that were not

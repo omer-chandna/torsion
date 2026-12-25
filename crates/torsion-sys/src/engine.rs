@@ -790,7 +790,7 @@ unsafe extern "C" fn poll_trampoline(
         for (i, c) in out.iter().enumerate() {
             let raw = RawReadDone {
                 tag: c.tag,
-                status: read_status(&c.result),
+                status: if c.result.is_ok() { 0 } else { 4 },
             };
             // SAFETY: `done` has room for `cap` entries by the `poll` contract, and `i < cap`.
             unsafe { done.add(i).write(raw) };
@@ -1184,7 +1184,7 @@ impl Engine for NativeEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::ShardIo;
+    use crate::io::{Completion, ShardIo};
 
     /// What an engine must never do comes back as `TORSION_ERR_INVALID`, and nothing is accepted.
     #[test]
@@ -1235,5 +1235,39 @@ mod tests {
             assert_eq!(poll_trampoline(ctx, 60_000, done, 2, &mut n), 0);
             assert_eq!((n, (*done).tag), (1, 2));
         }
+    }
+
+    /// Whatever kind of error a queued read ends with, the engine sees a failed read. (Windows' "invalid
+    /// parameter" from a drive has the kind of a bad argument.)
+    #[test]
+    fn a_failed_completion_is_an_io_error() {
+        struct Fails;
+        impl HostIo for Fails {
+            fn read_at(&self, _: i32, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+            unsafe fn submit(&self, _: Request) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn poll(&self, out: &mut Vec<Completion>, _: usize, _: Duration) -> usize {
+                let kinds = [
+                    std::io::ErrorKind::InvalidInput,
+                    std::io::ErrorKind::Interrupted,
+                ];
+                out.extend(kinds.map(|k| Completion {
+                    tag: 0,
+                    result: Err(k.into()),
+                }));
+                2
+            }
+            fn cancel(&self) {}
+        }
+        let ctx = IoCtxOwner::new(Arc::new(Fails));
+        let mut done = [const { RawReadDone { tag: 0, status: 0 } }; 2];
+        let mut n = 0;
+        // SAFETY: `ctx` lives to the end of the test and `done` has room for 2.
+        let st = unsafe { poll_trampoline(ctx.as_ptr(), 0, done.as_mut_ptr(), 2, &mut n) };
+        assert_eq!((st, n), (0, 2));
+        assert_eq!(done.map(|d| d.status), [4, 4]);
     }
 }

@@ -369,6 +369,8 @@ ak_status pin_rows(uint64_t rows, uint64_t row_bytes, PinnedRows* p) {
     const uint64_t min_rows = (1ull << 20) / row_bytes;
     while (true) {
         bool ok = true;
+        // Filled below without growing: that could throw and lose a chunk.
+        p->chunks.reserve((rows + chunk_rows - 1) / chunk_rows);
         for (uint64_t r = 0; r < rows; r += chunk_rows) {
             const uint64_t n = std::min(chunk_rows, rows - r);
             void* q = try_pin(n * row_bytes);

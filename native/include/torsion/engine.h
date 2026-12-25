@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define TORSION_ABI_VERSION 3u
+#define TORSION_ABI_VERSION 4u
 
 /* ABI version of the native library; the host refuses to run on a mismatch. */
 uint32_t torsion_abi_version(void);
@@ -126,8 +126,15 @@ typedef struct {
  * layers) of `layer_hits` (NULL = no detail). The engine always sets `n_layers` to its real layer
  * count and, when layer_hits is non-NULL, fills min(capacity, count) layers. */
 typedef struct {
-    uint64_t hits[3], bytes_in[3]; /* by tier the expert was found in (TORSION_TIER_*) */
-    double stall_ms;               /* time the compute stream waited for experts (copies, file reads) */
+    /* By the tier the expert was found in (TORSION_TIER_*), wherever it was then computed. hits counts uses, one per
+     * column and chosen expert. bytes_in[RAM] was copied to VRAM, bytes_in[FILE] was read from the files. */
+    uint64_t hits[3], bytes_in[3];
+    /* Time the GPU's compute stream stood still for experts: waiting for their copies, for the host to find, read or
+     * schedule them, or for the CPU to compute them. */
+    double stall_ms;
+    double cpu_ms;     /* time the CPU spent computing experts, file reads excluded */
+    uint64_t cpu_uses; /* uses computed on the CPU, a part of the sum of hits */
+    uint64_t promoted; /* experts copied to VRAM in the background, for later tokens */
     int32_t n_layers;
     uint64_t *layer_hits; /* [n_layers * 3] */
 } torsion_expert_stats;

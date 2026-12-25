@@ -367,6 +367,9 @@ torsion_status toy_expert_stats(torsion_engine *e, torsion_expert_stats *st) {
     st->hits[TORSION_TIER_FILE] = e->reads;
     st->bytes_in[TORSION_TIER_FILE] = e->read_bytes;
     st->stall_ms = 0.0;
+    st->cpu_ms = 0.0;
+    st->cpu_uses = 0;
+    st->promoted = 0;
     const int32_t have = static_cast<int32_t>(e->layer_tiers.size() / 3);
     const int32_t cap = st->layer_hits != nullptr ? st->n_layers : 0;
     for (int32_t i = 0; i < std::min(cap, have) * 3; ++i) st->layer_hits[i] = e->layer_tiers[static_cast<size_t>(i)];

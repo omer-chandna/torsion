@@ -97,6 +97,9 @@ struct RawExpertStats {
     hits: [u64; 3],
     bytes_in: [u64; 3],
     stall_ms: f64,
+    cpu_ms: f64,
+    cpu_uses: u64,
+    promoted: u64,
     n_layers: i32,
     layer_hits: *mut u64,
 }
@@ -306,10 +309,20 @@ pub enum TunableKind {
 /// (`TIER_VRAM`, `TIER_RAM`, `TIER_FILE`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ExpertStats {
+    /// Uses (one per column and chosen expert) by the tier the expert was found in, wherever it was
+    /// then computed.
     pub hits: [u64; 3],
+    /// Bytes copied from RAM to VRAM, and bytes read from the files.
     pub bytes_in: [u64; 3],
-    /// Time waiting for RAM->VRAM copies and file reads.
+    /// Time the GPU's compute stream stood still for experts: waiting for their copies, for the
+    /// host to find, read or schedule them, or for the CPU to compute them.
     pub stall_ms: f64,
+    /// Time the CPU spent computing experts, file reads excluded.
+    pub cpu_ms: f64,
+    /// Uses computed on the CPU, a part of the sum of `hits`.
+    pub cpu_uses: u64,
+    /// Experts copied to VRAM in the background, for later tokens.
+    pub promoted: u64,
     /// Hits per layer and tier.
     pub layer_hits: Vec<[u64; 3]>,
 }
@@ -1007,6 +1020,9 @@ impl Engine for NativeEngine {
             hits: [0; 3],
             bytes_in: [0; 3],
             stall_ms: 0.0,
+            cpu_ms: 0.0,
+            cpu_uses: 0,
+            promoted: 0,
             n_layers: 0,
             layer_hits: ptr::null_mut(),
         };
@@ -1026,6 +1042,9 @@ impl Engine for NativeEngine {
             hits: raw.hits,
             bytes_in: raw.bytes_in,
             stall_ms: raw.stall_ms,
+            cpu_ms: raw.cpu_ms,
+            cpu_uses: raw.cpu_uses,
+            promoted: raw.promoted,
             layer_hits: (0..have)
                 .map(|l| [flat[l * 3], flat[l * 3 + 1], flat[l * 3 + 2]])
                 .collect(),

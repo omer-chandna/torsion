@@ -206,7 +206,7 @@ pub fn run(args: Args) -> Result<()> {
             }
         };
         println!(
-            "experts: VRAM {:.1}% ({}), RAM {:.1}% ({}, {:.2} GB in), FILE {:.1}% ({}, {:.2} GB in), stall {:.1} ms",
+            "experts: VRAM {:.1}% ({}), RAM {:.1}% ({}, {:.2} GB in), FILE {:.1}% ({}, {:.2} GB in), stall {:.1} ms, CPU {} uses in {:.1} ms, {} promoted",
             pct(st.hits[0]),
             st.hits[0],
             pct(st.hits[1]),
@@ -216,6 +216,9 @@ pub fn run(args: Args) -> Result<()> {
             st.hits[2],
             st.bytes_in[2] as f64 / 1e9,
             st.stall_ms,
+            st.cpu_uses,
+            st.cpu_ms,
+            st.promoted,
         );
     }
     if let Some(path) = &args.output {
@@ -234,6 +237,9 @@ pub fn run(args: Args) -> Result<()> {
                 "hits": st.hits,
                 "bytes_in": st.bytes_in,
                 "stall_ms": round(st.stall_ms, 2),
+                "cpu_ms": round(st.cpu_ms, 2),
+                "cpu_uses": st.cpu_uses,
+                "promoted": st.promoted,
                 "layer_hits": st.layer_hits,
             });
         }

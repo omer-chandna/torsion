@@ -2386,6 +2386,9 @@ torsion_status q_expert_stats(torsion_engine* eng, torsion_expert_stats* st) {
         st->bytes_in[t] = e.bytes_in[t];
     }
     st->stall_ms = e.stall_ms;
+    st->cpu_ms = 0.0;
+    st->cpu_uses = 0;
+    st->promoted = 0;
     const int32_t cap = st->n_layers;
     st->n_layers = e.m.cfg.n_layers;
     if (st->layer_hits && cap > 0) {

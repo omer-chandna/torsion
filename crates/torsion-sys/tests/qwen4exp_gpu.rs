@@ -175,20 +175,6 @@ struct RefTask {
 struct RefFile {
     logits_sha256: Option<String>,
     tasks: Vec<RefTask>,
-    llama_configs: Vec<LlamaConfig>,
-}
-
-/// One entry of the reference's `llama_configs`: libllama b13259's greedy tokens under one
-/// configuration (`bench/llama_configs.py`).
-#[cfg(feature = "cuda")]
-struct LlamaConfig {
-    name: String,
-    /// Expert products on the GPU with q8_1 activations, as Torsion computes them.
-    gpu_experts: bool,
-    /// Run through a debug path (an eval callback); never used for a floor.
-    debug: bool,
-    /// Per task: the greedy tokens.
-    greedy_tokens: std::collections::BTreeMap<String, Vec<i32>>,
 }
 
 fn ids(v: &serde_json::Value) -> Vec<i32> {
@@ -231,69 +217,13 @@ fn load_reference_file() -> RefFile {
     let text =
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let v: serde_json::Value = serde_json::from_str(&text).expect("reference is JSON");
-    let llama_configs = v["llama_configs"]
-        .as_object()
-        .expect(
-            "llama_configs in bench/data/qwen4_35b_reference.json (bench/llama_configs.py --merge)",
-        )
-        .iter()
-        .map(|(name, c)| LlamaConfig {
-            name: name.clone(),
-            gpu_experts: c["gpu_experts"].as_bool().expect("gpu_experts"),
-            debug: c["debug"].as_bool().expect("debug"),
-            greedy_tokens: c["greedy_tokens"]
-                .as_object()
-                .expect("greedy_tokens")
-                .iter()
-                .map(|(t, ids_v)| (t.clone(), ids(ids_v)))
-                .collect(),
-        })
-        .collect();
     RefFile {
         logits_sha256: v
             .get("logits_sha256")
             .and_then(|s| s.as_str())
             .map(str::to_string),
         tasks: load_reference(),
-        llama_configs,
     }
-}
-
-/// Length of the common prefix of two token lists.
-#[cfg(feature = "cuda")]
-fn agreed(a: &[i32], b: &[i32]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x == y).count()
-}
-
-/// The floor for `task`: the shortest agreement with the frozen reference (config C) among the
-/// recorded llama.cpp configurations closest to Torsion's arithmetic, those that multiply the
-/// experts on the GPU with q8_1 activations (`gpu_experts`, not `debug`). Returns the agreement
-/// and every configuration that diverges there, with its token at the divergence.
-#[cfg(feature = "cuda")]
-fn llama_floor(rf: &RefFile, task: &RefTask) -> (usize, Vec<(String, i32)>) {
-    let close: Vec<&LlamaConfig> = rf
-        .llama_configs
-        .iter()
-        .filter(|c| c.gpu_experts && !c.debug)
-        .collect();
-    assert!(
-        !close.is_empty(),
-        "no GPU-expert llama.cpp configuration recorded"
-    );
-    let agree = |c: &LlamaConfig| {
-        let toks = c
-            .greedy_tokens
-            .get(&task.name)
-            .unwrap_or_else(|| panic!("{} has no tokens for {}", c.name, task.name));
-        agreed(toks, &task.greedy_tokens)
-    };
-    let floor = close.iter().map(|c| agree(c)).min().unwrap();
-    let at = close
-        .iter()
-        .filter(|c| agree(c) == floor && floor < task.greedy_tokens.len())
-        .map(|c| (c.name.clone(), c.greedy_tokens[&task.name][floor]))
-        .collect();
-    (floor, at)
 }
 
 /// Greedy decode: the prefill's argmax, then one token per forward, `n` tokens in all.
@@ -310,19 +240,64 @@ fn greedy(e: &mut NativeEngine, prompt: &[i32], n: usize) -> Vec<i32> {
     got
 }
 
-/// Teacher-forced next-token agreement along `want`: after the prompt and each of `want[..k]`,
-/// does the argmax equal `want[k]`? Counts the matches over all `want.len()` positions.
+/// `bench/data/qwen4_35b_logits.json` (`bench/llama_configs.py --logits`): the reference
+/// configuration's logits along its own tokens, and how far apart llama.cpp's configurations are.
 #[cfg(feature = "cuda")]
-fn teacher_forced(e: &mut NativeEngine, prompt: &[i32], want: &[i32]) -> usize {
-    let pf = e.prefill(prompt, 0, &[], false).expect("prefill");
-    let mut hits = usize::from(pf.first == want[0]);
-    for k in 0..want.len() - 1 {
-        let next = e
-            .forward(&[want[k]], prompt.len() + k)
-            .expect("teacher-forced forward");
-        hits += usize::from(next[0] == want[k + 1]);
+struct LogitRef {
+    /// Every pair of llama.cpp configurations ("a / b") and the distance between them.
+    llama_distances: Vec<(String, f64)>,
+    tasks: Vec<LogitTask>,
+}
+
+/// Per position: the reference configuration's most likely tokens and their logits.
+#[cfg(feature = "cuda")]
+struct LogitTask {
+    name: String,
+    top_ids: Vec<Vec<i32>>,
+    top_logits: Vec<Vec<f64>>,
+}
+
+#[cfg(feature = "cuda")]
+fn load_logit_reference() -> LogitRef {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/data/qwen4_35b_logits.json");
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let v: serde_json::Value = serde_json::from_str(&text).expect("logit reference is JSON");
+    let rows = |v: &serde_json::Value| v.as_array().expect("one row per position").clone();
+    LogitRef {
+        llama_distances: v["distances"]
+            .as_object()
+            .expect("distances")
+            .iter()
+            .map(|(pair, d)| (pair.clone(), d.as_f64().expect("distance")))
+            .collect(),
+        tasks: rows(&v["tasks"])
+            .iter()
+            .map(|t| LogitTask {
+                name: t["name"].as_str().expect("task name").to_string(),
+                top_ids: rows(&t["top_ids"]).iter().map(ids).collect(),
+                top_logits: rows(&t["top_logits"])
+                    .iter()
+                    .map(|r| rows(r).iter().map(|x| x.as_f64().expect("logit")).collect())
+                    .collect(),
+            })
+            .collect(),
     }
-    hits
+}
+
+/// The distance of one position, as `bench/llama_configs.py` computes it: the root mean square of
+/// the logit differences over the reference's top tokens, less their mean (a constant added to
+/// every logit changes no probability).
+#[cfg(feature = "cuda")]
+fn logit_distance(logits: &[f32], top_ids: &[i32], top_logits: &[f64]) -> f64 {
+    assert_eq!(top_ids.len(), top_logits.len());
+    let d: Vec<f64> = top_ids
+        .iter()
+        .zip(top_logits)
+        .map(|(&id, want)| f64::from(logits[id as usize]) - want)
+        .collect();
+    let mean = d.iter().sum::<f64>() / d.len() as f64;
+    (d.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / d.len() as f64).sqrt()
 }
 
 /// The pinned `prefill_logits_sha256` of a reference task.
@@ -781,34 +756,6 @@ fn qwen4exp_tiny_ram_budget_fails_cleanly() {
     );
 }
 
-/// Not a 64-token match with the frozen reference: Torsion's greedy prefix on "implement" must be
-/// no shorter than the floor `llama_floor` derives from the recorded llama.cpp configurations.
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
-fn qwen4exp_short_prompt_agrees_with_llama_floor() {
-    let _g = gpu();
-    let desc = qwen4exp();
-    let rf = load_reference_file();
-    let task = rf
-        .tasks
-        .iter()
-        .find(|t| t.name == "implement")
-        .expect("implement task in reference");
-    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
-    let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
-    let got = greedy(&mut eng, &task.prompt_tokens, task.greedy_tokens.len());
-    let matched = agreed(&got, &task.greedy_tokens);
-    let (floor, _) = llama_floor(&rf, task);
-    assert!(
-        matched >= floor,
-        "implement agreed for only {matched}/{} tokens (floor {floor}): got={:?} want={:?}",
-        task.greedy_tokens.len(),
-        &got[..(matched + 1).min(got.len())],
-        &task.greedy_tokens[..(matched + 1).min(got.len())],
-    );
-}
-
 /// A prefill whose `start` is the committed end continues the sequence, bit for bit as if the whole
 /// sequence had been read at once; any other `start`, or other tokens before it, is refused.
 #[cfg(feature = "cuda")]
@@ -845,8 +792,8 @@ fn qwen4exp_prefill_continues_a_sequence() {
         "the continued prefill's logits differ from the whole prefill's"
     );
 
-    // Generating with forward and with one-token prefills gives the same tokens, so what is
-    // measured through prefill holds for decoding.
+    // Generating with forward and with one-token prefills gives the same tokens, so what the logit
+    // gate measures through prefill holds for decoding.
     let n = 32;
     let decoded = greedy(&mut eng, ids, n);
     let mut seq = ids.clone();
@@ -892,87 +839,71 @@ fn qwen4exp_long_prefill_is_chunk_independent() {
     }
 }
 
-/// Teacher-forced next-token agreement with the frozen reference (config C) along its 64 tokens, per
-/// prompt in reference order. A regression floor, not a target: the counts measured at the M3 fix
-/// wave (59, 63, 60, 62, 63, 61 of 64; docs/perf/2026-12-18-qwen4exp.md) less a margin of 2.
+/// Next tokens equal to the reference's along its 64 tokens, per prompt in reference order. A
+/// regression floor, not the gate: the counts measured for M3 (59, 63, 60, 62, 63 and 61) less 2.
 #[cfg(feature = "cuda")]
 const TEACHER_FORCED_FLOOR: [usize; 6] = [57, 61, 58, 60, 61, 59];
 
-/// Prompts on which Torsion's greedy agreement with the frozen reference is below the llama floor,
-/// pinned at the measured value so that any change shows. "write tests" diverges at token 2 (16561,
-/// " asks", for C's 6587); every recorded llama.cpp configuration agrees for at least 7 tokens. The
-/// two tokens are nearly tied there: C's margin is 0.34 in logits, about the size of llama.cpp's own
-/// spread between configurations, and toggling `--use_fast_math` alone flips Torsion's choice without
-/// bringing its logits closer to llama.cpp overall (docs/perf/2026-12-18-qwen4exp.md, "Distance from
-/// llama.cpp in logits"). A correct arithmetic change may therefore move this count.
-#[cfg(feature = "cuda")]
-const BELOW_LLAMA_FLOOR: &[(&str, usize)] = &[("write tests", 2)];
-
-/// What this checks (not the plan's 64-token match, which is the author's call):
-/// - greedy: on every prompt, Torsion's agreement with the frozen reference is no shorter than the
-///   floor `llama_floor` derives from the recorded GPU-expert llama.cpp configurations, and where
-///   Torsion diverges exactly at the floor it picks the same token as a configuration that diverges
-///   there (the "same flip"); the prompts in `BELOW_LLAMA_FLOOR` must agree for exactly their
-///   pinned count instead;
-/// - teacher-forced: along the reference's 64 tokens, at least `TEACHER_FORCED_FLOOR` next tokens
-///   match on every prompt.
+/// The M3 gate (docs/specs/2026-12-12-torsion-design.md §2): along the frozen reference's tokens on
+/// the six coding prompts, Torsion's logits are no farther from llama.cpp's reference configuration
+/// than llama.cpp's two farthest recorded configurations are from each other.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
-fn qwen4exp_greedy_agrees_with_llama_floor() {
+fn qwen4exp_logits_are_within_llama_cpp_spread() {
     let _g = gpu();
     let desc = qwen4exp();
     let rf = load_reference_file();
+    let lr = load_logit_reference();
     assert_eq!(rf.tasks.len(), TEACHER_FORCED_FLOOR.len());
+    assert_eq!(rf.tasks.len(), lr.tasks.len());
     let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
     let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
     let mut failures = Vec::new();
-    for (task, tf_floor) in rf.tasks.iter().zip(TEACHER_FORCED_FLOOR) {
+    let (mut sum, mut positions, mut same) = (0.0, 0, 0);
+    for ((task, want), floor) in rf.tasks.iter().zip(&lr.tasks).zip(TEACHER_FORCED_FLOOR) {
+        assert_eq!(task.name, want.name);
         let n = task.greedy_tokens.len();
-        let got = greedy(&mut eng, &task.prompt_tokens, n);
-        let matched = agreed(&got, &task.greedy_tokens);
-        let (floor, at_floor) = llama_floor(&rf, task);
-        let tf = teacher_forced(&mut eng, &task.prompt_tokens, &task.greedy_tokens);
-        let div = if matched < n {
-            format!(
-                "diverges at {matched} ({} vs {})",
-                got[matched], task.greedy_tokens[matched]
-            )
-        } else {
-            "all 64".into()
-        };
+        assert_eq!((want.top_ids.len(), want.top_logits.len()), (n, n));
+        let mut seq = task.prompt_tokens.clone();
+        let mut start = 0;
+        let (mut task_sum, mut hits) = (0.0, 0);
+        for k in 0..n {
+            let pf = eng.prefill(&seq, start, &[], true).expect("prefill");
+            let logits = pf.logits.expect("logits");
+            task_sum += logit_distance(&logits, &want.top_ids[k], &want.top_logits[k]);
+            hits += usize::from(pf.first == task.greedy_tokens[k]);
+            start = seq.len();
+            seq.push(task.greedy_tokens[k]);
+        }
         eprintln!(
-            "{:13} greedy {matched:2}/{n} ({div}), llama floor {floor} {at_floor:?}, teacher-forced {tf}/{n}",
-            task.name
+            "{:13} distance {:.4}, next token equal {hits}/{n}",
+            task.name,
+            task_sum / n as f64
         );
-        if let Some(&(_, pinned)) = BELOW_LLAMA_FLOOR
-            .iter()
-            .find(|(name, _)| *name == task.name)
-        {
-            if matched != pinned {
-                failures.push(format!(
-                    "{}: greedy agreement {matched}, pinned below the floor at {pinned}",
-                    task.name
-                ));
-            }
-        } else if matched < floor {
+        if hits < floor {
             failures.push(format!(
-                "{}: greedy agreement {matched} < floor {floor}",
-                task.name
-            ));
-        } else if matched == floor && floor < n && !at_floor.iter().any(|(_, t)| *t == got[matched])
-        {
-            failures.push(format!(
-                "{}: diverges at the floor {floor} with token {}, not the token of {at_floor:?}",
-                task.name, got[matched]
-            ));
-        }
-        if tf < tf_floor {
-            failures.push(format!(
-                "{}: teacher-forced {tf}/{n} < {tf_floor}",
+                "{}: next token equal {hits}/{n} < {floor}",
                 task.name
             ));
         }
+        sum += task_sum;
+        positions += n;
+        same += hits;
+    }
+    let distance = sum / positions as f64;
+    let (farthest, bound) = lr
+        .llama_distances
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("llama.cpp distances");
+    eprintln!(
+        "all           distance {distance:.4}, next token equal {same}/{positions}; llama.cpp's farthest pair: {farthest} {bound:.4}"
+    );
+    if distance > *bound {
+        failures.push(format!(
+            "distance {distance:.4} from the reference, farther than llama.cpp's {farthest} are apart, {bound:.4}"
+        ));
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }

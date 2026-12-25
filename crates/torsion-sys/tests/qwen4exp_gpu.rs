@@ -11,12 +11,18 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+#[cfg(all(windows, feature = "cuda"))]
+use std::io::Read;
 #[cfg(feature = "cuda")]
 use std::path::PathBuf;
+#[cfg(all(windows, feature = "cuda"))]
+use std::process::ExitStatus;
 #[cfg(feature = "cuda")]
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 #[cfg(feature = "cuda")]
 use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(all(windows, feature = "cuda"))]
+use std::thread::JoinHandle;
 #[cfg(feature = "cuda")]
 use std::time::{Duration, Instant};
 
@@ -852,6 +858,39 @@ mod commit {
 #[cfg(all(windows, feature = "cuda"))]
 const COMMIT_ROOM: &str = "TORSION_TEST_COMMIT_ROOM_MIB";
 
+/// Runs `cmd` for at most `limit`, then kills it. Its status (`None`: killed) and what it printed.
+#[cfg(all(windows, feature = "cuda"))]
+fn run_for(cmd: &mut Command, limit: Duration) -> (Option<ExitStatus>, String) {
+    fn read(mut from: impl Read + Send + 'static) -> JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            from.read_to_end(&mut bytes).expect("read the child");
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+    }
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run the child");
+    // Read along, or a full pipe would stop the child.
+    let out = read(child.stdout.take().unwrap());
+    let err = read(child.stderr.take().unwrap());
+    let end = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for the child") {
+            break Some(status);
+        }
+        if Instant::now() >= end {
+            child.kill().expect("kill the child");
+            child.wait().expect("wait for the child");
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    (status, out.join().unwrap() + &err.join().unwrap())
+}
+
 /// The system refuses memory for a part of the RAM tier (a real limit on a child process): the tier
 /// leaves enough for what the engine and the CUDA driver need afterwards. The driver writes to a null
 /// pointer when it gets no memory for an event.
@@ -863,21 +902,20 @@ fn qwen4exp_survives_refused_host_memory() {
     // MiB beyond an engine without a RAM tier, for a tier of 2 GiB pinned and 2 GiB ordinary memory:
     // ordinary memory is refused, pinned memory is, and there is too little for any tier.
     for room in [2900, 1200, 100] {
-        let out = Command::new(std::env::current_exe().unwrap())
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
             .args([
                 "--ignored",
                 "--exact",
                 "--nocapture",
                 "commit_limited_child",
             ])
-            .env(COMMIT_ROOM, room.to_string())
-            .output()
-            .expect("run the child");
-        let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+            .env(COMMIT_ROOM, room.to_string());
+        // It takes well under a minute.
+        let (status, text) = run_for(&mut child, Duration::from_secs(300));
         assert!(
-            out.status.success() && text.contains("child done"),
-            "{room} MiB: {}\n{text}",
-            out.status
+            status.is_some_and(|s| s.success()) && text.contains("child done"),
+            "{room} MiB: {status:?} (None: killed after 300 s)\n{text}"
         );
     }
 }

@@ -285,7 +285,8 @@ Rules:
    stays in pinned RAM (one row per token is copied), as in qwen-coder-kernel.
 3. Remaining VRAM becomes the **expert cache**: fixed-size slots, initially filled with the most frequently used
    experts from the usage profile; managed at runtime (policy is a tunable: LFU with aging by default).
-4. Remaining RAM holds the next most-used experts (pinned, so copies are DMA). The rest stay on SSD.
+4. Remaining RAM holds the next most-used experts (pinned up to the OS's limit, so copies are DMA; ordinary memory
+   beyond it). The rest stay on SSD.
    **Tiers are exclusive** (my call): an expert cached in VRAM does not also occupy RAM. Promoting an expert to VRAM
    swaps the evicted one back into the freed RAM slot (a device→host copy, never an SSD write). On the author's
    machine this keeps all 20.7 GB of Q4 experts in VRAM + RAM once ~18 GB of RAM is free for them (about 15 GB was

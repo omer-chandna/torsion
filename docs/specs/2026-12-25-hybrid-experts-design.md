@@ -93,7 +93,16 @@ call then fails with `TORSION_ERR_DEVICE`.
 
 **RAM tier.** CPU compute needs no pinned memory, so Windows' pinning limit no longer bounds the tier. Pinned memory is
 used up to the cap (prompt reading copies from it), ordinary memory for the rest of the budget (available RAM less the
-2 GB margin). Ordinary memory reaches the GPU through the pinned staging ring.
+2 GB margin). `--ram-budget` bounds the sum. Ordinary memory reaches the GPU through the pinned staging ring: a wide pass
+copies an expert into the next slot of the ring once that slot's last copy is done, a background copy takes a slot no
+other one is reading and counts against the 8 it may use. The CPU computes from ordinary memory in place.
+
+Experts get pinned memory in the order expert 0 of every layer, expert 1 of every layer, and so on, so that every layer
+has the same share of it. The tier is allocated and filled in chunks of 256 MiB, after the engine's other buffers, and the
+available RAM is read again before each: a chunk takes only what leaves the margin (tunable `ram_margin_mib`, set from
+`memory.ram_safety_gb`). What finds no room, or is refused, starts in the file tier. That bounds what the engine takes
+while it loads; if other programs need more RAM later, Windows may page ordinary memory out, which costs time and no
+correctness. Ordinary memory is not locked.
 
 **File tier (M4).** Asynchronous direct reads. Reads for a layer's file-tier experts start when they are predicted, one or
 two layers ahead; a miss that was not predicted is read at once and computed on the CPU. The predictor applies the

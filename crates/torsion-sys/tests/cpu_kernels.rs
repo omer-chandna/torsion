@@ -2,6 +2,9 @@
 //! `native/core/ref/quant_ref.cpp`, which the GPU kernels equal bit for bit. Every instruction set
 //! this CPU has is checked; no GPU needed.
 
+use std::io::Write as _;
+use std::sync::Once;
+
 use torsion_sys::cpu::{Format, Isa, best_isa, gemv};
 use torsion_sys::engine::Status;
 
@@ -89,6 +92,20 @@ fn random_xd(rng: &mut Rng, k: usize) -> Vec<f32> {
         .collect()
 }
 
+/// The instruction sets to test: those this CPU has. Their names are printed past the test harness's
+/// capture, so that a green run says what it covered.
+fn isas() -> impl Iterator<Item = Isa> {
+    static PRINT: Once = Once::new();
+    PRINT.call_once(|| {
+        let (tested, missing): (Vec<Isa>, Vec<Isa>) =
+            ISAS.into_iter().partition(|&i| i <= best_isa());
+        let line = format!("cpu_kernels: tested {tested:?}, this CPU lacks {missing:?}\n");
+        // A closed stderr is no reason to fail.
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    });
+    ISAS.into_iter().filter(|&i| i <= best_isa())
+}
+
 /// Every instruction set of this CPU gives the reference's bits on every row.
 fn check(what: &str, format: Format, k: usize, w: &[u8], xq: &[i8], xd: &[f32]) {
     let run = |isa| gemv(isa, format, w, xq, xd, ROWS, k);
@@ -97,7 +114,7 @@ fn check(what: &str, format: Format, k: usize, w: &[u8], xq: &[i8], xd: &[f32]) 
         want.iter().all(|v| v.is_finite()),
         "{what}: bad test data, the reference is not finite"
     );
-    for isa in ISAS.into_iter().filter(|&i| i <= best_isa()) {
+    for isa in isas() {
         let got = run(isa).expect("a supported instruction set runs");
         let bad: Vec<usize> = (0..ROWS)
             .filter(|&r| got[r].to_bits() != want[r].to_bits())

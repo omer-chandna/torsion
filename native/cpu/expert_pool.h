@@ -33,7 +33,7 @@ public:
 
     // Wakes the workers. Until end they spin, so that run finds them ready.
     void begin();
-    // Sends the workers to sleep.
+    // Sends the workers to sleep. A second begin or an end without a begin changes nothing: the two do not nest.
     void end();
 
     // Computes n jobs, taking part in the work, and returns when all outputs are written. Outside begin and end the

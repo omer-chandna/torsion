@@ -821,13 +821,21 @@ fn pool_runs_in_a_row_keep_apart() {
     });
 }
 
+/// One `end` is enough after any number of `begin`s.
 #[test]
 fn pool_survives_1000_cycles() {
     within_limit("pool_survives_1000_cycles", || {
         let data = PoolData::new(23, 1);
         let mut pool = ExpertPool::new(4).expect("pool");
         for i in 0..1000 {
+            // An end without a begin and a second begin change nothing.
+            if i % 3 == 0 {
+                pool.end().expect("end without begin");
+            }
             pool.begin().expect("begin");
+            if i % 2 == 0 {
+                pool.begin().expect("second begin");
+            }
             data.check("cycle", &mut pool, &[i % 5]);
             pool.end().expect("end");
         }

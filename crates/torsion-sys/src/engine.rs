@@ -85,6 +85,7 @@ struct RawHostIo {
 struct RawPlacement {
     vram_expert_bytes: u64,
     ram_expert_bytes: u64,
+    ram_pageable_bytes: u64,
     expert_tier: *const u8,
     n_moe_layers: i32,
     n_experts: i32,
@@ -100,6 +101,8 @@ struct RawExpertStats {
     cpu_ms: f64,
     cpu_uses: u64,
     promoted: u64,
+    ram_pinned_bytes: u64,
+    ram_pageable_bytes: u64,
     n_layers: i32,
     layer_hits: *mut u64,
 }
@@ -323,8 +326,23 @@ pub struct ExpertStats {
     pub cpu_uses: u64,
     /// Experts copied to VRAM in the background, for later tokens.
     pub promoted: u64,
+    /// Pinned memory the RAM tier got, at most [`Placement::ram_expert_bytes`].
+    pub ram_pinned_bytes: u64,
+    /// Ordinary memory the RAM tier got, at most [`Placement::ram_pageable_bytes`].
+    pub ram_pageable_bytes: u64,
     /// Hits per layer and tier.
     pub layer_hits: Vec<[u64; 3]>,
+}
+
+impl ExpertStats {
+    /// One line about the RAM tier as allocated.
+    pub fn ram_tier(&self) -> String {
+        format!(
+            "RAM tier allocated: {} MiB pinned, {} MiB ordinary memory",
+            self.ram_pinned_bytes >> 20,
+            self.ram_pageable_bytes >> 20
+        )
+    }
 }
 
 /// A knob the engine exposes (`torsion_tunable`).
@@ -713,6 +731,7 @@ impl RawPlacementBacking {
         let raw = RawPlacement {
             vram_expert_bytes: p.vram_expert_bytes,
             ram_expert_bytes: p.ram_expert_bytes,
+            ram_pageable_bytes: p.ram_pageable_bytes,
             expert_tier: if tier.is_empty() {
                 ptr::null()
             } else {
@@ -1023,6 +1042,8 @@ impl Engine for NativeEngine {
             cpu_ms: 0.0,
             cpu_uses: 0,
             promoted: 0,
+            ram_pinned_bytes: 0,
+            ram_pageable_bytes: 0,
             n_layers: 0,
             layer_hits: ptr::null_mut(),
         };
@@ -1045,6 +1066,8 @@ impl Engine for NativeEngine {
             cpu_ms: raw.cpu_ms,
             cpu_uses: raw.cpu_uses,
             promoted: raw.promoted,
+            ram_pinned_bytes: raw.ram_pinned_bytes,
+            ram_pageable_bytes: raw.ram_pageable_bytes,
             layer_hits: (0..have)
                 .map(|l| [flat[l * 3], flat[l * 3 + 1], flat[l * 3 + 2]])
                 .collect(),

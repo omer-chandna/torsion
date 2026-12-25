@@ -111,11 +111,18 @@ typedef struct {
 enum { TORSION_TIER_VRAM = 0, TORSION_TIER_RAM = 1, TORSION_TIER_FILE = 2 };
 
 /* Where the experts of an engine live. Engines without experts ignore it.
+ * RAM tier: ram_expert_bytes is its pinned part only, ram_pageable_bytes its part in ordinary memory. Their sum bounds
+ * the tier; a host that leaves the second at 0 gets a tier of pinned memory alone. The experts that start in RAM must
+ * fit the sum. They take the pinned part first, in the order expert 0 of every layer, expert 1 of every layer, ..., and
+ * the ordinary part from the first one that no longer fits. The engine may allocate less, if RAM has become short since
+ * the placement was made or an allocation is refused: the last experts of that order then start in the file tier, and
+ * torsion_expert_stats tells the sizes allocated.
  * Lifetime: valid for the duration of vram_bytes() / create() only; an engine copies what it keeps.
  * (The Rust host keeps the backing arrays alive until the engine is destroyed anyway.) */
 typedef struct {
     uint64_t vram_expert_bytes; /* VRAM for the expert slot cache; 0 = engine without experts */
     uint64_t ram_expert_bytes;  /* pinned RAM the engine may allocate for the RAM tier */
+    uint64_t ram_pageable_bytes; /* ordinary RAM it may allocate for the RAM tier in addition */
     const uint8_t *expert_tier; /* [n_moe_layers * n_experts] starting tier (VRAM = preload), or NULL */
     int32_t n_moe_layers, n_experts;
     const char *const *files; /* UTF-8 paths of every shard, files[0] = the gguf passed to create */
@@ -135,6 +142,8 @@ typedef struct {
     double cpu_ms;     /* time the CPU spent computing experts, file reads excluded */
     uint64_t cpu_uses; /* uses computed on the CPU, a part of the sum of hits */
     uint64_t promoted; /* experts copied to VRAM in the background, for later tokens */
+    /* The RAM tier as allocated, at most what the placement allowed: pinned and ordinary memory. */
+    uint64_t ram_pinned_bytes, ram_pageable_bytes;
     int32_t n_layers;
     uint64_t *layer_hits; /* [n_layers * 3] */
 } torsion_expert_stats;

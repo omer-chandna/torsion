@@ -35,9 +35,11 @@ struct torsion_engine {
     // ABI v3 test hooks. Created with a placement and a host io, the engine reads 100 bytes at offset
     // 1120 (not sector aligned) of file 0 through io.read_at, and expert_stats reports: hits[0] = the
     // sum of those bytes, hits[1] = experts the placement starts in RAM, hits[2] = reads done,
-    // bytes_in[2] = bytes read, layer_hits = the placement's tier counts per layer.
+    // bytes_in[2] = bytes read, layer_hits = the placement's tier counts per layer, and the placement's
+    // two RAM sizes as allocated.
     bool has_io = false;
     uint64_t probe_sum = 0, reads = 0, read_bytes = 0, tier_ram = 0;
+    uint64_t ram_pinned = 0, ram_pageable = 0;
     std::vector<uint64_t> layer_tiers;  // [n_moe_layers * 3]
     int32_t max_seq_unused = 0;
 
@@ -109,6 +111,8 @@ torsion_status create_impl(bool greedy, int32_t max_seq, const torsion_placement
             e->has_io = true;
             e->reads = 1;
             e->read_bytes = sizeof probe;
+            e->ram_pinned = placement->ram_expert_bytes;
+            e->ram_pageable = placement->ram_pageable_bytes;
             if (placement->expert_tier != nullptr && placement->n_moe_layers > 0 && placement->n_experts > 0) {
                 e->layer_tiers.assign(static_cast<size_t>(placement->n_moe_layers) * 3, 0);
                 for (int32_t l = 0; l < placement->n_moe_layers; ++l)
@@ -370,6 +374,8 @@ torsion_status toy_expert_stats(torsion_engine *e, torsion_expert_stats *st) {
     st->cpu_ms = 0.0;
     st->cpu_uses = 0;
     st->promoted = 0;
+    st->ram_pinned_bytes = e->ram_pinned;
+    st->ram_pageable_bytes = e->ram_pageable;
     const int32_t have = static_cast<int32_t>(e->layer_tiers.size() / 3);
     const int32_t cap = st->layer_hits != nullptr ? st->n_layers : 0;
     for (int32_t i = 0; i < std::min(cap, have) * 3; ++i) st->layer_hits[i] = e->layer_tiers[static_cast<size_t>(i)];

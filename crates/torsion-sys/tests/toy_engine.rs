@@ -461,6 +461,7 @@ fn placement(path: &Path) -> Placement {
     let mut p = Placement::new(vec![path.to_path_buf()]);
     p.vram_expert_bytes = 1 << 20;
     p.ram_expert_bytes = 2 << 20;
+    p.ram_pageable_bytes = 3 << 20;
     p.n_moe_layers = 3;
     p.n_experts = 4;
     p.expert_tier = (0..12).map(|i| if i % 4 < i / 4 { 1 } else { 2 }).collect();
@@ -486,6 +487,11 @@ fn toy_reads_through_the_host_io_and_reports_the_placement() {
         stats.layer_hits,
         vec![[0, 0, 4], [0, 1, 3], [0, 2, 2]],
         "the tier bytes reach the engine"
+    );
+    assert_eq!(
+        (stats.ram_pinned_bytes, stats.ram_pageable_bytes),
+        (2 << 20, 3 << 20),
+        "the sizes of the RAM tier reach the engine and come back"
     );
     // The engine still decodes.
     assert!(e.prefill(&prompt(), 0, &[], false).is_ok());

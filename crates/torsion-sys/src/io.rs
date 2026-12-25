@@ -99,8 +99,11 @@ impl HostIo for ShardIo {
 pub struct Placement {
     /// VRAM for the expert slot cache; 0 for an engine without experts.
     pub vram_expert_bytes: u64,
-    /// Pinned RAM the engine may allocate for the RAM tier.
+    /// Pinned RAM the engine may allocate for the RAM tier. Not the whole tier: see
+    /// [`ram_pageable_bytes`](Self::ram_pageable_bytes).
     pub ram_expert_bytes: u64,
+    /// Ordinary RAM the engine may allocate for the RAM tier in addition.
+    pub ram_pageable_bytes: u64,
     /// `[n_moe_layers * n_experts]` starting tiers (`TIER_*`); empty = none given.
     pub expert_tier: Vec<u8>,
     pub n_moe_layers: usize,

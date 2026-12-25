@@ -1,3 +1,8 @@
+// The bits are defined operation by operation. An older MSVC contracts a * b + c into an FMA under /fp:precise.
+#if defined(_MSC_VER)
+#pragma fp_contract(off)
+#endif
+
 #include "quant_ref.h"
 
 #include <cfloat>

@@ -1,5 +1,10 @@
 // Picks the version of the expert kernels for this CPU, and the C entry points of torsion/cpu.h.
 
+// The bits are defined operation by operation. An older MSVC contracts a * b + c into an FMA under /fp:precise.
+#if defined(_MSC_VER)
+#pragma fp_contract(off)
+#endif
+
 #include <cstddef>
 #include <vector>
 

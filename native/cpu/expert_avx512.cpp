@@ -8,6 +8,11 @@
 // Everything here has internal linkage and tables are loaded from constants inside the functions: a vector constant at
 // namespace scope would be initialized with AVX-512 code at start-up, on any CPU.
 
+// The bits are defined operation by operation. An older MSVC contracts a * b + c into an FMA under /fp:precise.
+#if defined(_MSC_VER)
+#pragma fp_contract(off)
+#endif
+
 #include "cpu/expert_kernels.h"
 
 #include <immintrin.h>

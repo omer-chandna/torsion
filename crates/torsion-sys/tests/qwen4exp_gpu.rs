@@ -739,9 +739,10 @@ fn decode_trace(e: &mut NativeEngine, task: &RefTask) -> Trace {
     Trace { logits, argmax }
 }
 
-/// Where an expert is computed (`expert_compute`) and what is copied to VRAM meanwhile
-/// (`promote_max`) never change a bit. After each run the prompt is read again with copies still
-/// under way, and the engine is destroyed right after a decode step.
+/// Where an expert is computed (`expert_compute`), by how many threads (`cpu_threads`) and what is
+/// copied to VRAM meanwhile (`promote_max`) never change a bit. After each run the prompt is read
+/// again, and the engine is destroyed right after a decode step. Copies may still be under way both
+/// times; no statistic tells.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
@@ -753,9 +754,13 @@ fn qwen4exp_expert_compute_does_not_change_bits() {
     let pinned = pinned_sha("implement");
     let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
     let mut want: Option<Trace> = None;
-    for (mode, promote) in [(0, 16), (1, 0), (1, 16), (1, 256), (2, 16)] {
-        let what = format!("expert_compute {mode}, promote_max {promote}");
-        let set = [("expert_compute", mode), ("promote_max", promote)];
+    for (mode, promote, threads) in [(0, 16, 0), (1, 0, 1), (1, 16, 0), (1, 256, 3), (2, 16, 6)] {
+        let what = format!("expert_compute {mode}, promote_max {promote}, cpu_threads {threads}");
+        let set = [
+            ("expert_compute", mode),
+            ("promote_max", promote),
+            ("cpu_threads", threads),
+        ];
         let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
         let got = decode_trace(&mut eng, task);
         match &want {

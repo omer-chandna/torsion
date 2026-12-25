@@ -72,6 +72,11 @@ constexpr int kExpGroup = 16;           // fallback VRAM slots when placement->v
 constexpr int kFileStage = 16;          // pinned file-tier staging slots (ring)
 constexpr int kExpertComputeDefault = 1;
 constexpr int kPromoteMaxDefault = 16;
+// By how much more than its victim an expert of the RAM tier must have been used to be copied to VRAM by a hybrid pass.
+// The kernels that run beside a copy lose about 0.35 ms (RTX 4060, PCIe 3.0 x4), and the CPU computes such an expert in
+// 0.04 ms, so only a lasting user pays. An expert of the file tier costs 0.8 ms to read: one more use than its victim
+// is enough.
+constexpr uint32_t kRamPromoteMargin = 4;
 constexpr int kCpuThreadsDefault = 4;   // more do not help: they share the RAM's bandwidth
 // Layers whose kernels may be queued beyond the one the host serves. A launch blocks once about 1,020 commands are
 // queued (measured on Windows), and a wait at the head of a full queue would then wait for a host that cannot answer.
@@ -2109,9 +2114,10 @@ struct Missed {
     int stage;
 };
 
-// Starts background copies of a layer's missed experts, the most used first, each to the slot of an expert used less.
-// Nothing on the GPU reads such a slot: the kernels of earlier layers are done, this layer does not use it (it was not
-// used since tick `layer_tick`), and later layers get their pointers from the cache as it is when they are served.
+// Starts background copies of a layer's missed experts to slots of experts used less: those of the file tier first,
+// then the most used. Nothing on the GPU reads such a slot: the kernels of earlier layers are done, this layer does not
+// use it (it was not used since tick `layer_tick`), and later layers get their pointers from the cache as it is when
+// they are served.
 ak_status promote(Q4Engine& e, HybridPass& hp, int layer, uint64_t layer_tick, std::vector<Missed>& missed) {
     ExpertManager& ex = e.ex;
     TRY(finish_promotions(ex, false));
@@ -2119,33 +2125,35 @@ ak_status promote(Q4Engine& e, HybridPass& hp, int layer, uint64_t layer_tick, s
     const int NL = e.m.cfg.n_layers;
     const int budget = (e.hy.promote_max * (layer + 1) + NL - 1) / NL;
     if (hp.promoted >= budget || missed.empty()) return AK_OK;
+    auto uses = [&](const Missed& m) { return ex.freq[ExpertManager::key(layer, m.x)]; };
+    auto in_ram = [&](const Missed& m) { return ex.ram_ptr[ExpertManager::key(layer, m.x)] != nullptr; };
     std::stable_sort(missed.begin(), missed.end(), [&](const Missed& a, const Missed& b) {
-        return ex.freq[ExpertManager::key(layer, a.x)] > ex.freq[ExpertManager::key(layer, b.x)];
+        return in_ram(a) != in_ram(b) ? in_ram(b) : uses(a) > uses(b);
     });
     // A copy holds on to its staging slot. Leave enough of them for the next reads, which may not wait for a copy.
     int stages = kFileStage - kNUsed;
     for (const bool busy : ex.stage_busy) stages -= busy ? 1 : 0;
     const uint64_t eb = layer_expert_bytes(e.m.layers[layer]);
     const int before = hp.promoted;
+    int victim = ex.coldest_slot(layer_tick);
     for (const Missed& m : missed) {
-        if (hp.promoted >= budget || ex.promotions.size() >= static_cast<size_t>(e.hy.promote_max)) break;
+        if (victim < 0 || hp.promoted >= budget) break;
+        if (ex.promotions.size() >= static_cast<size_t>(e.hy.promote_max)) break;
         const size_t key = ExpertManager::key(layer, m.x);
         if (ex.slot_of[key] >= 0) continue;  // its copy is still under way
         const uint8_t* src = ex.ram_ptr[key];
         if (!src && (m.stage < 0 || stages <= 0)) continue;
-        const int sl = ex.coldest_slot(layer_tick);
-        if (sl < 0) break;
-        if (ex.owner_layer[sl] >= 0 &&
-            ex.freq[ExpertManager::key(ex.owner_layer[sl], ex.owner_exp[sl])] >= ex.freq[key]) {
-            break;  // nor does any later one beat it
+        if (ex.owner_layer[victim] >= 0) {
+            const uint32_t owner = ex.freq[ExpertManager::key(ex.owner_layer[victim], ex.owner_exp[victim])];
+            if (ex.freq[key] <= owner + (src ? kRamPromoteMargin : 0)) continue;
         }
-        ex.empty_slot(sl);
-        uint8_t* dst = ex.vram_blob + static_cast<uint64_t>(sl) * ex.slot_stride;
+        ex.empty_slot(victim);
+        uint8_t* dst = ex.vram_blob + static_cast<uint64_t>(victim) * ex.slot_stride;
         TRY(ck(cudaMemcpyAsync(dst, src ? src : ex.h_fstage[m.stage], eb, cudaMemcpyHostToDevice, e.copy_stream)));
-        TRY(ck(cudaEventRecord(ex.ev_slot_ready[sl], e.copy_stream)));
-        ex.fill_slot(sl, layer, m.x);
-        ex.slot_copying[sl] = 1;
-        ex.promotions.push_back({sl, src ? -1 : m.stage});
+        TRY(ck(cudaEventRecord(ex.ev_slot_ready[victim], e.copy_stream)));
+        ex.fill_slot(victim, layer, m.x);
+        ex.slot_copying[victim] = 1;
+        ex.promotions.push_back({victim, src ? -1 : m.stage});
         if (src) {
             e.bytes_in[TORSION_TIER_RAM] += eb;
         } else {
@@ -2154,6 +2162,7 @@ ak_status promote(Q4Engine& e, HybridPass& hp, int layer, uint64_t layer_tick, s
         }
         ++hp.promoted;
         ++e.hy.promoted;
+        victim = ex.coldest_slot(layer_tick);
     }
     return hp.promoted > before ? flush(e.copy_stream) : AK_OK;
 }
@@ -2421,7 +2430,7 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out) {
         k_hc_post<<<dim3(kDH / 256, T), 256, 0, s>>>(b.R, b.blk, b.inj);
         TRY(hc_mix(e, b.R, L.hc_ffn_norm, L.hc_ffn_di, L.hc_ffn_up, false, T));
         if (hybrid) {
-            TRY(serve(e, hp, kMaxLead));
+            TRY(serve(e, hp, kMaxLead));  // here too, so that a posted layer does not wait for a whole one's launches
             TRY(launch_moe_hybrid(e, L, hp, l));
         } else {
             TRY(moe_block(e, L, l, T));

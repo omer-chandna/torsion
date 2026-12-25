@@ -4,22 +4,48 @@
 use std::cell::RefCell;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use torsion_stream::{AlignedBuf, DirectFile};
+use torsion_stream::{AlignedBuf, DirectFile, ReadQueue};
+pub use torsion_stream::{Completion, Request};
 
 /// The tiers an expert can start in (`TORSION_TIER_*`).
 pub const TIER_VRAM: u8 = 0;
 pub const TIER_RAM: u8 = 1;
 pub const TIER_FILE: u8 = 2;
 
-/// Synchronous reads of the model's shard files, for engines that leave data in the files.
-/// Implementations are called from any engine thread, possibly several at once.
+/// Reads of the model's shard files, for engines that leave data in the files: one at a time
+/// (`read_at`) or through a queue (the rest). Implementations are called from any engine thread,
+/// possibly several at once.
+///
+/// The queue of an instance serves one engine at a time: whoever polls gets the completions of all
+/// requests, and `cancel` ends them all.
 pub trait HostIo: Send + Sync {
     /// Fills `dst` with the bytes at `offset` of shard `file` (0 = the first shard). Any offset and
     /// length; a range that reaches past the end of the file is an error
     /// ([`io::ErrorKind::UnexpectedEof`]), never a partial fill.
     fn read_at(&self, file: i32, offset: u64, dst: &mut [u8]) -> io::Result<()>;
+
+    /// Accepts a read as [`ReadQueue::submit`] does: without waiting for I/O, and for exactly one
+    /// completion.
+    ///
+    /// # Safety
+    ///
+    /// As for [`ReadQueue::submit`]: `r.dst` is valid for writes of `r.len` bytes and used by nobody
+    /// else until `poll` has returned the completion or a later `cancel` has returned.
+    unsafe fn submit(&self, r: Request) -> io::Result<()>;
+
+    /// Appends up to `max` completions to `out` and returns how many, as [`ReadQueue::poll`] does.
+    fn poll(&self, out: &mut Vec<Completion>, max: usize, wait: Duration) -> usize;
+
+    /// Ends every request, as [`ReadQueue::cancel`] does: once it returns, nothing writes to a `dst`
+    /// any more. If it panics the process is aborted, because the engine is about to free them.
+    fn cancel(&self);
 }
+
+/// Reads [`ShardIo`]'s queue keeps in flight. An NVMe drive answers random 4 KiB reads hardly faster
+/// with more.
+const QUEUE_DEPTH: usize = 32;
 
 /// Largest piece read through one bounce buffer; longer reads go piece by piece.
 const PIECE: usize = 4 << 20;
@@ -29,9 +55,11 @@ thread_local! {
     static SCRATCH: RefCell<Option<AlignedBuf>> = const { RefCell::new(None) };
 }
 
-/// [`HostIo`] over one [`DirectFile`] per shard (direct I/O through an aligned bounce buffer).
+/// [`HostIo`] over one [`DirectFile`] per shard (direct I/O through an aligned bounce buffer) and a
+/// [`ReadQueue`] over the same shards.
 pub struct ShardIo {
     files: Vec<DirectFile>,
+    queue: ReadQueue,
 }
 
 impl ShardIo {
@@ -44,7 +72,8 @@ impl ShardIo {
                     .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", p.display())))
             })
             .collect::<io::Result<Vec<_>>>()?;
-        Ok(Self { files })
+        let queue = ReadQueue::new(paths, QUEUE_DEPTH)?;
+        Ok(Self { files, queue })
     }
 
     pub fn n_files(&self) -> usize {
@@ -91,6 +120,19 @@ impl HostIo for ShardIo {
             }
             Ok(())
         })
+    }
+
+    unsafe fn submit(&self, r: Request) -> io::Result<()> {
+        // SAFETY: the caller keeps the same contract.
+        unsafe { self.queue.submit(r) }
+    }
+
+    fn poll(&self, out: &mut Vec<Completion>, max: usize, wait: Duration) -> usize {
+        self.queue.poll(out, max, wait)
+    }
+
+    fn cancel(&self) {
+        self.queue.cancel();
     }
 }
 

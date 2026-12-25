@@ -12,10 +12,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use libloading::Library;
 
-use crate::io::{HostIo, Placement};
+use crate::io::{HostIo, Placement, Request};
 
 /// Most columns in one round (`target[16]` / `draft[16]`).
 pub const MAX_ROUND_COLS: usize = 16;
@@ -79,6 +80,15 @@ struct RawRoundOut {
 struct RawHostIo {
     ctx: *mut c_void,
     read_at: unsafe extern "C" fn(*mut c_void, i32, u64, u64, *mut c_void) -> RawStatus,
+    submit: unsafe extern "C" fn(*mut c_void, i32, u64, u64, *mut c_void, u64) -> RawStatus,
+    poll: unsafe extern "C" fn(*mut c_void, i32, *mut RawReadDone, i32, *mut i32) -> RawStatus,
+    cancel: unsafe extern "C" fn(*mut c_void),
+}
+
+#[repr(C)]
+struct RawReadDone {
+    tag: u64,
+    status: RawStatus,
 }
 
 #[repr(C)]
@@ -582,7 +592,8 @@ impl EngineDesc {
 
     /// [`EngineDesc::create`] for engines with experts: `placement` says how much VRAM and RAM the
     /// experts get and where each starts, `io` reads what stays in the files. The engine keeps `io`
-    /// (and the placement's backing arrays) alive until it is dropped.
+    /// (and the placement's backing arrays) alive until it is dropped. Do not give an `io` to two
+    /// engines that live at the same time: they would take each other's completions.
     pub fn create_with(
         &self,
         gguf: &Path,
@@ -599,6 +610,9 @@ impl EngineDesc {
         let raw_io = io_ctx.as_ref().map(|c| RawHostIo {
             ctx: c.as_ptr(),
             read_at: read_at_trampoline,
+            submit: submit_trampoline,
+            poll: poll_trampoline,
+            cancel: cancel_trampoline,
         });
         let mut raw: *mut RawEngine = ptr::null_mut();
         let mut info = RawModelInfo::default();
@@ -700,13 +714,105 @@ unsafe extern "C" fn read_at_trampoline(
                 std::slice::from_raw_parts_mut(dst.cast::<u8>(), len),
             )
         };
-        match ctx.io.read_at(file, offset, dst) {
-            Ok(()) => 0,
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => 1,
-            Err(_) => 4,
-        }
+        read_status(&ctx.io.read_at(file, offset, dst))
     };
     catch_unwind(AssertUnwindSafe(run)).unwrap_or(4)
+}
+
+/// The `torsion_status` of a read.
+fn read_status(r: &std::io::Result<()>) -> RawStatus {
+    match r {
+        Ok(()) => 0,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => 1,
+        Err(_) => 4,
+    }
+}
+
+/// `torsion_host_io.submit`. A panic is a refusal with `TORSION_ERR_IO`.
+unsafe extern "C" fn submit_trampoline(
+    ctx: *mut c_void,
+    file: i32,
+    offset: u64,
+    len: u64,
+    dst: *mut c_void,
+    tag: u64,
+) -> RawStatus {
+    let run = || -> RawStatus {
+        if ctx.is_null() || (dst.is_null() && len != 0) {
+            return 1;
+        }
+        let (Ok(file), Ok(len)) = (usize::try_from(file), usize::try_from(len)) else {
+            return 1;
+        };
+        // No object is larger than an isize.
+        if len > isize::MAX as usize {
+            return 1;
+        }
+        let request = Request {
+            file,
+            offset,
+            len,
+            dst: dst.cast(),
+            tag,
+        };
+        // SAFETY: `ctx` as in `read_at_trampoline`; the engine leaves `dst` alone for as long as
+        // `HostIo::submit` asks, by the `submit` contract in `engine.h`.
+        read_status(&unsafe { (*ctx.cast::<IoCtx>()).io.submit(request) })
+    };
+    catch_unwind(AssertUnwindSafe(run)).unwrap_or(4)
+}
+
+/// `torsion_host_io.poll`. A panic is a `TORSION_ERR_IO`.
+unsafe extern "C" fn poll_trampoline(
+    ctx: *mut c_void,
+    wait_ms: i32,
+    done: *mut RawReadDone,
+    cap: i32,
+    n: *mut i32,
+) -> RawStatus {
+    if n.is_null() {
+        return 1;
+    }
+    // SAFETY: `n` is a valid out-parameter by the `poll` contract.
+    unsafe { *n = 0 };
+    let run = || -> RawStatus {
+        let (Ok(max), Ok(wait_ms)) = (usize::try_from(cap), u64::try_from(wait_ms)) else {
+            return 1;
+        };
+        if ctx.is_null() || (done.is_null() && max != 0) {
+            return 1;
+        }
+        let mut out = Vec::new();
+        // SAFETY: `ctx` as in `read_at_trampoline`.
+        let io = unsafe { &(*ctx.cast::<IoCtx>()).io };
+        io.poll(&mut out, max, Duration::from_millis(wait_ms));
+        assert!(out.len() <= max, "the host returned too many completions");
+        for (i, c) in out.iter().enumerate() {
+            let raw = RawReadDone {
+                tag: c.tag,
+                status: read_status(&c.result),
+            };
+            // SAFETY: `done` has room for `cap` entries by the `poll` contract, and `i < cap`.
+            unsafe { done.add(i).write(raw) };
+        }
+        // SAFETY: as above. The length is at most `cap`.
+        unsafe { *n = out.len() as i32 };
+        0
+    };
+    catch_unwind(AssertUnwindSafe(run)).unwrap_or(4)
+}
+
+/// `torsion_host_io.cancel`. A panic aborts the process: the engine takes the return as the promise
+/// that its buffers are no longer written to.
+unsafe extern "C" fn cancel_trampoline(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` as in `read_at_trampoline`.
+    let io = unsafe { &(*ctx.cast::<IoCtx>()).io };
+    if catch_unwind(AssertUnwindSafe(|| io.cancel())).is_err() {
+        std::process::abort();
+    }
 }
 
 /// A placement in C layout plus the arrays it points into.
@@ -1072,5 +1178,62 @@ impl Engine for NativeEngine {
                 .map(|l| [flat[l * 3], flat[l * 3 + 1], flat[l * 3 + 2]])
                 .collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::ShardIo;
+
+    /// What an engine must never do comes back as `TORSION_ERR_INVALID`, and nothing is accepted.
+    #[test]
+    fn the_queue_refuses_bad_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.bin");
+        std::fs::write(&path, [7u8; 100]).unwrap();
+        let ctx = IoCtxOwner::new(Arc::new(ShardIo::open(&[path]).unwrap()));
+        let ctx = ctx.as_ptr();
+        let mut buf = [0u8; 10];
+        let dst: *mut c_void = buf.as_mut_ptr().cast();
+        let mut done = [const { RawReadDone { tag: 0, status: 0 } }; 2];
+        let done = done.as_mut_ptr();
+        let mut n = 5;
+        // SAFETY: `ctx` lives to the end of the test, `buf` and `done` have the sizes given, and
+        // every accepted request is polled.
+        unsafe {
+            for (ctx, file, len, dst) in [
+                (ptr::null_mut(), 0, 10, dst),
+                (ctx, -1, 10, dst),
+                (ctx, 1, 10, dst),
+                (ctx, 0, 10, ptr::null_mut()),
+                (ctx, 0, u64::MAX, dst),
+            ] {
+                assert_eq!(submit_trampoline(ctx, file, 0, len, dst, 1), 1);
+            }
+            assert_eq!(poll_trampoline(ctx, 60_000, done, 2, &mut n), 0);
+            assert_eq!(n, 0);
+            for (ctx, wait, done, cap) in [
+                (ptr::null_mut(), 0, done, 2),
+                (ctx, -1, done, 2),
+                (ctx, 0, done, -1),
+                (ctx, 0, ptr::null_mut(), 2),
+            ] {
+                n = 5;
+                assert_eq!(poll_trampoline(ctx, wait, done, cap, &mut n), 1);
+                assert_eq!(n, 0);
+            }
+            assert_eq!(poll_trampoline(ctx, 0, done, 2, ptr::null_mut()), 1);
+            cancel_trampoline(ptr::null_mut());
+
+            // More completions than room for them: the rest comes with the next poll.
+            for tag in 0..3 {
+                assert_eq!(submit_trampoline(ctx, 0, 95, 10, dst, tag), 0);
+            }
+            assert_eq!(poll_trampoline(ctx, 60_000, done, 2, &mut n), 0);
+            assert_eq!((n, (*done).status), (2, 4), "past the end");
+            assert_eq!(poll_trampoline(ctx, 60_000, done, 2, &mut n), 0);
+            assert_eq!((n, (*done).tag), (1, 2));
+        }
     }
 }

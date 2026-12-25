@@ -2,14 +2,15 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use torsion_sys::engine::{
     Engine, EngineDesc, EngineError, NativeEngine, RoundIn, RoundKind, Snap, Status,
     builtin_engines,
 };
-use torsion_sys::{HostIo, Placement, ShardIo};
+use torsion_sys::{Completion, HostIo, Placement, Request, ShardIo};
 
 const VOCAB: i32 = 64;
 
@@ -519,6 +520,13 @@ fn host_io_failures_and_panics_are_errors() {
             }
             Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short"))
         }
+        unsafe fn submit(&self, _: Request) -> io::Result<()> {
+            unreachable!("create does not get this far")
+        }
+        fn poll(&self, _: &mut Vec<Completion>, _: usize, _: Duration) -> usize {
+            0
+        }
+        fn cancel(&self) {}
     }
     let dir = tempfile::tempdir().unwrap();
     let (path, _) = test_file(dir.path(), "m.bin", 100);
@@ -576,6 +584,351 @@ fn shard_io_reads_any_range_concurrently() {
     for h in handles {
         h.join().unwrap();
     }
+}
+
+/// `read_at` and the queue of a `ShardIo` work at the same time.
+#[test]
+fn shard_io_reads_both_ways_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, data) = test_file(dir.path(), "m.bin", 3 << 20);
+    let io = ShardIo::open(&[path]).unwrap();
+    const N: usize = 400;
+    let at = |i: usize| i * 7001 + 1;
+    let mut rows = vec![0u8; N * 136];
+    let dst = rows.as_mut_ptr();
+    for i in 0..N {
+        let r = Request {
+            file: 0,
+            offset: at(i) as u64,
+            len: 136,
+            // SAFETY: row `i` of `rows`.
+            dst: unsafe { dst.add(i * 136) },
+            tag: i as u64,
+        };
+        // SAFETY: `rows` is left alone until every completion is in.
+        unsafe { io.submit(r) }.unwrap();
+        let mut buf = [0u8; 5000];
+        io.read_at(0, at(i) as u64 + 9, &mut buf).unwrap();
+        assert_eq!(buf[..], data[at(i) + 9..][..5000]);
+    }
+    let mut done = Vec::new();
+    while io.poll(&mut done, N, Duration::from_secs(20)) > 0 {}
+    assert_eq!(done.len(), N);
+    assert!(done.iter().all(|c| c.result.is_ok()));
+    for (i, row) in rows.chunks(136).enumerate() {
+        assert_eq!(row, &data[at(i)..][..136], "row {i}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The read queue across the C boundary: with a host io, a toy pass reads 10 bytes per token at offset
+// 97 * token + 1 of file 0 through `submit` and `poll`, and leaves the read for the token it chose
+// under way. `expert_stats` reports the sum of the bytes in `bytes_in[0]` and the reads taken in
+// `bytes_in[1]`.
+
+/// What goes wrong with a [`FaultyIo`].
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Fault {
+    None,
+    /// The request is one past the end of the file, so the queue fails it.
+    Read,
+    /// `submit` refuses the request.
+    Refuse,
+    /// `submit` panics.
+    PanicInSubmit,
+    /// `poll` panics.
+    PanicInPoll,
+    /// The completion does not come until `cancel`.
+    Stuck,
+}
+
+/// A [`ShardIo`] whose queue does something wrong with the request that comes after `countdown`
+/// others.
+struct FaultyIo {
+    inner: ShardIo,
+    state: Mutex<FaultyState>,
+}
+
+struct FaultyState {
+    fault: Fault,
+    countdown: usize,
+    accepted: usize,
+    reported: usize,
+    cancels: usize,
+    /// A request `submit` has kept to itself.
+    stuck: Option<Request>,
+}
+
+impl FaultyIo {
+    fn open(p: &Placement) -> Arc<Self> {
+        Arc::new(Self {
+            inner: ShardIo::open(&p.files).unwrap(),
+            state: Mutex::new(FaultyState {
+                fault: Fault::None,
+                countdown: 0,
+                accepted: 0,
+                reported: 0,
+                cancels: 0,
+                stuck: None,
+            }),
+        })
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, FaultyState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn arm(&self, fault: Fault, countdown: usize) {
+        let mut st = self.state();
+        st.fault = fault;
+        st.countdown = countdown;
+    }
+
+    /// Requests whose completion the engine has not taken.
+    fn outstanding(&self) -> usize {
+        let st = self.state();
+        st.accepted - st.reported
+    }
+}
+
+impl HostIo for FaultyIo {
+    fn read_at(&self, file: i32, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        self.inner.read_at(file, offset, dst)
+    }
+
+    unsafe fn submit(&self, mut r: Request) -> io::Result<()> {
+        let mut st = self.state();
+        if st.fault != Fault::None && st.fault != Fault::PanicInPoll {
+            if st.countdown == 0 {
+                match std::mem::replace(&mut st.fault, Fault::None) {
+                    Fault::Read => r.offset = 1 << 40,
+                    Fault::Refuse => return Err(io::Error::other("refused")),
+                    Fault::PanicInSubmit => panic!("submit panics"),
+                    Fault::Stuck => {
+                        st.stuck = Some(r);
+                        st.accepted += 1;
+                        return Ok(());
+                    }
+                    Fault::None | Fault::PanicInPoll => unreachable!(),
+                }
+            } else {
+                st.countdown -= 1;
+            }
+        }
+        // SAFETY: the caller keeps the same contract.
+        unsafe { self.inner.submit(r) }?;
+        st.accepted += 1;
+        Ok(())
+    }
+
+    fn poll(&self, out: &mut Vec<Completion>, max: usize, wait: Duration) -> usize {
+        {
+            let mut st = self.state();
+            if st.fault == Fault::PanicInPoll {
+                st.fault = Fault::None;
+                panic!("poll panics");
+            }
+        }
+        let n = self.inner.poll(out, max, wait);
+        let mut st = self.state();
+        if n == 0 && st.stuck.is_some() {
+            drop(st);
+            std::thread::sleep(wait);
+            return 0;
+        }
+        st.reported += n;
+        n
+    }
+
+    fn cancel(&self) {
+        let mut st = self.state();
+        st.cancels += 1;
+        if let Some(r) = st.stuck.take() {
+            // The last moment at which a host may write: if the engine has freed the buffer, this
+            // is a write to freed memory.
+            // SAFETY: `dst` is ours until this returns.
+            unsafe { r.dst.write_bytes(0xff, r.len) };
+            st.accepted -= 1;
+        }
+        drop(st);
+        self.inner.cancel();
+    }
+}
+
+/// The sum of the bytes a toy pass reads for these tokens.
+fn read_sum(data: &[u8], tokens: &[i32]) -> u64 {
+    tokens
+        .iter()
+        .flat_map(|t| &data[*t as usize * 97 + 1..][..10])
+        .map(|b| u64::from(*b))
+        .sum()
+}
+
+#[test]
+fn toy_reads_ahead_through_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, data) = test_file(dir.path(), "m.bin", 20_000);
+    let p = placement(&path);
+    let io = FaultyIo::open(&p);
+    let mut e = toy_desc()
+        .create_with(&path, 256, &[], Some(&p), Some(io.clone()))
+        .unwrap();
+    let mut tokens = prompt();
+    let mut next = e.prefill(&tokens, 0, &[], false).unwrap().first;
+    assert_eq!(io.outstanding(), 1, "the read for the chosen token");
+    for _ in 0..20 {
+        tokens.push(next);
+        next = e.forward(&[next], tokens.len() - 1).unwrap()[0];
+        // The read of the last pass was taken by this one.
+        let st = e.expert_stats().unwrap();
+        assert_eq!(st.bytes_in[0], read_sum(&data, &tokens));
+        assert_eq!(st.bytes_in[1], tokens.len() as u64);
+        assert_eq!(io.outstanding(), 1);
+    }
+    // More than the queue runs at once.
+    let long: Vec<i32> = (0..256).map(|i| i % VOCAB).collect();
+    let before = e.expert_stats().unwrap().bytes_in;
+    e.prefill(&long, 0, &[], false).unwrap();
+    let after = e.expert_stats().unwrap().bytes_in;
+    assert_eq!(after[0] - before[0], read_sum(&data, &long));
+    assert_eq!(after[1] - before[1], 256);
+}
+
+/// Whatever goes wrong with a read: the call fails with `Status::Io` in time, no request is left, and
+/// the engine goes on.
+#[test]
+fn a_failed_read_ends_the_call_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, data) = test_file(dir.path(), "m.bin", 20_000);
+    let p = placement(&path);
+    let io = FaultyIo::open(&p);
+    let mut e = toy_desc()
+        .create_with(&path, 256, &[], Some(&p), Some(io.clone()))
+        .unwrap();
+    let tokens = prompt();
+    let want = e.prefill(&tokens, 0, &[], false).unwrap().first;
+    for fault in [
+        Fault::Read,
+        Fault::Refuse,
+        Fault::PanicInSubmit,
+        Fault::PanicInPoll,
+        Fault::Stuck,
+    ] {
+        for countdown in [0, 5] {
+            io.arm(fault, countdown);
+            let t0 = Instant::now();
+            // The first token's read is under way already, the others follow.
+            let err = e
+                .forward(&[want, 1, 2, 3, 4, 5, 6, 7], tokens.len())
+                .unwrap_err();
+            let what = format!("{fault:?} after {countdown}");
+            assert_eq!(err.status, Status::Io, "{what}: {err}");
+            assert!(err.message.contains("read"), "{what}: {err}");
+            assert!(t0.elapsed() < Duration::from_secs(10), "{what}");
+            // After a panic in `poll` the engine cannot know what it missed, but it has cancelled.
+            assert_eq!(io.outstanding(), 0, "{what}");
+            assert!(std::mem::take(&mut io.state().cancels) > 0, "{what}");
+
+            let before = e.expert_stats().unwrap().bytes_in[0];
+            let got = e.prefill(&tokens, 0, &[], false).expect("the next prefill");
+            assert_eq!(got.first, want, "{what}");
+            let sum = e.expert_stats().unwrap().bytes_in[0] - before;
+            assert_eq!(sum, read_sum(&data, &tokens), "{what}");
+        }
+    }
+}
+
+/// If `poll` fails right after `cancel`, completions of the cancelled requests may turn up later, so
+/// the engine does not use the queue again.
+#[test]
+fn a_queue_in_doubt_is_not_used_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, _) = test_file(dir.path(), "m.bin", 20_000);
+    let p = placement(&path);
+    let io = FaultyIo::open(&p);
+    let mut e = toy_desc()
+        .create_with(&path, 256, &[], Some(&p), Some(io.clone()))
+        .unwrap();
+    e.prefill(&prompt(), 0, &[], false).unwrap();
+    // The next prefill has no use for the read left under way and cancels it.
+    io.arm(Fault::PanicInPoll, 0);
+    for _ in 0..2 {
+        let err = e.prefill(&prompt(), 0, &[], false).unwrap_err();
+        assert_eq!(err.status, Status::Io, "{err}");
+        assert_eq!(io.outstanding(), 1, "the lost one");
+    }
+}
+
+/// An engine destroyed with a read under way ends it before it frees the buffer.
+#[test]
+fn destroy_ends_the_reads_under_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, _) = test_file(dir.path(), "m.bin", 20_000);
+    let p = placement(&path);
+    for stuck in [false, true] {
+        let io = FaultyIo::open(&p);
+        let mut e = toy_desc()
+            .create_with(&path, 256, &[], Some(&p), Some(io.clone()))
+            .unwrap();
+        if stuck {
+            // The read left under way is the one after the prompt's.
+            io.arm(Fault::Stuck, prompt().len());
+        }
+        e.prefill(&prompt(), 0, &[], false).unwrap();
+        assert_eq!(io.outstanding(), 1);
+        assert_eq!(io.state().stuck.is_some(), stuck);
+        let t0 = Instant::now();
+        drop(e);
+        assert!(t0.elapsed() < Duration::from_secs(1), "stuck {stuck}");
+        assert_eq!(io.outstanding(), 0, "stuck {stuck}");
+        assert_eq!(io.state().cancels, 1, "stuck {stuck}");
+    }
+}
+
+/// A host whose `cancel` panics may still write to the engine's buffers, so the process ends rather
+/// than go on. Runs in a child process.
+#[test]
+fn a_panic_in_cancel_ends_the_process() {
+    const CHILD: &str = "TORSION_TEST_CANCEL_PANICS";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_panic_in_cancel_ends_the_process"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{text}");
+        assert!(!text.contains("still here"), "{text}");
+        return;
+    }
+    struct Panics(ShardIo);
+    impl HostIo for Panics {
+        fn read_at(&self, file: i32, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+            self.0.read_at(file, offset, dst)
+        }
+        unsafe fn submit(&self, r: Request) -> io::Result<()> {
+            // SAFETY: the caller keeps the same contract.
+            unsafe { self.0.submit(r) }
+        }
+        fn poll(&self, out: &mut Vec<Completion>, max: usize, wait: Duration) -> usize {
+            self.0.poll(out, max, wait)
+        }
+        fn cancel(&self) {
+            panic!("cancel panics");
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (path, _) = test_file(dir.path(), "m.bin", 20_000);
+    let p = placement(&path);
+    let io = Arc::new(Panics(ShardIo::open(&p.files).unwrap()));
+    let mut e = toy_desc()
+        .create_with(&path, 256, &[], Some(&p), Some(io))
+        .unwrap();
+    e.prefill(&prompt(), 0, &[], false).unwrap();
+    drop(e);
+    println!("still here");
+    // Without --nocapture the child's harness shows a test's output only if it fails.
+    panic!("still here");
 }
 
 #[test]

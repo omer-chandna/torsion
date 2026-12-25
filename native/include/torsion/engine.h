@@ -94,18 +94,50 @@ typedef struct {
 
 typedef struct torsion_engine torsion_engine;
 
+/* A request of torsion_host_io.submit that has ended. */
+typedef struct {
+    uint64_t tag;
+    torsion_status status;
+} torsion_read_done;
+
 /* Host reads: how an engine reads the parts of the model files it leaves on disk (an expert the RAM
- * budget cannot hold, a large embedding table). The host provides it to create().
+ * budget cannot hold, a large embedding table). The host provides it to create(), with every function
+ * set. All of them are thread-safe: the engine may call them from several threads at once, and
+ * read_at also while requests of the queue are under way. None of them unwinds or throws across the
+ * boundary.
  *   read_at   synchronous read of exactly `len` bytes at `offset` of file `file` (0 = the first
  *             shard, 1 = the second, ...) into `dst`. Any offset and length are accepted (they need
  *             not be sector aligned); a read that reaches past the end of the file fails with
- *             TORSION_ERR_IO and `dst` is then unspecified. It is thread-safe: the engine may call it
- *             from several threads at once. It never unwinds or throws across the boundary.
- * Lifetime: create() copies this struct; `ctx` and the function must stay valid until the engine is
+ *             TORSION_ERR_IO and `dst` is then unspecified.
+ * The queue, for many reads at once. Its requests run in any order, several at a time, whether or not
+ * the engine polls. One queue belongs to one `ctx`: every poll sees the completions of all of its
+ * requests, which the engine tells apart by `tag`, a number of its choice.
+ *   submit    accepts a read as read_at would do it, and returns without waiting for any I/O;
+ *             requests the host cannot start yet wait in the queue. TORSION_OK: accepted, and exactly
+ *             one completion with this tag will come. Any other status: refused (TORSION_ERR_INVALID
+ *             for a file that does not exist), none will come and `dst` is not used. A range that
+ *             reaches past the end of the file is accepted and completes with TORSION_ERR_IO.
+ *             `dst` belongs to the host from the call on, until poll has returned the completion or a
+ *             later cancel has returned: until then the engine neither reads, writes nor frees it.
+ *   poll      writes up to `cap` completions to `done` and their number to `n`. A completion with
+ *             TORSION_OK means that all `len` bytes are in `dst`; with any other status `dst` is
+ *             unspecified. If there is none yet, it waits up to `wait_ms` for the first, but never
+ *             when no request is outstanding; 0 does not wait. If poll itself fails, `n` is 0 and
+ *             completions may be lost: the engine then cancels.
+ *   cancel    ends every request accepted before the call, read or not. When it returns, the host
+ *             writes to none of their `dst` any more, now or later, and their completions (those not
+ *             polled yet) are ready: a poll with wait_ms 0 returns them, the requests that were not
+ *             read with TORSION_ERR_IO. It may wait for reads the system has already started. The
+ *             queue can be used again afterwards. destroy() must not return, nor free any `dst`,
+ *             before the requests under way have ended.
+ * Lifetime: create() copies this struct; `ctx` and the functions must stay valid until the engine is
  * destroyed (the host keeps them alive for exactly that long). */
 typedef struct {
     void *ctx;
     torsion_status (*read_at)(void *ctx, int32_t file, uint64_t offset, uint64_t len, void *dst);
+    torsion_status (*submit)(void *ctx, int32_t file, uint64_t offset, uint64_t len, void *dst, uint64_t tag);
+    torsion_status (*poll)(void *ctx, int32_t wait_ms, torsion_read_done *done, int32_t cap, int32_t *n);
+    void (*cancel)(void *ctx);
 } torsion_host_io;
 
 enum { TORSION_TIER_VRAM = 0, TORSION_TIER_RAM = 1, TORSION_TIER_FILE = 2 };

@@ -5,7 +5,7 @@ pub mod engine;
 pub mod io;
 pub mod plugin;
 
-pub use io::{HostIo, Placement, ShardIo};
+pub use io::{Completion, HostIo, Placement, Request, ShardIo};
 
 use std::ffi::{CStr, c_char};
 

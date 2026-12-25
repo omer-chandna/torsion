@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 #[cfg(feature = "cuda")]
 use torsion_sys::engine::{Engine, EngineDesc, EngineError, NativeEngine, Status};
 #[cfg(feature = "cuda")]
-use torsion_sys::io::{HostIo, Placement, ShardIo, TIER_FILE, TIER_RAM};
+use torsion_sys::io::{Completion, HostIo, Placement, Request, ShardIo, TIER_FILE, TIER_RAM};
 #[cfg(feature = "cuda")]
 use torsion_sys::plugin::CudaPlugin;
 
@@ -382,6 +382,19 @@ impl HostIo for FailingIo {
             }
         }
         self.inner.read_at(file, offset, dst)
+    }
+
+    unsafe fn submit(&self, r: Request) -> std::io::Result<()> {
+        // SAFETY: the caller keeps the same contract.
+        unsafe { self.inner.submit(r) }
+    }
+
+    fn poll(&self, out: &mut Vec<Completion>, max: usize, wait: Duration) -> usize {
+        self.inner.poll(out, max, wait)
+    }
+
+    fn cancel(&self) {
+        self.inner.cancel();
     }
 }
 

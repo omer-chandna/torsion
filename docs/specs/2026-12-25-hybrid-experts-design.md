@@ -75,9 +75,17 @@ B. Prompt reading keeps M3's streaming path.
 pairs through the pointer table, replacing six launches per expert.
 
 **VRAM cache in decode.** A miss is computed on the CPU at once. It may also be copied to VRAM in the background for later
-tokens, if its aged frequency beats the victim's and the per-token copy budget is not spent. The compute stream never
-waits on the copy stream: a slot counts as a hit only once the host has seen its copy finish, and a slot may be
-overwritten when the current layer does not use it (the layer's flag proves every earlier layer has finished).
+tokens while the per-token copy budget lasts (`promote_max`, default 64, spread evenly over the layers). Of a layer's
+misses those of the file tier come first, then the most used. A file-tier expert is copied if its aged frequency beats
+the victim's, a RAM-tier expert only if it beats it by more than 4 uses. Measured on the reference machine (RTX 4060 on
+PCIe 3.0 x4): the kernels beside a copy lose about 0.35 ms, the CPU computes a RAM-tier expert in 0.04 ms, and a file read
+takes 0.9 ms. So a copy nearly always pays for the file tier, and for the RAM tier only if the expert stays in use. With
+the plain "beats the victim's" rule the refactor prompt took 63.5 ms per token in the second half of 128 tokens, with
+this one 34.5 (budget 16). Budget 64 gave 27.3 tok/s in `torsion bench` against 25.2 with 16.
+
+The compute stream never waits on the copy stream: a slot counts as a hit only once the host has seen its copy finish,
+and a slot may be overwritten when the current layer does not use it (the layer's flag proves every earlier layer has
+finished). Copies from the staging buffers leave at least 8 of the 16 free for reads, whatever the budget.
 
 **Failures.** A failed read sets an abort word. Every queued wait returns at once, the token drains, the call returns the
 error and the next prefill starts clean. A wait gives up after 1 s (Windows resets a GPU that hangs for 2 s) and the

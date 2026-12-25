@@ -107,8 +107,9 @@ mod tests {
         );
     }
 
-    /// The engine plans with `torsion-hw`'s figure and checks with this one: they must be the same
-    /// quantity. Other processes take and free memory between two readings.
+    /// The planner uses `torsion-hw`'s figure (from sysinfo) and the engine checks with this one: they
+    /// must be the same quantity, by the same formula on every OS. Other processes take and free
+    /// memory between the two readings, hence the tolerance.
     #[test]
     fn available_ram_is_the_hosts_figure() {
         let ram = torsion_hw::detect().ram;

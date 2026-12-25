@@ -2,7 +2,8 @@ use torsion_gguf::testutil::GgufBuilder;
 use torsion_gguf::{GgmlType, GgufModel, Value};
 use torsion_hw::{CpuInfo, GpuBackend, GpuInfo, HardwareProfile, RamInfo};
 use torsion_plan::{
-    ModelLayout, Plan, PlanError, PlanRequest, TIER_FILE, TIER_RAM, TIER_VRAM, pinned_ram_cap, plan,
+    HOST_RUNTIME_BYTES, ModelLayout, Plan, PlanError, PlanRequest, TIER_FILE, TIER_RAM, TIER_VRAM,
+    pinned_ram_cap, plan,
 };
 
 const GB: u64 = 1_000_000_000;
@@ -113,16 +114,17 @@ fn assert_split(p: &Plan, l: &ModelLayout, pin_cap: u64, budget: u64) {
     );
 }
 
-/// 20 GB free, of which 2 GB stay free: as much as the cap allows is pinned, and the rest of the
-/// budget is ordinary memory.
+/// 20 GB free, of which 2 GB stay free and the engine itself takes some: as much as the cap allows is
+/// pinned, and the rest of the budget is ordinary memory. An explicit budget is the experts' alone.
 #[test]
 fn ordinary_memory_takes_what_may_not_be_pinned() {
     let l = q4_layout();
     let pin_cap = 33_412_775_936 * 45 / 100 - l.host_pinned_bytes;
     let hw = author_hw(20 * GB);
     let p = plan(&hw, &l, 4 * GB, &req(32768)).unwrap();
-    assert_split(&p, &l, pin_cap, 18 * GB);
-    assert!(p.ram_pageable_bytes > 3 * GB, "{p:?}");
+    let own = l.host_pinned_bytes + HOST_RUNTIME_BYTES;
+    assert_split(&p, &l, pin_cap, 18 * GB - own);
+    assert!(p.ram_pageable_bytes > 2 * GB, "{p:?}");
 
     // The plan prints both sizes.
     let line = p.to_string();
@@ -149,7 +151,8 @@ fn ordinary_memory_takes_what_may_not_be_pinned() {
 fn the_ram_tier_stays_within_the_free_ram() {
     let l = q4_layout();
     let p = plan(&author_hw(8 * GB), &l, 4 * GB, &req(32768)).unwrap();
-    assert_split(&p, &l, u64::MAX, 6 * GB);
+    let own = l.host_pinned_bytes + HOST_RUNTIME_BYTES;
+    assert_split(&p, &l, u64::MAX, 6 * GB - own);
     assert_eq!(p.ram_pageable_bytes, 0);
     // Less than the margin: no RAM tier.
     let p = plan(&author_hw(GB), &l, 4 * GB, &req(32768)).unwrap();
@@ -189,11 +192,12 @@ fn author_machine_q4() {
     assert_eq!(p.ctx, 32768);
     assert!(p.vram_expert_bytes >= l.expert_bytes[39], "{p:?}");
     assert_eq!(p.vram_expert_bytes, 8_600_000_000 - 4 * GB - 256 * MIB);
-    // RAM tier: 20.3 - 2 = 18.3 GB. Windows pins at most 45% of 33.4 GB (15.04 GB), less the
+    // RAM tier: 20.3 - 2 = 18.3 GB, less 453.6 MB the engine pins for itself and 268.4 MB for the
+    // CUDA runtime. Windows pins at most 45% of 33.4 GB (15.04 GB), less the
     // engine's 453.6 MB of other pinned memory: 14.58 GB. The rest is ordinary memory.
     let pin_cap = 33_412_775_936 * 45 / 100 - l.host_pinned_bytes;
     assert_eq!(pin_cap, 14_582_174_515);
-    assert_split(&p, &l, pin_cap, 18_300_000_000);
+    assert_split(&p, &l, pin_cap, 18_300_000_000 - 453_574_656 - 268_435_456);
     assert!(
         p.notes.iter().any(|n| n.contains("45% of physical RAM")),
         "{:?}",
@@ -463,10 +467,12 @@ fn pinned_memory_is_capped_by_os() {
         "{:?}",
         p.notes
     );
-    // ...unless less is free: then "available minus the safety margin" is the bound.
+    // ...unless less is free: then the available RAM less the safety margin and the engine's own
+    // memory is the bound.
     h.ram.available_bytes = 12 * GB;
     let p = plan(&h, &l, 4 * GB, &req(32768)).unwrap();
-    assert!(p.ram_expert_bytes <= 10 * GB && p.ram_expert_bytes > 10 * GB - 40 * 2_301_952);
+    let own = l.host_pinned_bytes + HOST_RUNTIME_BYTES;
+    assert_split(&p, &l, u64::MAX, 10 * GB - own);
     // An explicit budget above the cap is taken; what may not be pinned is ordinary memory, with a
     // note.
     let mut r = req(32768);
@@ -484,14 +490,12 @@ fn pinned_memory_is_capped_by_os() {
 fn ram_safety_margin_is_configurable() {
     let l = q4_layout();
     let mut r = req(32768);
-    r.ram_safety = 6 * GB; // 20.3 - 6 = 14.3 GB of budget, below the 45% cap of 64 GB
+    r.ram_safety = 6 * GB; // 20.3 - 6 = 14.3 GB for the engine, below the 45% cap of 64 GB
     let mut h = hw(8_600_000_000, None, 20_300_000_000);
     h.ram.total_bytes = 64 * GB;
     let p = plan(&h, &l, 4 * GB, &r).unwrap();
-    assert!(
-        p.ram_expert_bytes <= 14_300_000_000
-            && p.ram_expert_bytes > 14_300_000_000 - 40 * 2_301_952
-    );
+    let own = l.host_pinned_bytes + HOST_RUNTIME_BYTES;
+    assert_split(&p, &l, u64::MAX, 14_300_000_000 - own);
     // An explicit budget wins over the margin.
     r.ram_budget = Some(5 * GB);
     let p = plan(&hw(8_600_000_000, None, 20_300_000_000), &l, 4 * GB, &r).unwrap();

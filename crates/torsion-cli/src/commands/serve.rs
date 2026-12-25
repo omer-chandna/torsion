@@ -29,8 +29,8 @@ pub struct Args {
     #[arg(long, value_parser = clap::value_parser!(KvMode))]
     kv: Option<KvMode>,
     /// RAM for the experts' RAM tier, in GB (models with routed experts), pinned and ordinary memory
-    /// together. Default: the RAM available at load minus `memory.ram_safety_gb` (2 GB). The tier gets
-    /// less if it would leave less than that margin free.
+    /// together. Default: the RAM available at load minus `memory.ram_safety_gb` (2 GB) and what the
+    /// engine takes for itself. The tier gets less if it would leave less than that margin free.
     #[arg(long, value_name = "GB", value_parser = commands::parse_ram_budget)]
     ram_budget: Option<u64>,
 }

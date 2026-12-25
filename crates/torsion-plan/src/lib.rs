@@ -7,13 +7,14 @@
 //!    reports it) plus a reserve; what is left is the expert cache. The cache must hold at least
 //!    one layer's experts, else the model does not fit.
 //! 2. The RAM tier gets the RAM available at load minus a safety margin (`ram_safety`, 2 GB by
-//!    default, from `memory.ram_safety_gb`), or the `ram_budget` override. It is pinned memory,
-//!    from which the GPU can copy, up to [`pinned_ram_cap`] less what the engine pins besides the
-//!    tier ([`ModelLayout::host_pinned_bytes`]), and ordinary memory for the rest. Pinned memory
-//!    goes to the lowest expert ids of every layer first, the order in which experts get RAM at
-//!    all (rule 3). The engine reads the available RAM again when it allocates the tier, after its
-//!    own buffers: what then no longer fits beside the margin, or is refused, starts in the file
-//!    tier.
+//!    default, from `memory.ram_safety_gb`) and what the engine takes besides the tier
+//!    ([`ModelLayout::host_pinned_bytes`] and [`HOST_RUNTIME_BYTES`]), or the `ram_budget`
+//!    override, which is for the tier alone. It is pinned memory, from which the GPU can copy, up
+//!    to [`pinned_ram_cap`] less what the engine pins besides the tier, and ordinary memory for
+//!    the rest. Pinned memory goes to the lowest expert ids of every layer first, the order in
+//!    which experts get RAM at all (rule 3). The engine reads the available RAM again when it
+//!    allocates the tier, after its own buffers: what then no longer fits beside the margin, or is
+//!    refused, starts in the file tier.
 //! 3. Starting tiers (the reading of M3-R5 taken): in each layer the lowest expert ids go to RAM,
 //!    the rest to the file tier. The RAM budget is shared by the layers in proportion to their
 //!    expert bytes, not spent layer 0 first, because every token touches every layer: filling
@@ -44,6 +45,10 @@ pub const DEFAULT_VRAM_RESERVE: u64 = 256 << 20;
 /// and the RAM tier: its small host buffers (embedding and n-gram rows, router ids, the expert
 /// pointer table). A round figure above qwen4exp's (about 20 MiB at `pf_cols` 2048).
 pub const HOST_BUFFER_BYTES: u64 = 64 << 20;
+/// Host memory a loaded engine takes besides what it pins and the RAM tier: the CUDA runtime's own, and
+/// the driver's per pinned chunk. No layout tells it; 70 to 190 MiB were measured with qwen4exp on
+/// Windows.
+pub const HOST_RUNTIME_BYTES: u64 = 256 << 20;
 /// File-tier staging buffers an engine pins, one expert each (qwen4exp's `kFileStage`).
 pub const FILE_STAGE_SLOTS: u64 = 16;
 
@@ -238,7 +243,7 @@ pub struct PlanRequest {
     /// The context the user asked for.
     pub ctx: u32,
     /// RAM for the RAM tier, pinned and ordinary memory together; `None` = available RAM minus
-    /// `ram_safety`.
+    /// `ram_safety` and what the engine takes besides the tier.
     pub ram_budget: Option<u64>,
     /// RAM kept free of model data when `ram_budget` is `None` (`memory.ram_safety_gb`).
     pub ram_safety: u64,
@@ -426,7 +431,10 @@ pub fn plan(
             }
             b
         }
-        None => available_ram.saturating_sub(req.ram_safety),
+        // The engine's own memory comes out of the available RAM too.
+        None => available_ram
+            .saturating_sub(req.ram_safety)
+            .saturating_sub(layout.host_pinned_bytes + HOST_RUNTIME_BYTES),
     };
     let budget = budget.min(total);
 

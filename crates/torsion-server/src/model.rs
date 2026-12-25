@@ -92,7 +92,7 @@ pub struct ServerConfig {
     pub ctx: usize,
     pub kv: KvMode,
     /// RAM for an engine's expert tier (`--ram-budget`), pinned and ordinary memory together;
-    /// `None` = RAM available at load minus `ram_safety`.
+    /// `None` = RAM available at load minus `ram_safety` and what the engine takes for itself.
     pub ram_budget: Option<u64>,
     /// RAM kept free of model data (`memory.ram_safety_gb`). An explicit `ram_budget` is planned
     /// without it, but the engine takes no more than leaves this much free.

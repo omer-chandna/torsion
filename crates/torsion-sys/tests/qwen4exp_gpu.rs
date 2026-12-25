@@ -14,9 +14,11 @@ use std::process::{Command, Stdio};
 #[cfg(feature = "cuda")]
 use std::path::PathBuf;
 #[cfg(feature = "cuda")]
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 #[cfg(feature = "cuda")]
 use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(feature = "cuda")]
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "cuda")]
 use sha2::{Digest, Sha256};
@@ -310,18 +312,34 @@ fn pinned_sha(name: &str) -> String {
         .unwrap_or_else(|| panic!("prefill_logits_sha256 of {name} pinned in the reference"))
 }
 
-/// A [`HostIo`] over the shards that fails the Nth expert-sized read (64 KiB or more: an expert
-/// matrix, never a PLE row) once armed.
+/// A [`HostIo`] over the shards that fails or delays the Nth expert-sized read (64 KiB or more: an
+/// expert matrix, never a PLE row) once armed.
 #[cfg(feature = "cuda")]
 struct FailingIo {
     inner: ShardIo,
     armed: AtomicBool,
     countdown: AtomicI64,
+    /// 0: the read fails. Otherwise it succeeds after this many milliseconds.
+    delay_ms: AtomicU64,
 }
 
 #[cfg(feature = "cuda")]
 impl FailingIo {
+    fn open(files: &[PathBuf]) -> Arc<Self> {
+        Arc::new(Self {
+            inner: ShardIo::open(files).expect("open shards"),
+            armed: AtomicBool::new(false),
+            countdown: AtomicI64::new(0),
+            delay_ms: AtomicU64::new(0),
+        })
+    }
+
     fn arm(&self, nth: i64) {
+        self.arm_delay(nth, 0);
+    }
+
+    fn arm_delay(&self, nth: i64, ms: u64) {
+        self.delay_ms.store(ms, Ordering::SeqCst);
         self.countdown.store(nth, Ordering::SeqCst);
         self.armed.store(true, Ordering::SeqCst);
     }
@@ -338,7 +356,10 @@ impl HostIo for FailingIo {
             && self.armed.load(Ordering::SeqCst)
             && self.countdown.fetch_sub(1, Ordering::SeqCst) == 1
         {
-            return Err(std::io::Error::other("injected expert read failure"));
+            match self.delay_ms.load(Ordering::SeqCst) {
+                0 => return Err(std::io::Error::other("injected expert read failure")),
+                ms => std::thread::sleep(Duration::from_millis(ms)),
+            }
         }
         self.inner.read_at(file, offset, dst)
     }
@@ -610,11 +631,7 @@ fn qwen4exp_failed_read_keeps_the_expert_cache_consistent() {
     let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(0));
     assert!(pl.expert_tier.iter().all(|&t| t == TIER_FILE));
     pl.vram_expert_bytes = 256 * 2_301_952;
-    let io = Arc::new(FailingIo {
-        inner: ShardIo::open(&pl.files).expect("open shards"),
-        armed: AtomicBool::new(false),
-        countdown: AtomicI64::new(0),
-    });
+    let io = FailingIo::open(&pl.files);
     let mut eng = desc
         .create_with(
             &pl.files[0],
@@ -640,22 +657,192 @@ fn qwen4exp_failed_read_keeps_the_expert_cache_consistent() {
         "after a failed prefill"
     );
 
-    // 2. A read fails in a decode step.
-    io.arm(1);
+    // 2. A read fails in a decode step, while the GPU already waits for that layer's experts and later
+    //    layers are queued behind it: in the first layers, and half way through the token.
+    for nth in [1, 100] {
+        io.arm(nth);
+        let t0 = Instant::now();
+        let err = eng
+            .forward(&[task.greedy_tokens[0]], task.prompt_tokens.len())
+            .expect_err("the injected read failure fails the forward");
+        let took = t0.elapsed();
+        io.disarm();
+        assert_eq!(err.status, Status::Io, "read {nth}: {err:?}");
+        assert!(err.message.contains("reading"), "{}", err.message);
+        assert!(took < Duration::from_secs(2), "read {nth}: took {took:?}");
+        assert_eq!(
+            prefill_sha(&mut eng, &task.prompt_tokens),
+            want,
+            "after a forward whose read {nth} failed"
+        );
+    }
+
+    // 3. A read takes longer than the GPU waits (1 s). The step fails, the engine lives on.
+    io.arm_delay(10, 1500);
+    let t0 = Instant::now();
     let err = eng
         .forward(&[task.greedy_tokens[0]], task.prompt_tokens.len())
-        .expect_err("the injected read failure fails the forward");
+        .expect_err("the GPU gives up waiting");
+    let took = t0.elapsed();
     io.disarm();
-    assert_eq!(err.status, Status::Io, "{err:?}");
+    assert_eq!(err.status, Status::Device, "{err:?}");
+    assert!(took < Duration::from_secs(4), "took {took:?}");
     assert_eq!(
         prefill_sha(&mut eng, &task.prompt_tokens),
         want,
-        "after a failed forward"
+        "after a forward that waited too long"
     );
     let next = eng
         .forward(&[task.greedy_tokens[0]], task.prompt_tokens.len())
         .expect("forward after recovery");
     assert_eq!(next[0], task.greedy_tokens[1]);
+}
+
+/// The logits after prefilling `seq` up to its last token's column, `start` being the committed end.
+#[cfg(feature = "cuda")]
+fn logits_from(e: &mut NativeEngine, seq: &[i32], start: usize) -> Vec<u32> {
+    let pf = e.prefill(seq, start, &[], true).expect("prefill");
+    let logits = pf.logits.expect("logits");
+    logits.iter().map(|v| v.to_bits()).collect()
+}
+
+/// What an engine computes along a fixed token sequence: 32 decode steps, passes of 3 and of 16
+/// columns, and one more step, whose logits depend on the state every earlier column left behind.
+#[cfg(feature = "cuda")]
+#[derive(PartialEq)]
+struct Trace {
+    logits: Vec<Vec<u32>>,
+    argmax: Vec<i32>,
+}
+
+#[cfg(feature = "cuda")]
+fn decode_trace(e: &mut NativeEngine, task: &RefTask) -> Trace {
+    let mut seq = task.prompt_tokens.clone();
+    e.prefill(&seq, 0, &[], false).expect("prefill");
+    let mut logits = Vec::new();
+    for &tok in &task.greedy_tokens[..32] {
+        let start = seq.len();
+        seq.push(tok);
+        logits.push(logits_from(e, &seq, start));
+    }
+    let mut argmax = Vec::new();
+    for cols in [3, 16] {
+        // The same token twice in a pass makes columns share experts.
+        let mut toks = task.greedy_tokens[32..32 + cols].to_vec();
+        toks[cols - 1] = toks[0];
+        argmax.extend(e.forward(&toks, seq.len()).expect("forward"));
+        seq.extend(toks);
+    }
+    let start = seq.len();
+    seq.push(task.greedy_tokens[48]);
+    logits.push(logits_from(e, &seq, start));
+    Trace { logits, argmax }
+}
+
+/// Where an expert is computed (`expert_compute`) and what is copied to VRAM meanwhile
+/// (`promote_max`) never change a bit. After each run the prompt is read again with copies still
+/// under way, and the engine is destroyed right after a decode step.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_expert_compute_does_not_change_bits() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let pinned = pinned_sha("implement");
+    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let mut want: Option<Trace> = None;
+    for (mode, promote) in [(0, 16), (1, 0), (1, 16), (1, 256), (2, 16)] {
+        let what = format!("expert_compute {mode}, promote_max {promote}");
+        let set = [("expert_compute", mode), ("promote_max", promote)];
+        let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
+        let got = decode_trace(&mut eng, task);
+        match &want {
+            None => want = Some(got),
+            Some(want) => {
+                for (k, (a, b)) in want.logits.iter().zip(&got.logits).enumerate() {
+                    assert!(a == b, "{what}: the logits of step {k} differ");
+                }
+                assert_eq!(want.argmax, got.argmax, "{what}");
+            }
+        }
+        let st = eng.expert_stats().expect("expert_stats");
+        eprintln!(
+            "{what}: hits {:?}, on the CPU {}, promoted {}",
+            st.hits, st.cpu_uses, st.promoted
+        );
+        let missed = st.hits[1] + st.hits[2];
+        match mode {
+            0 => assert_eq!((st.cpu_uses, st.promoted), (0, 0), "{what}: {st:?}"),
+            // Prompt reading copies its misses, decoding computes them.
+            1 => assert!(st.cpu_uses > 0 && st.cpu_uses < missed, "{what}: {st:?}"),
+            _ => assert!(st.cpu_uses > 0, "{what}: {st:?}"),
+        }
+        if mode != 0 {
+            assert_eq!(st.promoted > 0, promote > 0, "{what}: {st:?}");
+            assert!(st.promoted <= promote as u64 * 35, "{what}: {st:?}");
+            assert!(st.cpu_ms > 0.0, "{what}: {st:?}");
+        }
+
+        assert_eq!(
+            prefill_sha(&mut eng, &task.prompt_tokens),
+            pinned,
+            "{what}: a prompt read after decoding"
+        );
+        let n = task.prompt_tokens.len();
+        let next = eng.forward(&task.greedy_tokens[..1], n).expect("forward");
+        let t0 = Instant::now();
+        drop(eng);
+        assert!(t0.elapsed() < Duration::from_secs(10), "{what}: destroy");
+        assert_eq!(next[0], task.greedy_tokens[1], "{what}");
+    }
+}
+
+/// Columns that share experts, on a cache of 16 slots whose slots are replaced all the time: a pass of
+/// 16 columns leaves the state that 16 passes of one column do.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_columns_share_experts_and_slots() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(8 << 30));
+    pl.vram_expert_bytes = 16 * 2_301_952;
+    let (a, b) = (task.greedy_tokens[0], task.greedy_tokens[1]);
+    // Equal tokens choose equal experts in layer 0 and many equal ones after it; the lone last token
+    // brings experts of its own.
+    let toks: Vec<i32> = [a, a, b, a, b, b, a, a, b, b, a, b, a, a, b]
+        .into_iter()
+        .chain([task.greedy_tokens[7]])
+        .collect();
+    let n = task.prompt_tokens.len();
+    for mode in [1, 2] {
+        let set = [("expert_compute", mode), ("promote_max", 256)];
+        let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
+        let mut run = |width: usize| {
+            let mut seq = task.prompt_tokens.clone();
+            eng.prefill(&seq, 0, &[], false).expect("prefill");
+            let mut argmax = Vec::new();
+            for part in toks.chunks(width) {
+                argmax.extend(eng.forward(part, seq.len()).expect("forward"));
+                seq.extend(part);
+            }
+            seq.push(a);
+            (argmax, logits_from(&mut eng, &seq, n + toks.len()))
+        };
+        let want = run(1);
+        for width in [16, 5] {
+            let got = run(width);
+            assert_eq!(got.0, want.0, "expert_compute {mode}, {width} columns");
+            assert!(got.1 == want.1, "expert_compute {mode}, {width} columns");
+        }
+        let st = eng.expert_stats().expect("expert_stats");
+        // More copies than slots: slots were replaced.
+        assert!(st.promoted > 16, "expert_compute {mode}: {st:?}");
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -703,6 +890,10 @@ fn qwen4exp_expert_stats_add_up() {
     assert!(stats.hits[2] > 0, "expected FILE tier hits: {stats:?}");
     assert!(stats.bytes_in[1] > 0 && stats.bytes_in[2] > 0);
     assert!(stats.stall_ms > 0.0);
+    // The two decode steps computed their misses on the CPU, the prompt's were copied.
+    assert!(stats.cpu_uses > 0 && stats.cpu_ms > 0.0, "{stats:?}");
+    assert!(stats.cpu_uses <= 2 * 8 * 40, "{stats:?}");
+    assert!(stats.promoted <= 2 * 16, "{stats:?}");
 }
 
 #[cfg(feature = "cuda")]

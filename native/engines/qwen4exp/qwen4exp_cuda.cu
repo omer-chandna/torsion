@@ -17,14 +17,19 @@
 //
 // Not yet here: the MTP layer (layer 40 is not loaded; the engine is greedy-only, ruling M3-R4).
 //
+// Passes of up to kMaxCols columns compute the experts missing in VRAM on the CPU while the kernels of the whole token
+// are queued (qwen4exp_hybrid.cuh); wider passes, which read prompts, copy them to VRAM.
+//
 // Memory: dense trunk weights in VRAM (one allocation), expert VRAM slot cache (LFU with aging, or full preload),
 // chunked pinned RAM expert tier, token_embd (Q5_K, 1408 B per row) in pinned host memory with one row copied per
 // token, an fp16 KV cache and fp16 raw + pooled QSA indexer caches for the ten attention layers, f32 GDN states, and
 // a 9-token PLE conv history. Everything is read through torsion_host_io::read_at from the shards placement->files
 // names; the model is never mapped.
 
+#include "qwen4exp_hybrid.cuh"
 #include "qwen4exp_ops.cuh"
 
+#include "cpu/expert_pool.h"
 #include "error.h"
 #include "ple_hash.h"
 #include "qtypes.h"
@@ -42,11 +47,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -55,8 +62,6 @@ namespace {
 
 using namespace q4x;
 
-constexpr int kMaxCols = 16;            // widest forward pass; up to this width the experts run in groups
-constexpr int kMaxPairs = kMaxCols * kNUsed;  // (column, expert) pairs of such a pass, per layer
 // Groups of experts one layer of such a pass can take: the hits and the misses of each wave. A wave holds at least
 // kNUsed experts (init_experts), or all that are left.
 constexpr int kMaxGroups = 2 * kMaxCols;
@@ -65,6 +70,16 @@ constexpr int kGemvColsDefault = 8;
 constexpr int kLfuAgeDefault = 1024;    // lookups between LFU counter halvings (0 = no aging)
 constexpr int kExpGroup = 16;           // fallback VRAM slots when placement->vram_expert_bytes == 0
 constexpr int kFileStage = 16;          // pinned file-tier staging slots (ring)
+constexpr int kExpertComputeDefault = 1;
+constexpr int kPromoteMaxDefault = 16;
+constexpr int kCpuThreadsDefault = 4;   // more do not help: they share the RAM's bandwidth
+// Layers whose kernels may be queued beyond the one the host serves. A launch blocks once about 1,020 commands are
+// queued (measured on Windows), and a wait at the head of a full queue would then wait for a host that cannot answer.
+// A layer has about 35 commands.
+constexpr int kMaxLead = 16;
+constexpr int kFlushLayers = 4;         // Windows holds launches back until something flushes them
+constexpr std::chrono::seconds kHostWait{5};            // for the GPU, before the call fails
+constexpr std::chrono::milliseconds kHostCheck{10};     // between looks at the stream's state during such a wait
 constexpr uint64_t kReserve = 256ull << 20;   // headroom for the CUDA runtime, as qwen35
 constexpr size_t kLoadChunk = 32ull << 20;    // pinned staging for loading dense weights
 constexpr uint64_t kRamChunkMax = 256ull << 20;  // initial chunk size for pinned RAM tier
@@ -650,16 +665,23 @@ ak_status describe(const Header& h, Model* m, WeightPlan* wp) {
 // Tunables
 // ------------------------------------------------------------------------------------------------
 
-enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTCount };
+enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads, kTPromoteMax, kTCount };
 
 // pf_cols 1 runs a prefill one column per pass, as token-by-token forward does (tests compare the two bitwise).
 // pin_limit_mib is a test hook: the RAM tier behaves as if the driver refused pinned memory past that many MiB
 // (0 = no limit), so the demotion of RAM-tier experts to the file tier can be tested on any machine.
+// expert_compute says where passes of up to kMaxCols columns compute experts missing in VRAM: 0 on the GPU, after
+// copying them; 1 on the CPU; 2 on the CPU, along with a pseudo-random half of the uses found in VRAM (a test hook).
+// cpu_threads 0 is one per physical core, at most kCpuThreadsDefault. promote_max bounds the experts such a pass copies
+// to VRAM in the background for later ones. None of them changes a bit of the output.
 const torsion_tunable kTunables[kTCount] = {
     {"pf_cols", 0, 1, 4096, kPfColsDefault, nullptr},
     {"gemv_cols", 0, 1, kMaxCols, kGemvColsDefault, nullptr},
     {"lfu_age", 0, 0, 65536, kLfuAgeDefault, nullptr},
     {"pin_limit_mib", 0, 0, 1 << 20, 0, nullptr},
+    {"expert_compute", 0, 0, 2, kExpertComputeDefault, nullptr},
+    {"cpu_threads", 0, 0, 64, 0, nullptr},
+    {"promote_max", 0, 0, 256, kPromoteMaxDefault, nullptr},
 };
 
 torsion_status read_tunables(const int32_t* in, std::array<int32_t, kTCount>* out) {
@@ -703,6 +725,7 @@ struct Bufs {
     float *swd, *xgd, *esd;
     const uint8_t** wave_ptrs;  // GPU indirection table [n_layers * kNExp]
     const uint8_t** pair_ptrs;  // the current group's weights by pair [kMaxPairs]
+    unsigned long long* hand_idle;  // ns spent in the hybrid pass's waits A and B [2]
     // embedding rows, PLE, QSA indexer scratch, output
     uint8_t* rows;
     uint8_t* ple_raw;
@@ -773,6 +796,7 @@ void carve(Arena& a, const Model& m, int tc, int max_seq, Bufs* b, std::vector<L
     b->edn = a.take<float>(T * kD);
     b->wave_ptrs = a.take<const uint8_t*>(static_cast<uint64_t>(m.cfg.n_layers) * kNExp);
     b->pair_ptrs = a.take<const uint8_t*>(kMaxPairs);
+    b->hand_idle = a.take<unsigned long long>(2);
     b->rows = a.take<uint8_t>(T * m.embd_row_bytes);
     b->ple_raw = a.take<uint8_t>(T * kPleHeads * m.ple_row_bytes);
     // PLE scratch runs before layer 1's hc_attn mix; alias onto disjoint scratch buffers to save ~167 MB VRAM.
@@ -1001,18 +1025,28 @@ struct ExpertManager {
     std::vector<int> slot_of;                 // [n_layers * kNExp]: current slot index or -1
     std::vector<int> owner_layer;             // [n_slots]
     std::vector<int> owner_exp;               // [n_slots]
-    std::vector<uint32_t> slot_freq;          // [n_slots]
-    std::vector<uint64_t> slot_last;          // [n_slots]
+    std::vector<uint64_t> slot_last;          // [n_slots], lfu_tick of the last use
     std::vector<uint8_t> slot_pinned;         // [n_slots], pinned for the active wave
+    std::vector<uint8_t> slot_copying;        // [n_slots], in `promotions`: neither a hit nor a victim
+    std::vector<uint32_t> freq;               // [n_layers * kNExp], an expert's uses, halved now and then
     std::vector<cudaEvent_t> ev_slot_ready;   // [n_slots], copy_stream -> compute stream
     std::vector<cudaEvent_t> ev_slot_used;    // [n_slots], compute stream -> copy_stream
     uint64_t lfu_tick = 0;
     uint64_t lfu_lookups = 0;
 
+    // Background copies of the hybrid pass, oldest first. No stream waits for them: the host asks for ev_slot_ready of
+    // the slot and only then uses the slot. A pass that copies its misses begins when they are all done.
+    struct Promotion {
+        int slot;
+        int stage;  // the staging slot it copies from, -1 if it copies from the RAM tier
+    };
+    std::deque<Promotion> promotions;
+
     // Pinned file-tier staging ring.
     uint8_t* h_fstage[kFileStage] = {};
     cudaEvent_t ev_fstage_done[kFileStage] = {};
     int fstage_next = 0;
+    bool stage_busy[kFileStage] = {};  // a promotion copies from it
 
     // Compute-stream stall timing where the experts are copied: a pool of timing events recorded on the compute
     // stream, read in pairs (start, end) once the stream has passed them (after the next ev_ids sync, or at the end of
@@ -1023,6 +1057,52 @@ struct ExpertManager {
     std::vector<std::pair<int, int>> stall_pairs;  // recorded, not yet read
     int stall_next = 0;
     int n_demoted = 0;  // RAM-tier experts left to the file tier because pinning was refused
+
+    static size_t key(int layer, int x) { return static_cast<size_t>(layer) * kNExp + x; }
+    const uint8_t* slot_ptr(int sl) const { return vram_blob + static_cast<uint64_t>(sl) * slot_stride; }
+
+    // Counts one lookup of an expert; every `age` lookups all counts are halved (0 = never).
+    void touch(size_t k, int age) {
+        ++lfu_tick;
+        ++lfu_lookups;
+        if (age > 0 && lfu_lookups % static_cast<uint64_t>(age) == 0) {
+            for (uint32_t& f : freq) f >>= 1;
+        }
+        freq[k] = std::min<uint32_t>(freq[k] + 1, 0x7fffffffu);
+    }
+
+    // The slot to overwrite next: an empty one, else the one whose expert has the lowest count, the least recently used
+    // among equals. Never a pinned slot, one with a copy in flight, or one used at tick `protect` or later. -1: none.
+    int coldest_slot(uint64_t protect) const {
+        int best = -1;
+        uint32_t best_f = UINT32_MAX;
+        uint64_t best_t = UINT64_MAX;
+        for (int sl = 0; sl < n_slots; ++sl) {
+            if (slot_pinned[sl] || slot_copying[sl]) continue;
+            if (owner_layer[sl] < 0) return sl;
+            if (slot_last[sl] >= protect) continue;
+            const uint32_t f = freq[key(owner_layer[sl], owner_exp[sl])];
+            if (f < best_f || (f == best_f && slot_last[sl] < best_t)) {
+                best_f = f;
+                best_t = slot_last[sl];
+                best = sl;
+            }
+        }
+        return best;
+    }
+
+    void empty_slot(int sl) {
+        if (owner_layer[sl] >= 0) slot_of[key(owner_layer[sl], owner_exp[sl])] = -1;
+        owner_layer[sl] = -1;
+        owner_exp[sl] = -1;
+    }
+
+    void fill_slot(int sl, int layer, int x) {
+        owner_layer[sl] = layer;
+        owner_exp[sl] = x;
+        slot_of[key(layer, x)] = sl;
+        slot_last[sl] = lfu_tick;
+    }
 
     void release() {
         for (cudaEvent_t& ev : ev_slot_ready) {
@@ -1066,6 +1146,24 @@ struct ExpertManager {
 
 std::atomic<bool> g_live{false};  // one instance per process (engine.h)
 
+// What the hybrid pass keeps between layers and calls.
+struct Hybrid {
+    Handoff* h = nullptr;  // pinned
+    std::unique_ptr<torsion::cpu::ExpertPool> pool;  // null: experts are computed on the GPU only
+    std::vector<torsion::cpu::ExpertJob> jobs;
+    bool scatter = false;   // expert_compute 2
+    int promote_max = 0;
+    uint64_t draws = 0;     // of scatter
+    // Numbers of the handoff, from 1 on: the last layer's, the running or last pass's (its first layer's), and the
+    // first one the running call may give.
+    uint64_t last_layer = 0;
+    uint64_t pass = 0;
+    uint64_t call = 1;
+    uint64_t cpu_uses = 0;
+    uint64_t promoted = 0;
+    double cpu_ms = 0;
+};
+
 struct Q4Engine {
     Model m;
     torsion_host_io io{};
@@ -1092,6 +1190,8 @@ struct Q4Engine {
     const uint8_t** h_pair_ptrs = nullptr;  // pinned [kMaxGroups][kMaxPairs], a layer's groups
     uint64_t eset = 0;                   // bytes of largest expert's gate + up + down slot
     ExpertManager ex;
+    Hybrid hy;
+    bool stuck = false;                  // the GPU did not finish its work in time: nothing may be reused or freed
     int p = 0;                           // committed positions
     std::vector<int32_t> seq_tokens;     // committed token history for PLE n-gram hashing
     bool ready = false;
@@ -1113,11 +1213,25 @@ ak_status read_at(const Q4Engine& e, int file, uint64_t off, uint64_t len, void*
     return AK_OK;
 }
 
+// Waits until everything queued on a stream has run or failed; false if that takes longer than kHostWait. Leaves the
+// last error message alone.
+bool wait_idle(cudaStream_t s) {
+    const auto t0 = std::chrono::steady_clock::now();
+    while (cudaStreamQuery(s) == cudaErrorNotReady) {
+        if (std::chrono::steady_clock::now() - t0 > kHostWait) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
 void destroy_engine(Q4Engine* e) {
     if (!e) return;
     cudaSetDevice(e->dev);
-    if (e->stream) cudaStreamSynchronize(e->stream);
-    if (e->copy_stream) cudaStreamSynchronize(e->copy_stream);
+    if (e->stuck || (e->stream && !wait_idle(e->stream)) || (e->copy_stream && !wait_idle(e->copy_stream))) {
+        std::fprintf(stderr, "qwen4exp: the GPU does not finish its work; its memory is not freed\n");
+        e->hy.pool.reset();
+        return;
+    }
     e->ex.release();
     if (e->ev_ids) cudaEventDestroy(e->ev_ids);
     if (e->copy_stream) cudaStreamDestroy(e->copy_stream);
@@ -1127,7 +1241,7 @@ void destroy_engine(Q4Engine* e) {
     e->embd.release();
     for (void* p : {static_cast<void*>(e->h_rows), static_cast<void*>(e->h_ple_raw), static_cast<void*>(e->h_ids),
                     static_cast<void*>(e->h_idx), static_cast<void*>(e->h_wave_ptrs),
-                    static_cast<void*>(e->h_pair_ptrs)}) {
+                    static_cast<void*>(e->h_pair_ptrs), static_cast<void*>(e->hy.h)}) {
         if (p) cudaFreeHost(p);
     }
     delete e;
@@ -1198,6 +1312,7 @@ ak_status init_experts(Q4Engine* e, const torsion_placement* pl, uint64_t engine
     ex.home_tier.assign(total_ex, TORSION_TIER_FILE);
     ex.ram_ptr.assign(total_ex, nullptr);
     ex.slot_of.assign(total_ex, -1);
+    ex.freq.assign(total_ex, 0);
 
     // 1. Validate / build starting tiers (exclusive: VRAM, RAM, or FILE).
     if (pl->expert_tier) {
@@ -1411,9 +1526,9 @@ ak_status init_experts(Q4Engine* e, const torsion_placement* pl, uint64_t engine
     } else {
         ex.owner_layer.assign(ex.n_slots, -1);
         ex.owner_exp.assign(ex.n_slots, -1);
-        ex.slot_freq.assign(ex.n_slots, 0);
         ex.slot_last.assign(ex.n_slots, 0);
         ex.slot_pinned.assign(ex.n_slots, 0);
+        ex.slot_copying.assign(ex.n_slots, 0);
         ex.ev_slot_ready.resize(ex.n_slots, nullptr);
         ex.ev_slot_used.resize(ex.n_slots, nullptr);
         for (int s = 0; s < ex.n_slots; ++s) {
@@ -1439,10 +1554,8 @@ ak_status init_experts(Q4Engine* e, const torsion_placement* pl, uint64_t engine
                 uint8_t* dst = ex.vram_blob + static_cast<uint64_t>(next_slot) * ex.slot_stride;
                 TRY(ck(cudaMemcpyAsync(dst, ex.h_fstage[fi], eb, cudaMemcpyHostToDevice, e->copy_stream)));
                 TRY(ck(cudaEventRecord(ex.ev_fstage_done[fi], e->copy_stream)));
-                ex.slot_of[static_cast<size_t>(l) * kNExp + x] = next_slot;
-                ex.owner_layer[next_slot] = l;
-                ex.owner_exp[next_slot] = x;
-                ex.slot_freq[next_slot] = 1;
+                ex.fill_slot(next_slot, l, x);
+                ex.freq[ExpertManager::key(l, x)] = 1;
                 ++next_slot;
             }
         }
@@ -1730,7 +1843,7 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
         std::array<const uint8_t*, kNExp> weights{};
         for (size_t j = 0; j < used.size(); ++j) {
             const int x = used[j];
-            weights[x] = h_ptrs[j] = ex.preload_ptr[static_cast<size_t>(layer) * kNExp + x];
+            weights[x] = h_ptrs[j] = ex.preload_ptr[ExpertManager::key(layer, x)];
             count_uses(e, layer, TORSION_TIER_VRAM, static_cast<uint64_t>(count[x]));
         }
         if (grouped) {
@@ -1765,11 +1878,7 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
                 const int sl = slots[k];
                 if (sl < 0) continue;
                 ex.slot_pinned[sl] = 0;
-                if (!done && copied[k] && ex.owner_layer[sl] >= 0) {
-                    ex.slot_of[static_cast<size_t>(ex.owner_layer[sl]) * kNExp + ex.owner_exp[sl]] = -1;
-                    ex.owner_layer[sl] = -1;
-                    ex.owner_exp[sl] = -1;
-                }
+                if (!done && copied[k]) ex.empty_slot(sl);
             }
         }
     } guard{ex, wave_slot, wave_copied};
@@ -1783,22 +1892,6 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
         return ck(cudaEventRecord(ex.ev_stall[*at], s));
     };
 
-    auto pick_victim = [&]() -> int {
-        int best = -1;
-        uint32_t best_f = UINT32_MAX;
-        uint64_t best_t = UINT64_MAX;
-        for (int sl = 0; sl < ex.n_slots; ++sl) {
-            if (ex.slot_pinned[sl]) continue;
-            if (ex.owner_layer[sl] < 0) return sl;
-            if (ex.slot_freq[sl] < best_f || (ex.slot_freq[sl] == best_f && ex.slot_last[sl] < best_t)) {
-                best_f = ex.slot_freq[sl];
-                best_t = ex.slot_last[sl];
-                best = sl;
-            }
-        }
-        return best;
-    };
-
     // Runs the hits (copied false) or the misses (true) of the wave starting at used[w0] as one group, if there are
     // any. Their slots may be overwritten once it has finished.
     int n_groups = 0;
@@ -1807,7 +1900,7 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
         std::vector<int> slots;
         for (size_t k = 0; k < wave_slot.size(); ++k) {
             if (wave_slot[k] < 0 || (wave_copied[k] != 0) != copied) continue;
-            weights[used[w0 + k]] = ex.vram_blob + static_cast<uint64_t>(wave_slot[k]) * ex.slot_stride;
+            weights[used[w0 + k]] = ex.slot_ptr(wave_slot[k]);
             slots.push_back(wave_slot[k]);
         }
         if (slots.empty()) return AK_OK;
@@ -1825,7 +1918,7 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
         // Pin experts in this wave that are already in VRAM so no miss in this wave evicts them.
         for (size_t k = 0; k < wn; ++k) {
             const int x = used[w0 + k];
-            const int sl = ex.slot_of[static_cast<size_t>(layer) * kNExp + x];
+            const int sl = ex.slot_of[ExpertManager::key(layer, x)];
             if (sl >= 0) {
                 ex.slot_pinned[sl] = 1;
                 wave_slot[k] = sl;
@@ -1842,30 +1935,21 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
         // Resolve hits and schedule misses on copy_stream.
         for (size_t k = 0; k < wn; ++k) {
             const int x = used[w0 + k];
-            const size_t key = static_cast<size_t>(layer) * kNExp + x;
-            ++ex.lfu_tick;
-            ++ex.lfu_lookups;
-            if (e.lfu_age > 0 && (ex.lfu_lookups % static_cast<uint64_t>(e.lfu_age)) == 0) {
-                for (int sl = 0; sl < ex.n_slots; ++sl) ex.slot_freq[sl] >>= 1;
-            }
+            const size_t key = ExpertManager::key(layer, x);
+            ex.touch(key, e.lfu_age);
 
             int sl = wave_slot[k];
             if (sl >= 0) {
-                ex.slot_freq[sl] = std::min<uint32_t>(ex.slot_freq[sl] + 1, 0x7fffffffu);
                 ex.slot_last[sl] = ex.lfu_tick;
                 count_uses(e, layer, TORSION_TIER_VRAM, static_cast<uint64_t>(count[x]));
-                h_ptrs[w0 + k] = ex.vram_blob + static_cast<uint64_t>(sl) * ex.slot_stride;
+                h_ptrs[w0 + k] = ex.slot_ptr(sl);
                 continue;
             }
 
-            sl = pick_victim();
+            sl = ex.coldest_slot(UINT64_MAX);
             if (sl < 0) return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: no unpinned VRAM expert slot");
             // The victim's weights are about to be overwritten: it is nobody's slot until the copy is enqueued.
-            if (ex.owner_layer[sl] >= 0) {
-                ex.slot_of[static_cast<size_t>(ex.owner_layer[sl]) * kNExp + ex.owner_exp[sl]] = -1;
-            }
-            ex.owner_layer[sl] = -1;
-            ex.owner_exp[sl] = -1;
+            ex.empty_slot(sl);
             ex.slot_pinned[sl] = 1;
             wave_slot[k] = sl;
 
@@ -1887,11 +1971,7 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
             }
             TRY(ck(cudaEventRecord(ex.ev_slot_ready[sl], cs)));
             // The copy is enqueued: the slot now holds expert x.
-            ex.owner_layer[sl] = layer;
-            ex.owner_exp[sl] = x;
-            ex.slot_of[key] = sl;
-            ex.slot_freq[sl] = 1;
-            ex.slot_last[sl] = ex.lfu_tick;
+            ex.fill_slot(sl, layer, x);
             wave_copied[k] = 1;
             count_uses(e, layer, tier, static_cast<uint64_t>(count[x]));
             e.bytes_in[tier] += eb;
@@ -1936,6 +2016,308 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
     return AK_OK;
 }
 
+// ---- The hybrid pass (qwen4exp_hybrid.cuh): up to kMaxCols columns, experts missing in VRAM computed on the CPU
+
+// One hybrid pass. Layers are launched first and served by the host in the same order, up to kMaxLead behind.
+struct HybridPass {
+    int T = 0;
+    uint64_t first = 0;  // layer l has the number first + l, the pass the number first
+    int launched = 0, served = 0;
+    int flushed = 0;     // layers launched at the last flush
+    int promoted = 0;    // background copies started by this pass
+};
+
+HybridPass begin_hybrid(Q4Engine& e, int T) {
+    Hybrid& hy = e.hy;
+    HybridPass hp;
+    hp.T = T;
+    hp.first = hy.last_layer + 1;
+    hy.last_layer += static_cast<uint64_t>(e.m.cfg.n_layers);
+    hy.pass = hp.first;
+    return hp;
+}
+
+// True if a wait of the running call was given up. Its later results are useless.
+bool gave_up(const Q4Engine& e) { return e.hy.h && hand_load(e.hy.h->aborted) >= e.hy.call; }
+
+ak_status fail_gave_up() {
+    return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: the GPU gave up waiting for experts after %.1f s",
+                        static_cast<double>(kHandWaitNs) * 1e-9);
+}
+
+// Makes the driver start what is queued on a stream.
+ak_status flush(cudaStream_t s) {
+    const cudaError_t q = cudaStreamQuery(s);
+    return q == cudaErrorNotReady ? AK_OK : ck(q);
+}
+
+// Waits until the GPU has posted the layer `number`, which must be launched and flushed.
+ak_status await_post(const Q4Engine& e, uint64_t number) {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto check = t0 + kHostCheck;
+    for (unsigned round = 1; hand_load(e.hy.h->posted) != number; ++round) {
+        torsion::cpu::cpu_pause();
+        if (round % 256 != 0) continue;
+        if (gave_up(e)) return fail_gave_up();
+        const auto now = std::chrono::steady_clock::now();
+        if (now < check) continue;
+        TRY(flush(e.stream));  // also reports a failed kernel
+        if (now - t0 > kHostWait) return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: the GPU does not respond");
+        check = now + kHostCheck;
+    }
+    return AK_OK;
+}
+
+// The launches of a hybrid MoE layer.
+ak_status launch_moe_hybrid(const Q4Engine& e, const Layer& L, const HybridPass& hp, int layer) {
+    const Bufs& b = e.b;
+    cudaStream_t s = e.stream;
+    Handoff* h = e.hy.h;
+    const int pairs = hp.T * kNUsed;
+    const uint64_t number = hp.first + static_cast<uint64_t>(layer);
+    ExpertGroup g;
+    TRY(expert_group_of(L, &g));
+    TRY(launch_router(e, L, hp.T));
+    k_hand_post<<<1, 256, 0, s>>>(b.ids, b.cq, b.cd, h, hp.T, number);
+    TRY(launch_shared_expert(e, L, hp.T));
+    k_hand_table<<<1, kMaxPairs, 0, s>>>(h, b.pair_ptrs, pairs, number, hp.first, b.hand_idle);
+    launch_group(e, L, g, pairs);
+    k_hand_wait<<<1, 1, 0, s>>>(h, number, hp.first, b.hand_idle);
+    k_hand_fetch<<<dim3(kD / 256, pairs), 256, 0, s>>>(h, b.pair_ptrs, b.ybuf);
+    k_moe_reduce<<<dim3(kD / 256, hp.T), 256, 0, s>>>(b.ybuf, b.wts, b.sh, b.sg, b.blk);
+    return AK_OK;
+}
+
+// Turns the background copies that are done into hits. wait: all of them, waiting for the rest.
+ak_status finish_promotions(ExpertManager& ex, bool wait) {
+    while (!ex.promotions.empty()) {
+        const ExpertManager::Promotion c = ex.promotions.front();
+        const cudaEvent_t done = ex.ev_slot_ready[c.slot];
+        const cudaError_t q = wait ? cudaEventSynchronize(done) : cudaEventQuery(done);
+        if (q == cudaErrorNotReady) return AK_OK;
+        TRY(ck(q));
+        ex.slot_copying[c.slot] = 0;
+        if (c.stage >= 0) ex.stage_busy[c.stage] = false;
+        ex.promotions.pop_front();
+    }
+    return AK_OK;
+}
+
+// An expert of the layer being served that is not in VRAM, and the staging slot holding its weights (-1: none).
+struct Missed {
+    int x;
+    int stage;
+};
+
+// Starts background copies of a layer's missed experts, the most used first, each to the slot of an expert used less.
+// Nothing on the GPU reads such a slot: the kernels of earlier layers are done, this layer does not use it (it was not
+// used since tick `layer_tick`), and later layers get their pointers from the cache as it is when they are served.
+ak_status promote(Q4Engine& e, HybridPass& hp, int layer, uint64_t layer_tick, std::vector<Missed>& missed) {
+    ExpertManager& ex = e.ex;
+    TRY(finish_promotions(ex, false));
+    // The budget is spread over the layers, or the first ones would use it up.
+    const int NL = e.m.cfg.n_layers;
+    const int budget = (e.hy.promote_max * (layer + 1) + NL - 1) / NL;
+    if (hp.promoted >= budget || missed.empty()) return AK_OK;
+    std::stable_sort(missed.begin(), missed.end(), [&](const Missed& a, const Missed& b) {
+        return ex.freq[ExpertManager::key(layer, a.x)] > ex.freq[ExpertManager::key(layer, b.x)];
+    });
+    // A copy holds on to its staging slot. Leave enough of them for the next reads, which may not wait for a copy.
+    int stages = kFileStage - kNUsed;
+    for (const bool busy : ex.stage_busy) stages -= busy ? 1 : 0;
+    const uint64_t eb = layer_expert_bytes(e.m.layers[layer]);
+    const int before = hp.promoted;
+    for (const Missed& m : missed) {
+        if (hp.promoted >= budget || ex.promotions.size() >= static_cast<size_t>(e.hy.promote_max)) break;
+        const size_t key = ExpertManager::key(layer, m.x);
+        if (ex.slot_of[key] >= 0) continue;  // its copy is still under way
+        const uint8_t* src = ex.ram_ptr[key];
+        if (!src && (m.stage < 0 || stages <= 0)) continue;
+        const int sl = ex.coldest_slot(layer_tick);
+        if (sl < 0) break;
+        if (ex.owner_layer[sl] >= 0 &&
+            ex.freq[ExpertManager::key(ex.owner_layer[sl], ex.owner_exp[sl])] >= ex.freq[key]) {
+            break;  // nor does any later one beat it
+        }
+        ex.empty_slot(sl);
+        uint8_t* dst = ex.vram_blob + static_cast<uint64_t>(sl) * ex.slot_stride;
+        TRY(ck(cudaMemcpyAsync(dst, src ? src : ex.h_fstage[m.stage], eb, cudaMemcpyHostToDevice, e.copy_stream)));
+        TRY(ck(cudaEventRecord(ex.ev_slot_ready[sl], e.copy_stream)));
+        ex.fill_slot(sl, layer, m.x);
+        ex.slot_copying[sl] = 1;
+        ex.promotions.push_back({sl, src ? -1 : m.stage});
+        if (src) {
+            e.bytes_in[TORSION_TIER_RAM] += eb;
+        } else {
+            ex.stage_busy[m.stage] = true;
+            --stages;
+        }
+        ++hp.promoted;
+        ++e.hy.promoted;
+    }
+    return hp.promoted > before ? flush(e.copy_stream) : AK_OK;
+}
+
+// A pseudo-random bit: splitmix64 of n.
+bool coin(uint64_t n) {
+    uint64_t z = (n + 1) * 0x9e3779b97f4a7c15ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return ((z ^ (z >> 31)) & 1) != 0;
+}
+
+void run_jobs(Hybrid& hy) {
+    if (hy.jobs.empty()) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    hy.pool->run(hy.jobs.data(), static_cast<int>(hy.jobs.size()));
+    hy.cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    hy.jobs.clear();
+}
+
+// The host's part of the next layer, which the GPU has posted: tells the GPU which experts it has in VRAM, computes
+// the others meanwhile, and then starts background copies.
+ak_status serve_layer(Q4Engine& e, HybridPass& hp) {
+    Hybrid& hy = e.hy;
+    ExpertManager& ex = e.ex;
+    Handoff& h = *hy.h;
+    const int layer = hp.served;
+    const Layer& L = e.m.layers[layer];
+    const uint64_t number = hp.first + static_cast<uint64_t>(layer);
+    const int pairs = hp.T * kNUsed;
+    const uint64_t layer_tick = ex.lfu_tick + 1;
+
+    constexpr int kUnseen = -2;
+    std::array<int, kNExp> slot;      // of each expert used here, -1 = not in VRAM
+    slot.fill(kUnseen);
+    std::array<int, kNExp> stage;     // its staging slot, -1 = none
+    stage.fill(-1);
+    std::array<int, kMaxPairs> ids;
+    std::array<int, kMaxPairs> reads;  // experts to read from the files
+    int n_reads = 0;
+    std::array<int, kMaxPairs> waiting;  // the pairs that need them
+    int n_waiting = 0;
+    std::vector<Missed> missed;
+
+    const uint64_t ou = align256(L.e_gate.slice), od = ou + align256(L.e_up.slice);
+    auto add_job = [&](int p, const uint8_t* w) {
+        const int c = p / kNUsed;
+        hy.jobs.push_back({{w, w + ou, w + od},
+                           {L.e_gate.code, L.e_up.code, L.e_down.code},
+                           h.xq + static_cast<size_t>(c) * kD,
+                           h.xd + static_cast<size_t>(c) * (kD / 32),
+                           h.out + static_cast<size_t>(p) * kD});
+    };
+
+    hy.jobs.clear();
+    for (int p = 0; p < pairs; ++p) {
+        const int x = static_cast<const volatile int*>(h.ids)[p];
+        ids[p] = x;
+        TRY(check_expert_id(x));
+        const size_t key = ExpertManager::key(layer, x);
+        if (slot[x] == kUnseen) {
+            ex.touch(key, e.lfu_age);
+            slot[x] = ex.slot_of[key];
+            if (slot[x] >= 0 && ex.slot_copying[slot[x]]) slot[x] = -1;
+            if (slot[x] >= 0) {
+                ex.slot_last[slot[x]] = ex.lfu_tick;
+            } else {
+                missed.push_back({x, -1});
+            }
+        }
+        const uint8_t* ram = ex.ram_ptr[key];
+        count_uses(e, layer, slot[x] >= 0 ? TORSION_TIER_VRAM : ram ? TORSION_TIER_RAM : TORSION_TIER_FILE, 1);
+        const bool scattered = hy.scatter && coin(hy.draws++);
+        if (slot[x] >= 0 && !scattered) {
+            h.ptrs[p] = ex.slot_ptr(slot[x]);
+            continue;
+        }
+        h.ptrs[p] = nullptr;
+        ++hy.cpu_uses;
+        if (ram) {
+            add_job(p, ram);
+            continue;
+        }
+        if (std::find(reads.begin(), reads.begin() + n_reads, x) == reads.begin() + n_reads) reads[n_reads++] = x;
+        waiting[n_waiting++] = p;
+    }
+    hand_store(h.table, number);
+
+    run_jobs(hy);
+    // Experts from the files, as many at a time as there is staging: at least kNUsed (promote leaves them).
+    for (int done = 0; done < n_reads;) {
+        stage.fill(-1);
+        const int first = done;
+        for (int fi = 0; fi < kFileStage && done < n_reads; ++fi) {
+            if (ex.stage_busy[fi]) continue;
+            const int x = reads[done++];
+            TRY(read_expert(e, L, x, ex.h_fstage[fi]));
+            e.bytes_in[TORSION_TIER_FILE] += layer_expert_bytes(L);
+            stage[x] = fi;
+        }
+        if (done == first) return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: no free staging for file-tier experts");
+        for (int i = 0; i < n_waiting; ++i) {
+            const int fi = stage[ids[waiting[i]]];
+            if (fi >= 0) add_job(waiting[i], ex.h_fstage[fi]);
+        }
+        run_jobs(hy);
+    }
+    hand_store(h.outputs, number);
+
+    for (Missed& m : missed) m.stage = stage[m.x];
+    return promote(e, hp, layer, layer_tick, missed);
+}
+
+// Serves the launched layers in order: those already posted, and the next ones too until at most `lead` are left.
+ak_status serve(Q4Engine& e, HybridPass& hp, int lead) {
+    for (; hp.served < hp.launched; ++hp.served) {
+        const uint64_t number = hp.first + static_cast<uint64_t>(hp.served);
+        if (hand_load(e.hy.h->posted) != number) {
+            if (hp.launched - hp.served <= lead) break;
+            if (hp.flushed < hp.launched) {
+                TRY(flush(e.stream));
+                hp.flushed = hp.launched;
+            }
+            TRY(await_post(e, number));
+        }
+        if (gave_up(e)) return fail_gave_up();
+        TRY(serve_layer(e, hp));
+    }
+    return AK_OK;
+}
+
+// One prefill or forward call. However it ends, the pool's workers go to sleep. If it fails, every queued wait is
+// released and both streams run empty first, so that the next call finds the buffers unused.
+class Call {
+public:
+    explicit Call(Q4Engine& engine) : e(engine) { e.hy.call = e.hy.last_layer + 1; }
+    ~Call() {
+        if (!ok) abandon();
+        if (e.hy.pool) e.hy.pool->end();
+    }
+    Call(const Call&) = delete;
+    Call& operator=(const Call&) = delete;
+    bool ok = false;
+
+private:
+    // Sets no error message: the caller has the one that matters.
+    void abandon() {
+        if (e.hy.h) hand_store(e.hy.h->aborted, e.hy.pass);
+        if (!wait_idle(e.stream) || !wait_idle(e.copy_stream)) {
+            e.stuck = true;
+            return;
+        }
+        ExpertManager& ex = e.ex;
+        for (const ExpertManager::Promotion& c : ex.promotions) {
+            if (cudaEventQuery(ex.ev_slot_ready[c.slot]) != cudaSuccess) ex.empty_slot(c.slot);
+            ex.slot_copying[c.slot] = 0;
+            if (c.stage >= 0) ex.stage_busy[c.stage] = false;
+        }
+        ex.promotions.clear();
+    }
+
+    Q4Engine& e;
+};
+
 // §3.6: Per-layer n-gram embedding injection before layer 1's hc_attn mix.
 ak_status ple_block(const Q4Engine& e, int T) {
     const Bufs& b = e.b;
@@ -1979,11 +2361,18 @@ ak_status ple_block(const Q4Engine& e, int T) {
 ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out) {
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
+    const bool hybrid = e.hy.pool && T <= kMaxCols;
+    if (hybrid) {
+        e.hy.pool->begin();
+    } else {
+        TRY(finish_promotions(e.ex, true));
+    }
     // §3.1: token_embd rows (pinned host) -> four streams.
     const uint64_t erb = e.m.embd_row_bytes;
     for (int c = 0; c < T; ++c) std::memcpy(e.h_rows + static_cast<size_t>(c) * erb, e.embd.row(tokens[c]), erb);
     TRY(ck(cudaMemcpyAsync(b.rows, e.h_rows, static_cast<size_t>(T) * erb, cudaMemcpyHostToDevice, s)));
-    // §3.6: gather 16 PLE n-gram rows per token from shard 2 through host I/O (deduped within this chunk).
+    // §3.6: gather 16 PLE n-gram rows per token from shard 2 through host I/O (deduped within this chunk). Before the
+    // launches, so that no kernel waits for them.
     {
         auto tok_at = [&](int rank) -> int32_t {
             if (rank < 0) return -1;
@@ -2016,6 +2405,8 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out) {
     } else {
         k_embed<akd::kQtQ6_K><<<T, 256, 0, s>>>(b.rows, erb, b.R);
     }
+    HybridPass hp;
+    if (hybrid) hp = begin_hybrid(e, T);
     for (int l = 0; l < e.m.cfg.n_layers; ++l) {
         if (l == e.m.cfg.ple_layer) {
             TRY(ple_block(e, T));
@@ -2029,8 +2420,21 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out) {
         }
         k_hc_post<<<dim3(kDH / 256, T), 256, 0, s>>>(b.R, b.blk, b.inj);
         TRY(hc_mix(e, b.R, L.hc_ffn_norm, L.hc_ffn_di, L.hc_ffn_up, false, T));
-        TRY(moe_block(e, L, l, T));
+        if (hybrid) {
+            TRY(serve(e, hp, kMaxLead));
+            TRY(launch_moe_hybrid(e, L, hp, l));
+        } else {
+            TRY(moe_block(e, L, l, T));
+        }
         k_hc_post<<<dim3(kDH / 256, T), 256, 0, s>>>(b.R, b.blk, b.inj);
+        if (hybrid) {
+            hp.launched = l + 1;
+            if (l % kFlushLayers == 0) {
+                TRY(flush(s));
+                hp.flushed = hp.launched;
+            }
+            TRY(serve(e, hp, kMaxLead));
+        }
     }
     TRY(ck(cudaGetLastError()));
     if (n_out > 0) {  // §3.5: output head mixer, LM head, argmax
@@ -2040,7 +2444,16 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out) {
         k_argmax<<<dim3((e.m.cfg.vocab + 4095) / 4096, n_out), 256, 0, s>>>(b.logits, e.m.cfg.vocab, b.best);
         k_argmax_final<<<1, 32, 0, s>>>(b.best, b.arg, n_out);
     }
-    return ck(cudaGetLastError());
+    TRY(ck(cudaGetLastError()));
+    return hybrid ? serve(e, hp, 0) : AK_OK;
+}
+
+// After the last pass of a call: waits for the GPU and checks that it waited for nothing in vain. Background copies may
+// go on.
+ak_status finish_passes(Q4Engine& e) {
+    TRY(ck(cudaStreamSynchronize(e.stream)));
+    if (gave_up(e)) return fail_gave_up();
+    return flush_stall(e);
 }
 
 ak_status reset_state(Q4Engine& e) {
@@ -2210,6 +2623,17 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     TRY(pin(sizeof(const uint8_t*) * kMaxGroups * kMaxPairs, "expert pair tables", &q));
     e->h_pair_ptrs = static_cast<const uint8_t**>(q);
     TRY(init_experts(e.get(), placement, pl->total, free_b, total_b));
+    if (t[kTExpertCompute] != 0 && !e->ex.full_preload) {  // a full preload misses nothing
+        TRY(pin(sizeof(Handoff), "the experts' handoff", &q));
+        std::memset(q, 0, sizeof(Handoff));
+        e->hy.h = static_cast<Handoff*>(q);
+        TRY(ck(cudaMemsetAsync(e->b.hand_idle, 0, sizeof(unsigned long long) * 2, e->stream)));
+        e->hy.scatter = t[kTExpertCompute] == 2;
+        e->hy.promote_max = t[kTPromoteMax];
+        const int threads = t[kTCpuThreads] > 0 ? t[kTCpuThreads]
+                                                : std::min(kCpuThreadsDefault, torsion::cpu::physical_core_count());
+        e->hy.pool.reset(new torsion::cpu::ExpertPool(threads));
+    }
     TRY(ck(cudaStreamSynchronize(e->stream)));
     info->vocab = e->m.cfg.vocab;
     info->n_layers = e->m.cfg.n_layers;
@@ -2252,6 +2676,7 @@ void q_destroy(torsion_engine* e) {
 }
 
 torsion_status use_device(const Q4Engine& e) {
+    if (e.stuck) return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: the GPU did not finish an earlier call");
     const cudaError_t err = cudaSetDevice(e.dev);
     if (err != cudaSuccess) return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: cudaSetDevice: %s", cudaGetErrorString(err));
     return TORSION_OK;
@@ -2290,6 +2715,7 @@ torsion_status q_prefill(torsion_engine* eng, const int32_t* tokens, int32_t n, 
         }
         TRY(use_device(e));
         e.ready = false;
+        Call call(e);
         ak_status st = AK_OK;
         if (start == 0) {
             e.p = 0;
@@ -2308,10 +2734,9 @@ torsion_status q_prefill(torsion_engine* eng, const int32_t* tokens, int32_t n, 
             st = ck(cudaMemcpyAsync(last_logits, e.b.logits, sizeof(float) * e.m.cfg.vocab, cudaMemcpyDeviceToHost,
                                     e.stream));
         }
-        if (st == AK_OK) st = ck(cudaStreamSynchronize(e.stream));
-        if (st == AK_OK) st = ck(cudaStreamSynchronize(e.copy_stream));
-        if (st == AK_OK) st = flush_stall(e);
+        if (st == AK_OK) st = finish_passes(e);
         if (st != AK_OK) return st;
+        call.ok = true;
         e.p = n;
         e.ready = true;
         *first = f0;
@@ -2334,13 +2759,13 @@ torsion_status q_forward(torsion_engine* eng, const int32_t* tokens, int32_t n, 
         TRY(check_tokens(e, tokens, n, "forward"));
         TRY(use_device(e));
         e.ready = false;
+        Call call(e);
         e.seq_tokens.resize(static_cast<size_t>(pos));
         ak_status st = pass(e, tokens, n, pos, n);
         if (st == AK_OK) st = ck(cudaMemcpyAsync(argmax, e.b.arg, sizeof(int32_t) * n, cudaMemcpyDeviceToHost, e.stream));
-        if (st == AK_OK) st = ck(cudaStreamSynchronize(e.stream));
-        if (st == AK_OK) st = ck(cudaStreamSynchronize(e.copy_stream));
-        if (st == AK_OK) st = flush_stall(e);
+        if (st == AK_OK) st = finish_passes(e);
         if (st != AK_OK) return st;
+        call.ok = true;
         e.seq_tokens.insert(e.seq_tokens.end(), tokens, tokens + n);
         e.p += n;
         e.ready = true;
@@ -2386,9 +2811,10 @@ torsion_status q_expert_stats(torsion_engine* eng, torsion_expert_stats* st) {
         st->bytes_in[t] = e.bytes_in[t];
     }
     st->stall_ms = e.stall_ms;
-    st->cpu_ms = 0.0;
-    st->cpu_uses = 0;
-    st->promoted = 0;
+    if (e.hy.h) st->stall_ms += static_cast<double>(e.hy.h->idle_ns[0] + e.hy.h->idle_ns[1]) * 1e-6;
+    st->cpu_ms = e.hy.cpu_ms;
+    st->cpu_uses = e.hy.cpu_uses;
+    st->promoted = e.hy.promoted;
     const int32_t cap = st->n_layers;
     st->n_layers = e.m.cfg.n_layers;
     if (st->layer_hits && cap > 0) {

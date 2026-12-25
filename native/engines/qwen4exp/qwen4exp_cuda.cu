@@ -2305,6 +2305,7 @@ ak_status serve(Q4Engine& e, HybridPass& hp, int lead) {
         const uint64_t number = hp.first + static_cast<uint64_t>(hp.served);
         if (hand_load(e.hy.h->posted) != number) {
             if (hp.launched - hp.served <= lead) break;
+            TRY(ck(cudaGetLastError()));  // a launch that failed: its layer may never be posted
             if (hp.flushed < hp.launched) {
                 TRY(flush(e.stream));
                 hp.flushed = hp.launched;
@@ -2323,7 +2324,10 @@ class Call {
 public:
     explicit Call(Q4Engine& engine) : e(engine) { e.hy.call = e.hy.last_layer + 1; }
     ~Call() {
-        if (!ok) abandon();
+        if (!ok) {
+            abandon();
+            cudaGetLastError();  // a failed launch would fail the next call as well
+        }
         if (e.hy.pool) e.hy.pool->end();
     }
     Call(const Call&) = delete;

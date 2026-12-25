@@ -1014,10 +1014,11 @@ struct ExpertManager {
     cudaEvent_t ev_fstage_done[kFileStage] = {};
     int fstage_next = 0;
 
-    // Compute-stream stall timing: a pool of timing events recorded on the compute stream around each
-    // cudaStreamWaitEvent(ev_slot_ready) and around the gap while the host schedules a wave's misses. Pairs
-    // (start, end) are read once the compute stream has passed them (after the next ev_ids sync, or at the end
-    // of a pass) and the pool is reused.
+    // Compute-stream stall timing where the experts are copied: a pool of timing events recorded on the compute
+    // stream, read in pairs (start, end) once the stream has passed them (after the next ev_ids sync, or at the end of
+    // a pass); then the pool is reused. A wide pass records one pair per wave around the gap while the host schedules
+    // the wave's misses, and one around each cudaStreamWaitEvent(ev_slot_ready). A narrow pass records one pair per
+    // wave with misses: from the launch of the hits, over the scheduling, to the end of the wait for all copies.
     std::vector<cudaEvent_t> ev_stall;
     std::vector<std::pair<int, int>> stall_pairs;  // recorded, not yet read
     int stall_next = 0;
@@ -1591,54 +1592,106 @@ ak_status attn_block(const Q4Engine& e, const Layer& L, int T, int pos0) {
     return gemv(e, L.o, b.oq, b.od, b.blk, kD, T);
 }
 
-// Runs one group of a layer's experts on every column that chose them (T <= kMaxCols), straight into ybuf: gate + up,
-// activation and down, one launch each. weights[x] is expert x's place in VRAM, null if x is not in this group (its
-// pairs are left to another one). group numbers the layer's groups from 0: each has a host table of its own, because
-// its copy may still be queued when the next one is filled.
-ak_status expert_group(const Q4Engine& e, const Layer& L, int T, int group,
-                       const std::array<const uint8_t*, kNExp>& weights) {
-    const Bufs& b = e.b;
-    cudaStream_t s = e.stream;
-    const int pairs = T * kNUsed;
-    const uint8_t** h = e.h_pair_ptrs + static_cast<size_t>(group) * kMaxPairs;
-    for (int p = 0; p < pairs; ++p) h[p] = weights[e.h_ids[p]];
-    TRY(ck(cudaMemcpyAsync(b.pair_ptrs, h, sizeof(const uint8_t*) * pairs, cudaMemcpyHostToDevice, s)));
-    const GroupFn gate_up = group_fn<2>(L.e_gate.code), gate = group_fn<1>(L.e_gate.code);
-    const GroupFn up = group_fn<1>(L.e_up.code), down = group_fn<1>(L.e_down.code);
-    if (!gate_up || !gate || !up || !down) {
+// The launches of a group of experts in a pass of few columns, straight into ybuf: gate + up, activation and down over
+// the layer's pairs, with the weights b.pair_ptrs names when they run (null: the pair is left out).
+struct ExpertGroup {
+    GroupFn gate_up = nullptr, up = nullptr, down = nullptr;  // without `up`, gate_up computes both matrices
+};
+
+ak_status expert_group_of(const Layer& L, ExpertGroup* g) {
+    const bool fused = L.e_gate.code == L.e_up.code;
+    g->gate_up = fused ? group_fn<2>(L.e_gate.code) : group_fn<1>(L.e_gate.code);
+    g->up = fused ? nullptr : group_fn<1>(L.e_up.code);
+    g->down = group_fn<1>(L.e_down.code);
+    if (!g->gate_up || !(fused || g->up) || !g->down) {
         return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no grouped q8_1 GEMV for weight codes %d, %d, %d",
                             L.e_gate.code, L.e_up.code, L.e_down.code);
     }
-    const uint64_t ou = align256(L.e_gate.slice), od = ou + align256(L.e_up.slice);
-    if (L.e_gate.code == L.e_up.code) {
-        gate_up(b.pair_ptrs, 0, ou, kNUsed, b.cq, b.cd, b.eg, b.eu, kFf, kD, pairs, s);
-    } else {
-        gate(b.pair_ptrs, 0, 0, kNUsed, b.cq, b.cd, b.eg, nullptr, kFf, kD, pairs, s);
-        up(b.pair_ptrs, ou, 0, kNUsed, b.cq, b.cd, b.eu, nullptr, kFf, kD, pairs, s);
-    }
-    k_swiglu_expert_group<<<dim3(kFf / 256, pairs), 256, 0, s>>>(b.pair_ptrs, b.eg, b.eu, b.esq, b.esd);
-    down(b.pair_ptrs, od, 0, 1, b.esq, b.esd, b.ybuf, nullptr, kD, kFf, pairs, s);
     return AK_OK;
 }
 
-// MoE + shared expert (facts §3.9): VRAM slot cache (LFU with aging) + pinned RAM tier + file-tier reads, all H2D
-// copies on copy_stream with event sync before the experts' GEMVs. A pass of up to kMaxCols columns runs them in
-// groups (expert_group), a prompt chunk one expert at a time through the GPU indirection table.
+void launch_group(const Q4Engine& e, const Layer& L, const ExpertGroup& g, int pairs) {
+    const Bufs& b = e.b;
+    cudaStream_t s = e.stream;
+    const uint64_t ou = align256(L.e_gate.slice), od = ou + align256(L.e_up.slice);
+    g.gate_up(b.pair_ptrs, 0, ou, kNUsed, b.cq, b.cd, b.eg, b.eu, kFf, kD, pairs, s);
+    if (g.up) g.up(b.pair_ptrs, ou, 0, kNUsed, b.cq, b.cd, b.eu, nullptr, kFf, kD, pairs, s);
+    k_swiglu_expert_group<<<dim3(kFf / 256, pairs), 256, 0, s>>>(b.pair_ptrs, b.eg, b.eu, b.esq, b.esd);
+    g.down(b.pair_ptrs, od, 0, 1, b.esq, b.esd, b.ybuf, nullptr, kD, kFf, pairs, s);
+}
+
+// Runs one group of a layer's experts on every column that chose them (T <= kMaxCols). weights[x] is expert x's place
+// in VRAM, null if x is not in this group (its pairs are left to another one). group numbers the layer's groups from
+// 0: each has a host table of its own, because its copy may still be queued when the next one is filled.
+ak_status expert_group(const Q4Engine& e, const Layer& L, int T, int group,
+                       const std::array<const uint8_t*, kNExp>& weights) {
+    if (group >= kMaxGroups) {
+        return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: more than %d groups of experts in a layer", kMaxGroups);
+    }
+    ExpertGroup g;
+    TRY(expert_group_of(L, &g));
+    const int pairs = T * kNUsed;
+    const uint8_t** h = e.h_pair_ptrs + static_cast<size_t>(group) * kMaxPairs;
+    for (int p = 0; p < pairs; ++p) h[p] = weights[e.h_ids[p]];
+    TRY(ck(cudaMemcpyAsync(e.b.pair_ptrs, h, sizeof(const uint8_t*) * pairs, cudaMemcpyHostToDevice, e.stream)));
+    launch_group(e, L, g, pairs);
+    return AK_OK;
+}
+
+// Runs one expert on the n columns that chose it, b.idx[start ..], in a pass of many columns (n_sel uses in the
+// layer). ptrs[at] is its place in VRAM.
+ak_status run_expert(const Q4Engine& e, const Layer& L, const uint8_t* const* ptrs, int at, int start, int n,
+                     int n_sel) {
+    const Bufs& b = e.b;
+    cudaStream_t s = e.stream;
+    const uint64_t ou = align256(L.e_gate.slice), od = ou + align256(L.e_up.slice);
+    k_gather_q8<<<n, 256, 0, s>>>(b.cq, b.cd, b.idx + start, b.xgq, b.xgd, kD);
+    TRY(gemv_ind(e, L.e_gate.code, ptrs, at, 0, b.xgq, b.xgd, b.eg, kFf, kFf, kD, n));
+    TRY(gemv_ind(e, L.e_up.code, ptrs, at, ou, b.xgq, b.xgd, b.eu, kFf, kFf, kD, n));
+    k_swiglu_expert<<<dim3(kFf / 256, n), 256, 0, s>>>(b.eg, b.eu, b.esq, b.esd, kFf);
+    TRY(gemv_ind(e, L.e_down.code, ptrs, at, od, b.esq, b.esd, b.edn, kD, kD, kFf, n));
+    k_scatter<<<n, 256, 0, s>>>(b.edn, b.idx + n_sel + start, b.ybuf);
+    return AK_OK;
+}
+
+ak_status launch_router(const Q4Engine& e, const Layer& L, int T) {
+    TRY(fgemv(e, L.router, e.b.cur, e.b.rlog, kNExp, T));
+    k_router<<<T, 32, 0, e.stream>>>(e.b.rlog, e.b.ids, e.b.wts);
+    return AK_OK;
+}
+
+ak_status launch_shared_expert(const Q4Engine& e, const Layer& L, int T) {
+    const Bufs& b = e.b;
+    TRY(fgemv(e, L.sh_gate_inp, b.cur, b.sg, 1, T));
+    TRY(gemv(e, L.sh_gate, b.cq, b.cd, b.gs, kFf, T));
+    TRY(gemv(e, L.sh_up, b.cq, b.cd, b.us, kFf, T));
+    k_swiglu<<<dim3(kFf / 256, T), 256, 0, e.stream>>>(b.gs, b.us, b.swq, b.swd, kFf);
+    return gemv(e, L.sh_down, b.swq, b.swd, b.sh, kD, T);
+}
+
+ak_status check_expert_id(int x) {
+    if (x >= 0 && x < kNExp) return AK_OK;
+    return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: router chose expert %d", x);
+}
+
+void count_uses(Q4Engine& e, int layer, int tier, uint64_t n) {
+    e.hits[tier] += n;
+    e.layer_hits[static_cast<size_t>(layer) * 3 + tier] += n;
+}
+
+// MoE + shared expert (facts §3.9) with every expert on the GPU: VRAM slot cache (LFU with aging) + pinned RAM tier +
+// file-tier reads, all H2D copies on copy_stream with event sync before the experts' GEMVs. A pass of up to kMaxCols
+// columns runs them in groups (expert_group), a prompt chunk one expert at a time through the GPU indirection table.
 ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
     cudaStream_t cs = e.copy_stream;
     ExpertManager& ex = e.ex;
-    TRY(fgemv(e, L.router, b.cur, b.rlog, kNExp, T));
-    k_router<<<T, 32, 0, s>>>(b.rlog, b.ids, b.wts);
+    TRY(launch_router(e, L, T));
     TRY(ck(cudaMemcpyAsync(e.h_ids, b.ids, sizeof(int) * T * kNUsed, cudaMemcpyDeviceToHost, s)));
     TRY(ck(cudaEventRecord(e.ev_ids, s)));
     // Shared expert runs on GPU while the CPU groups router ids and schedules H2D expert copies.
-    TRY(fgemv(e, L.sh_gate_inp, b.cur, b.sg, 1, T));
-    TRY(gemv(e, L.sh_gate, b.cq, b.cd, b.gs, kFf, T));
-    TRY(gemv(e, L.sh_up, b.cq, b.cd, b.us, kFf, T));
-    k_swiglu<<<dim3(kFf / 256, T), 256, 0, s>>>(b.gs, b.us, b.swq, b.swd, kFf);
-    TRY(gemv(e, L.sh_down, b.swq, b.swd, b.sh, kD, T));
+    TRY(launch_shared_expert(e, L, T));
     TRY(ck(cudaEventSynchronize(e.ev_ids)));
     // The compute stream has passed the previous layer's stall events (they precede ev_ids on it).
     TRY(flush_stall(e));
@@ -1647,9 +1700,7 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
     std::array<int, kNExp> count{};
     for (int i = 0; i < T * kNUsed; ++i) {
         const int ex_id = e.h_ids[i];
-        if (ex_id < 0 || ex_id >= kNExp) {
-            return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: router chose expert %d", ex_id);
-        }
+        TRY(check_expert_id(ex_id));
         ++count[ex_id];
     }
     std::array<int, kNExp + 1> start{};
@@ -1671,7 +1722,6 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
     for (int x = 0; x < kNExp; ++x) {
         if (count[x]) used.push_back(x);
     }
-    const uint64_t og = 0, ou = align256(L.e_gate.slice), od = ou + align256(L.e_up.slice);
     const uint64_t eb = layer_expert_bytes(L);
     const uint8_t** h_ptrs = e.h_wave_ptrs + static_cast<size_t>(layer) * kNExp;
     const uint8_t** d_ptrs = b.wave_ptrs + static_cast<size_t>(layer) * kNExp;
@@ -1681,8 +1731,7 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
         for (size_t j = 0; j < used.size(); ++j) {
             const int x = used[j];
             weights[x] = h_ptrs[j] = ex.preload_ptr[static_cast<size_t>(layer) * kNExp + x];
-            e.hits[TORSION_TIER_VRAM] += static_cast<uint64_t>(count[x]);
-            e.layer_hits[static_cast<size_t>(layer) * 3 + TORSION_TIER_VRAM] += static_cast<uint64_t>(count[x]);
+            count_uses(e, layer, TORSION_TIER_VRAM, static_cast<uint64_t>(count[x]));
         }
         if (grouped) {
             TRY(expert_group(e, L, T, 0, weights));
@@ -1690,13 +1739,7 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
             TRY(ck(cudaMemcpyAsync(d_ptrs, h_ptrs, sizeof(const uint8_t*) * used.size(), cudaMemcpyHostToDevice, s)));
             for (size_t j = 0; j < used.size(); ++j) {
                 const int x = used[j];
-                const int n = count[x];
-                k_gather_q8<<<n, 256, 0, s>>>(b.cq, b.cd, b.idx + start[x], b.xgq, b.xgd, kD);
-                TRY(gemv_ind(e, L.e_gate.code, d_ptrs, static_cast<int>(j), og, b.xgq, b.xgd, b.eg, kFf, kFf, kD, n));
-                TRY(gemv_ind(e, L.e_up.code, d_ptrs, static_cast<int>(j), ou, b.xgq, b.xgd, b.eu, kFf, kFf, kD, n));
-                k_swiglu_expert<<<dim3(kFf / 256, n), 256, 0, s>>>(b.eg, b.eu, b.esq, b.esd, kFf);
-                TRY(gemv_ind(e, L.e_down.code, d_ptrs, static_cast<int>(j), od, b.esq, b.esd, b.edn, kD, kD, kFf, n));
-                k_scatter<<<n, 256, 0, s>>>(b.edn, b.idx + n_sel + start[x], b.ybuf);
+                TRY(run_expert(e, L, d_ptrs, static_cast<int>(j), start[x], count[x], n_sel));
             }
         }
         k_moe_reduce<<<dim3(kD / 256, T), 256, 0, s>>>(b.ybuf, b.wts, b.sh, b.sg, b.blk);
@@ -1810,8 +1853,7 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
             if (sl >= 0) {
                 ex.slot_freq[sl] = std::min<uint32_t>(ex.slot_freq[sl] + 1, 0x7fffffffu);
                 ex.slot_last[sl] = ex.lfu_tick;
-                e.hits[TORSION_TIER_VRAM] += static_cast<uint64_t>(count[x]);
-                e.layer_hits[static_cast<size_t>(layer) * 3 + TORSION_TIER_VRAM] += static_cast<uint64_t>(count[x]);
+                count_uses(e, layer, TORSION_TIER_VRAM, static_cast<uint64_t>(count[x]));
                 h_ptrs[w0 + k] = ex.vram_blob + static_cast<uint64_t>(sl) * ex.slot_stride;
                 continue;
             }
@@ -1851,8 +1893,7 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
             ex.slot_freq[sl] = 1;
             ex.slot_last[sl] = ex.lfu_tick;
             wave_copied[k] = 1;
-            e.hits[tier] += static_cast<uint64_t>(count[x]);
-            e.layer_hits[static_cast<size_t>(layer) * 3 + tier] += static_cast<uint64_t>(count[x]);
+            count_uses(e, layer, tier, static_cast<uint64_t>(count[x]));
             e.bytes_in[tier] += eb;
         }
 
@@ -1877,7 +1918,6 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
         ex.stall_pairs.emplace_back(gap0, gap1);
         for (size_t k = 0; k < wn; ++k) {
             const int x = used[w0 + k];
-            const int n = count[x];
             const int sl = wave_slot[k];
             if (wave_copied[k]) {  // stall, part 2: the compute stream waits for this expert's copy
                 int w_a = -1, w_z = -1;
@@ -1886,12 +1926,7 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
                 TRY(stall_mark(&w_z));
                 ex.stall_pairs.emplace_back(w_a, w_z);
             }
-            k_gather_q8<<<n, 256, 0, s>>>(b.cq, b.cd, b.idx + start[x], b.xgq, b.xgd, kD);
-            TRY(gemv_ind(e, L.e_gate.code, d_ptrs, static_cast<int>(w0 + k), og, b.xgq, b.xgd, b.eg, kFf, kFf, kD, n));
-            TRY(gemv_ind(e, L.e_up.code, d_ptrs, static_cast<int>(w0 + k), ou, b.xgq, b.xgd, b.eu, kFf, kFf, kD, n));
-            k_swiglu_expert<<<dim3(kFf / 256, n), 256, 0, s>>>(b.eg, b.eu, b.esq, b.esd, kFf);
-            TRY(gemv_ind(e, L.e_down.code, d_ptrs, static_cast<int>(w0 + k), od, b.esq, b.esd, b.edn, kD, kD, kFf, n));
-            k_scatter<<<n, 256, 0, s>>>(b.edn, b.idx + n_sel + start[x], b.ybuf);
+            TRY(run_expert(e, L, d_ptrs, static_cast<int>(w0 + k), start[x], count[x], n_sel));
             TRY(ck(cudaEventRecord(ex.ev_slot_used[sl], s)));
         }
         for (int sl : wave_slot) ex.slot_pinned[sl] = 0;

@@ -1259,6 +1259,40 @@ fn qwen4exp_sparse_switch_boundaries_are_bitwise() {
     );
 }
 
+/// Decoding from a dense prompt into sparse attention (rank 2051), with the experts missing in VRAM
+/// on the CPU, gives the logits of `expert_compute` 0. The first engine is the hybrid one: run alone,
+/// this test launches the sparse kernels for the first time in the middle of a decode step.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_decode_crosses_into_sparse_attention() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tasks = load_reference();
+    let toks = &tasks
+        .iter()
+        .find(|t| t.name == "write tests")
+        .expect("write tests")
+        .prompt_tokens[..2056];
+    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let run = |mode: i32| {
+        let mut eng = create_with_placement(&desc, MAX_SEQ, &[("expert_compute", mode)], &pl);
+        let first = 2046;
+        eng.prefill(&toks[..first], 0, &[], false).expect("prefill");
+        let logits: Vec<Vec<u32>> = (first..toks.len())
+            .map(|pos| logits_from(&mut eng, &toks[..=pos], pos))
+            .collect();
+        (logits, eng.expert_stats().expect("expert_stats").cpu_uses)
+    };
+    let (hybrid, on_cpu) = run(1);
+    let (copied, none) = run(0);
+    assert!(on_cpu > 0);
+    assert_eq!(none, 0);
+    for (k, (a, b)) in hybrid.iter().zip(&copied).enumerate() {
+        assert!(a == b, "the logits of rank {} differ", 2046 + k);
+    }
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]

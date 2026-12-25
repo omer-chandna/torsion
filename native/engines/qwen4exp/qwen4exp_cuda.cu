@@ -52,6 +52,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -847,6 +848,18 @@ using LlIndFn = void (*)(const uint8_t* const*, int, size_t, const int8_t*, cons
                          cudaStream_t);
 using FFn = void (*)(const uint8_t*, const float*, float*, int, int, int, int, cudaStream_t);
 
+// A launch function and the kernel it launches, which load_kernels needs.
+template <class Fn>
+struct Launcher {
+    Fn launch = nullptr;
+    const void* kernel = nullptr;
+};
+
+template <class... A>
+const void* kernel_of(void (*k)(A...)) {
+    return reinterpret_cast<const void*>(k);
+}
+
 template <int code, int NC>
 void ll_launch(const uint8_t* W, const int8_t* xq, const float* xd, float* y, int ystride, int rows, int K, int ncols,
                cudaStream_t s) {
@@ -879,14 +892,14 @@ void f_launch(const uint8_t* W, const float* x, float* y, int ystride, int rows,
     k_fgemv<code, NC><<<grid, 128, 0, s>>>(W, x, y, ystride, rows, K, ncols);
 }
 
+template <int code, int... I>
+std::array<Launcher<LlFn>, kMaxCols> ll_launchers(std::integer_sequence<int, I...>) {
+    return {{{&ll_launch<code, I + 1>, kernel_of(k_gemv_ll<code, I + 1>)}...}};
+}
+
 template <int code>
-const std::array<LlFn, kMaxCols>& ll_table() {
-    static const std::array<LlFn, kMaxCols> t = {
-        &ll_launch<code, 1>,  &ll_launch<code, 2>,  &ll_launch<code, 3>,  &ll_launch<code, 4>,
-        &ll_launch<code, 5>,  &ll_launch<code, 6>,  &ll_launch<code, 7>,  &ll_launch<code, 8>,
-        &ll_launch<code, 9>,  &ll_launch<code, 10>, &ll_launch<code, 11>, &ll_launch<code, 12>,
-        &ll_launch<code, 13>, &ll_launch<code, 14>, &ll_launch<code, 15>, &ll_launch<code, 16>,
-    };
+const std::array<Launcher<LlFn>, kMaxCols>& ll_table() {
+    static const auto t = ll_launchers<code>(std::make_integer_sequence<int, kMaxCols>());
     return t;
 }
 
@@ -901,24 +914,32 @@ const std::array<LlIndFn, kMaxCols>& ll_ind_table() {
     return t;
 }
 
+template <int code, int... I>
+std::array<Launcher<FFn>, kMaxCols> f_launchers(std::integer_sequence<int, I...>) {
+    return {{{&f_launch<code, I + 1>, kernel_of(k_fgemv<code, I + 1>)}...}};
+}
+
 template <int code>
-const std::array<FFn, kMaxCols>& f_table() {
-    static const std::array<FFn, kMaxCols> t = {
-        &f_launch<code, 1>,  &f_launch<code, 2>,  &f_launch<code, 3>,  &f_launch<code, 4>,
-        &f_launch<code, 5>,  &f_launch<code, 6>,  &f_launch<code, 7>,  &f_launch<code, 8>,
-        &f_launch<code, 9>,  &f_launch<code, 10>, &f_launch<code, 11>, &f_launch<code, 12>,
-        &f_launch<code, 13>, &f_launch<code, 14>, &f_launch<code, 15>, &f_launch<code, 16>,
-    };
+const std::array<Launcher<FFn>, kMaxCols>& f_table() {
+    static const auto t = f_launchers<code>(std::make_integer_sequence<int, kMaxCols>());
     return t;
 }
 
-const std::array<LlFn, kMaxCols>* ll_fns(int code) {
+const std::array<Launcher<LlFn>, kMaxCols>* ll_fns(int code) {
     switch (code) {
         case akd::kQtQ8_0: return &ll_table<akd::kQtQ8_0>();
         case akd::kQtQ4_K: return &ll_table<akd::kQtQ4_K>();
         case akd::kQtQ5_K: return &ll_table<akd::kQtQ5_K>();
         case akd::kQtQ6_K: return &ll_table<akd::kQtQ6_K>();
         case akd::kQtIQ4_XS: return &ll_table<akd::kQtIQ4_XS>();
+        default: return nullptr;
+    }
+}
+
+const std::array<Launcher<FFn>, kMaxCols>* f_fns(int code) {
+    switch (code) {
+        case akd::kQtF32: return &f_table<akd::kQtF32>();
+        case akd::kQtBF16: return &f_table<akd::kQtBF16>();
         default: return nullptr;
     }
 }
@@ -934,15 +955,20 @@ const std::array<LlIndFn, kMaxCols>* ll_ind_fns(int code) {
     }
 }
 
+template <int code, int N>
+Launcher<GroupFn> group_launcher() {
+    return {&group_launch<code, N>, kernel_of(k_expert_gemv_group<code, N>)};
+}
+
 template <int N>
-GroupFn group_fn(int code) {
+Launcher<GroupFn> group_fn(int code) {
     switch (code) {
-        case akd::kQtQ8_0: return &group_launch<akd::kQtQ8_0, N>;
-        case akd::kQtQ4_K: return &group_launch<akd::kQtQ4_K, N>;
-        case akd::kQtQ5_K: return &group_launch<akd::kQtQ5_K, N>;
-        case akd::kQtQ6_K: return &group_launch<akd::kQtQ6_K, N>;
-        case akd::kQtIQ4_XS: return &group_launch<akd::kQtIQ4_XS, N>;
-        default: return nullptr;
+        case akd::kQtQ8_0: return group_launcher<akd::kQtQ8_0, N>();
+        case akd::kQtQ4_K: return group_launcher<akd::kQtQ4_K, N>();
+        case akd::kQtQ5_K: return group_launcher<akd::kQtQ5_K, N>();
+        case akd::kQtQ6_K: return group_launcher<akd::kQtQ6_K, N>();
+        case akd::kQtIQ4_XS: return group_launcher<akd::kQtIQ4_XS, N>();
+        default: return {};
     }
 }
 
@@ -1587,11 +1613,13 @@ ak_status flush_stall(Q4Engine& e) {
 }
 
 // ---- Passes
+//
+// Every kernel launched from here on in a pass of up to kMaxCols columns must be in load_kernels.
 
 ak_status gemv(const Q4Engine& e, const Mat& m, const int8_t* xq, const float* xd, float* y, int ystride, int ncols) {
-    const std::array<LlFn, kMaxCols>* t = ll_fns(m.code);
+    const std::array<Launcher<LlFn>, kMaxCols>* t = ll_fns(m.code);
     if (!t) return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no q8_1 GEMV for weight code %d", m.code);
-    (*t)[e.gemv_nc - 1](m.w, xq, xd, y, ystride, m.rows, m.K, ncols, e.stream);
+    (*t)[e.gemv_nc - 1].launch(m.w, xq, xd, y, ystride, m.rows, m.K, ncols, e.stream);
     return AK_OK;
 }
 
@@ -1604,15 +1632,10 @@ ak_status gemv_ind(const Q4Engine& e, int code, const uint8_t* const* ptrs, int 
 }
 
 ak_status fgemv(const Q4Engine& e, const Mat& m, const float* x, float* y, int ystride, int ncols) {
-    if (m.code == akd::kQtF32) {
-        f_table<akd::kQtF32>()[e.gemv_nc - 1](m.w, x, y, ystride, m.rows, m.K, ncols, e.stream);
-        return AK_OK;
-    }
-    if (m.code == akd::kQtBF16) {
-        f_table<akd::kQtBF16>()[e.gemv_nc - 1](m.w, x, y, ystride, m.rows, m.K, ncols, e.stream);
-        return AK_OK;
-    }
-    return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no f32-activation GEMV for weight code %d", m.code);
+    const std::array<Launcher<FFn>, kMaxCols>* t = f_fns(m.code);
+    if (!t) return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no f32-activation GEMV for weight code %d", m.code);
+    (*t)[e.gemv_nc - 1].launch(m.w, x, y, ystride, m.rows, m.K, ncols, e.stream);
+    return AK_OK;
 }
 
 const float* fp(const Mat& m) { return reinterpret_cast<const float*>(m.w); }
@@ -1713,15 +1736,15 @@ ak_status attn_block(const Q4Engine& e, const Layer& L, int T, int pos0) {
 // The launches of a group of experts in a pass of few columns, straight into ybuf: gate + up, activation and down over
 // the layer's pairs, with the weights b.pair_ptrs names when they run (null: the pair is left out).
 struct ExpertGroup {
-    GroupFn gate_up = nullptr, up = nullptr, down = nullptr;  // without `up`, gate_up computes both matrices
+    Launcher<GroupFn> gate_up, up, down;  // without `up`, gate_up computes both matrices
 };
 
 ak_status expert_group_of(const Layer& L, ExpertGroup* g) {
     const bool fused = L.e_gate.code == L.e_up.code;
     g->gate_up = fused ? group_fn<2>(L.e_gate.code) : group_fn<1>(L.e_gate.code);
-    g->up = fused ? nullptr : group_fn<1>(L.e_up.code);
+    g->up = fused ? Launcher<GroupFn>{} : group_fn<1>(L.e_up.code);
     g->down = group_fn<1>(L.e_down.code);
-    if (!g->gate_up || !(fused || g->up) || !g->down) {
+    if (!g->gate_up.launch || !(fused || g->up.launch) || !g->down.launch) {
         return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no grouped q8_1 GEMV for weight codes %d, %d, %d",
                             L.e_gate.code, L.e_up.code, L.e_down.code);
     }
@@ -1732,10 +1755,10 @@ void launch_group(const Q4Engine& e, const Layer& L, const ExpertGroup& g, int p
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
     const uint64_t ou = align256(L.e_gate.slice), od = ou + align256(L.e_up.slice);
-    g.gate_up(b.pair_ptrs, 0, ou, kNUsed, b.cq, b.cd, b.eg, b.eu, kFf, kD, pairs, s);
-    if (g.up) g.up(b.pair_ptrs, ou, 0, kNUsed, b.cq, b.cd, b.eu, nullptr, kFf, kD, pairs, s);
+    g.gate_up.launch(b.pair_ptrs, 0, ou, kNUsed, b.cq, b.cd, b.eg, b.eu, kFf, kD, pairs, s);
+    if (g.up.launch) g.up.launch(b.pair_ptrs, ou, 0, kNUsed, b.cq, b.cd, b.eu, nullptr, kFf, kD, pairs, s);
     k_swiglu_expert_group<<<dim3(kFf / 256, pairs), 256, 0, s>>>(b.pair_ptrs, b.eg, b.eu, b.esq, b.esd);
-    g.down(b.pair_ptrs, od, 0, 1, b.esq, b.esd, b.ybuf, nullptr, kD, kFf, pairs, s);
+    g.down.launch(b.pair_ptrs, od, 0, 1, b.esq, b.esd, b.ybuf, nullptr, kD, kFf, pairs, s);
 }
 
 // Runs one group of a layer's experts on every column that chose them (T <= kMaxCols). weights[x] is expert x's place
@@ -2073,7 +2096,7 @@ ak_status await_post(const Q4Engine& e, uint64_t number) {
     return AK_OK;
 }
 
-// The launches of a hybrid MoE layer.
+// The launches of a hybrid MoE layer. Its kernels, like all others of a hybrid pass, are loaded by load_kernels.
 ak_status launch_moe_hybrid(const Q4Engine& e, const Layer& L, const HybridPass& hp, int layer) {
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
@@ -2457,6 +2480,49 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out) {
     return hybrid ? serve(e, hp, 0) : AK_OK;
 }
 
+// Loads the kernels a hybrid pass can launch; codes: the formats of the dense matrices. CUDA loads a kernel when it is
+// first used, and that may wait for the GPU to be idle (NVIDIA's "Lazy Loading" guide). While a kernel waits for the
+// host, the GPU never is: the host would sit in the launch until the wait is given up.
+ak_status load_kernels(const Q4Engine& e, const std::set<int>& codes) {
+    std::vector<const void*> kernels = {
+        e.m.embd_code == akd::kQtQ5_K ? kernel_of(k_embed<akd::kQtQ5_K>) : kernel_of(k_embed<akd::kQtQ6_K>),
+        // PLE
+        e.m.ple_code == akd::kQtIQ4_NL ? kernel_of(k_ple_dequant<akd::kQtIQ4_NL>)
+                                       : kernel_of(k_ple_dequant<akd::kQtQ8_0>),
+        kernel_of(k_ple_gate_norm), kernel_of(k_ple_conv_add),
+        // Hyper-connections
+        kernel_of(k_hc_norm), kernel_of(k_hc_lo), kernel_of(k_hc_pre<false>), kernel_of(k_hc_pre<true>),
+        kernel_of(k_hc_post),
+        // GDN
+        kernel_of(k_gdn_conv), kernel_of(k_gdn), kernel_of(k_gdn_gated_norm),
+        // Attention, dense and sparse
+        kernel_of(k_idx_store_raw), kernel_of(k_idx_pool), kernel_of(k_attn_prep), kernel_of(k_attn),
+        kernel_of(k_idx_q_prep), kernel_of(k_idx_score), kernel_of(k_idx_topk), kernel_of(k_attn_sparse),
+        kernel_of(k_quant),
+        // MoE and handoff
+        kernel_of(k_router), kernel_of(k_swiglu), kernel_of(k_swiglu_expert_group), kernel_of(k_moe_reduce),
+        kernel_of(k_hand_post), kernel_of(k_hand_table), kernel_of(k_hand_wait), kernel_of(k_hand_fetch),
+        // Output
+        kernel_of(k_argmax), kernel_of(k_argmax_final),
+    };
+    for (const int code : codes) {
+        if (const auto* t = ll_fns(code)) kernels.push_back((*t)[e.gemv_nc - 1].kernel);
+        if (const auto* t = f_fns(code)) kernels.push_back((*t)[e.gemv_nc - 1].kernel);
+    }
+    for (const Layer& L : e.m.layers) {
+        ExpertGroup g;
+        TRY(expert_group_of(L, &g));
+        for (const Launcher<GroupFn>& f : {g.gate_up, g.up, g.down}) {
+            if (f.kernel) kernels.push_back(f.kernel);
+        }
+    }
+    for (const void* k : kernels) {
+        cudaFuncAttributes unused;  // asking for them loads the kernel
+        TRY(ck(cudaFuncGetAttributes(&unused, k)));
+    }
+    return AK_OK;
+}
+
 // After the last pass of a call: waits for the GPU and checks that it waited for nothing in vain. Background copies may
 // go on.
 ak_status finish_passes(Q4Engine& e) {
@@ -2596,7 +2662,11 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     WeightPlan wp;
     TRY(describe(pl->h, &e->m, &wp));
     TRY(load_weights(e.get(), wp));
-    auto bind = [&](Mat& mm) { mm.w = e->wblob + mm.off; };
+    std::set<int> codes;
+    auto bind = [&](Mat& mm) {
+        mm.w = e->wblob + mm.off;
+        codes.insert(mm.code);
+    };
     for (Layer& L : e->m.layers) {
         for (Mat* mm : {&L.hc_attn_norm, &L.hc_attn_di, &L.hc_attn_up, &L.hc_ffn_norm, &L.hc_ffn_di, &L.hc_ffn_up,
                         &L.qkvz, &L.ba, &L.conv_w, &L.dt_bias, &L.ssm_a, &L.ssm_norm, &L.ssm_out, &L.q, &L.k, &L.v,
@@ -2642,6 +2712,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
         const int threads = t[kTCpuThreads] > 0 ? t[kTCpuThreads]
                                                 : std::min(kCpuThreadsDefault, torsion::cpu::physical_core_count());
         e->hy.pool.reset(new torsion::cpu::ExpertPool(threads));
+        TRY(load_kernels(*e, codes));
     }
     TRY(ck(cudaStreamSynchronize(e->stream)));
     info->vocab = e->m.cfg.vocab;

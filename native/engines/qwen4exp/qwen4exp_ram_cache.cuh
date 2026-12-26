@@ -1,7 +1,8 @@
 #pragma once
 
 // The RAM tier as a cache. Its memory is cut into places when an engine is created, each the size of the expert it then
-// gets. While decoding, an expert read from the files takes the place of the least used one of its size.
+// gets. While decoding, an expert read from the files, because a layer needs it or is predicted to, takes the place of
+// the least used one of its size.
 //
 // When a place may be reused: nothing may read or write it. Four things can.
 //   - The host reads an expert from the files into it (`reading`), until HostReads has returned the end of every part.
@@ -12,6 +13,8 @@
 //     memory; an expert in ordinary memory is copied to a staging slot first, which does not outlast the call.
 //   - A pass that copies its misses reads it on the copy stream. The compute stream waits for each of these copies, and
 //     places are only reused by a hybrid pass that has heard from the GPU, whose compute stream is then past them.
+// Besides, an expert predicted for a layer keeps its place until that layer has been served (`wanted_by`).
+//
 // A place gives up its expert before it is written to. The new one is found only once all of it is there; a read that
 // fails or is cancelled leaves the place empty.
 
@@ -33,6 +36,8 @@ struct RamPlace {
     bool copying = false;
     int reading = 0;       // parts of the expert the host has yet to read
     bool failed = false;   // a part could not be read
+    uint64_t wanted_by = 0;  // number of the last layer the expert was predicted for
+    uint64_t read_for = 0;   // number of the layer it was read for on a prediction, 0 = read otherwise
 };
 
 struct RamCache {
@@ -52,6 +57,8 @@ struct RamCache {
     void fill(int p, size_t key, uint64_t tick) {
         places[p].key = key;
         places[p].last = tick;
+        places[p].wanted_by = 0;
+        places[p].read_for = 0;
         place_of[key] = p;
     }
 
@@ -82,16 +89,16 @@ struct RamCache {
     }
 
     // The place to read an expert of `bytes` into: an empty one, else the one whose expert has the lowest count in
-    // `freq`, the least recently used among equals. Never one that is being copied or read into, or was used at tick
-    // `protect` or later. -1: none.
-    int coldest_place(uint64_t bytes, uint64_t protect, const std::vector<uint32_t>& freq) const {
+    // `freq`, the least recently used among equals. Never one that is being copied or read into, was used at tick
+    // `protect` or later, or is wanted by a layer after number `layer`. -1: none.
+    int coldest_place(uint64_t bytes, uint64_t protect, uint64_t layer, const std::vector<uint32_t>& freq) const {
         int best = -1;
         uint32_t best_f = UINT32_MAX;
         for (size_t i = 0; i < places.size(); ++i) {
             const RamPlace& p = places[i];
             if (p.bytes != bytes || p.copying || p.reading > 0) continue;
             if (p.key == RamPlace::kEmpty) return static_cast<int>(i);
-            if (p.last >= protect) continue;
+            if (p.last >= protect || p.wanted_by > layer) continue;
             const uint32_t f = freq[p.key];
             if (best < 0 || f < best_f || (f == best_f && p.last < places[best].last)) {
                 best = static_cast<int>(i);

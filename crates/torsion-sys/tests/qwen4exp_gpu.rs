@@ -1308,6 +1308,166 @@ fn qwen4exp_failed_queued_expert_reads_are_read_directly() {
     assert_eq!(sha, pinned, "after the GPU gave up");
 }
 
+/// How far ahead experts are predicted, and how many, never changes a bit, whether the RAM tier has
+/// room for them or hardly any.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_lookahead_does_not_change_bits() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let pinned = pinned_sha("implement");
+    let mut want: Option<Trace> = None;
+    for (ram, sets) in [
+        (4u64 << 30, &[(0, 0), (1, 0), (1, 4), (2, 0), (2, 16)][..]),
+        // Fewer places than two layers' predictions.
+        (40 * LARGEST_EXPERT, &[(2, 16)][..]),
+    ] {
+        let pl = planned_placement(&desc, MAX_SEQ, &[], Some(ram));
+        for &(layers, extra) in sets {
+            let what = format!(
+                "lookahead {layers}, {extra} extra, {} MiB of RAM",
+                ram >> 20
+            );
+            let set = [("lookahead", layers), ("lookahead_extra", extra)];
+            let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
+            let got = decode_trace(&mut eng, task);
+            match &want {
+                None => want = Some(got),
+                Some(want) => {
+                    assert!(want.logits == got.logits, "{what}: the logits differ");
+                    assert_eq!(want.argmax, got.argmax, "{what}");
+                }
+            }
+            let st = eng.expert_stats().expect("expert_stats");
+            eprintln!(
+                "{what}: {} runs, {} read, {} used, {} direct, {} waits, {:.1} ms",
+                st.lookahead_runs,
+                st.predicted,
+                st.predicted_used,
+                st.direct_reads,
+                st.file_waits,
+                st.file_wait_ms
+            );
+            // 33 passes of one column; the last layer has none to predict.
+            let runs = if layers > 0 { 33 * 39 } else { 0 };
+            assert_eq!(st.lookahead_runs, runs, "{what}: {st:?}");
+            assert_eq!(st.predicted > 0, layers > 0, "{what}: {st:?}");
+            assert_eq!(st.predicted_used > 0, layers > 0, "{what}: {st:?}");
+            assert!(st.predicted_used <= st.predicted, "{what}: {st:?}");
+            // The prompt again, with reads perhaps still under way, and the end right after a step.
+            let sha = prefill_sha(&mut eng, &task.prompt_tokens);
+            assert_eq!(sha, pinned, "{what}");
+            eng.forward(&task.greedy_tokens[..1], task.prompt_tokens.len())
+                .expect("forward");
+        }
+    }
+}
+
+/// Without anything to gain the GPU predicts nothing: with no RAM tier to read into, and with every
+/// expert in RAM. The second needs about 24 GB of free RAM and is left out, with a note, on a machine
+/// that has less.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_predicts_only_if_it_can_save_reads() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let mut placements = vec![(
+        "no RAM tier",
+        planned_placement(&desc, MAX_SEQ, &[], Some(0)),
+    )];
+    let model = torsion_gguf::GgufModel::open(&shard_paths()[0]).expect("open GGUF model");
+    let layout = torsion_plan::ModelLayout::from_gguf(&model)
+        .expect("layout")
+        .expect("experts");
+    let n = (layout.n_moe_layers * layout.n_experts) as usize;
+    let all = n as u64 * LARGEST_EXPERT;
+    let free = torsion_hw::detect().ram.available_bytes;
+    if free > all + (3 << 30) {
+        let mut pl = placements[0].1.clone();
+        pl.expert_tier = vec![TIER_RAM; n];
+        pl.ram_pageable_bytes = all;
+        placements.push(("every expert in RAM", pl));
+    } else {
+        eprintln!("not tested: every expert in RAM ({} MiB free)", free >> 20);
+    }
+    for (what, mut pl) in placements {
+        pl.vram_expert_bytes = 256 * LARGEST_EXPERT;
+        let mut eng = create_with_placement(&desc, MAX_SEQ, &[("lookahead", 2)], &pl);
+        decode_trace(&mut eng, task);
+        let st = eng.expert_stats().expect("expert_stats");
+        assert_eq!((st.lookahead_runs, st.predicted), (0, 0), "{what}: {st:?}");
+        assert_eq!(st.direct_reads > 0, st.hits[2] > 0, "{what}: {st:?}");
+    }
+}
+
+/// Predicted reads that fail end no call and change no bit: what a layer needs of them is read again.
+/// A call that fails, or an engine that is destroyed, with such reads under way leaves none behind.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_failed_predicted_reads_are_harmless() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let end = task.prompt_tokens.len();
+    let pinned = pinned_sha("implement");
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    pl.vram_expert_bytes = 256 * LARGEST_EXPERT;
+    let io = FailingIo::open(&pl.files);
+    let set = tunables(&desc, &[("lookahead", 2), ("lookahead_extra", 8)]);
+    let mut eng = desc
+        .create_with(&pl.files[0], MAX_SEQ, &set, Some(&pl), Some(io.clone()))
+        .expect("create");
+    let want = decode_trace(&mut eng, task);
+    for which in [1..2, 50..51, 100..160, 1..usize::MAX] {
+        io.fail_experts(which.clone());
+        let before = eng.expert_stats().unwrap();
+        let got = decode_trace(&mut eng, task);
+        let after = eng.expert_stats().unwrap();
+        assert!(io.experts() >= which.start, "{which:?}: never asked for");
+        assert!(after.predicted > before.predicted, "{which:?}");
+        assert!(want.logits == got.logits, "{which:?}: the logits differ");
+        assert_eq!(want.argmax, got.argmax, "{which:?}");
+    }
+    io.fail_experts(0..0);
+
+    // An n-gram row fails while predicted reads are under way.
+    let decode_until = |eng: &mut NativeEngine, stop: &dyn Fn() -> bool| {
+        eng.prefill(&task.prompt_tokens, 0, &[], false)
+            .expect("prefill");
+        for (i, &tok) in task.greedy_tokens[..40].iter().enumerate() {
+            eng.forward(&[tok], end + i).expect("forward");
+            if stop() {
+                return end + i + 1;
+            }
+        }
+        panic!("no read was left under way after a step");
+    };
+    let pos = decode_until(&mut eng, &|| io.outstanding() > 0);
+    eprintln!("{} reads left under way", io.outstanding());
+    io.arm_queue(Some(1), Duration::ZERO);
+    let err = eng
+        .forward(&task.greedy_tokens[40..41], pos)
+        .expect_err("the failed row fails the forward");
+    assert_eq!(err.status, Status::Io, "{err:?}");
+    assert_eq!(io.outstanding(), 0);
+    assert_eq!(prefill_sha(&mut eng, &task.prompt_tokens), pinned);
+    let got = decode_trace(&mut eng, task);
+    assert!(want.logits == got.logits, "after a failed call");
+
+    // The engine is destroyed with reads under way.
+    decode_until(&mut eng, &|| io.outstanding() > 0);
+    drop(eng);
+    assert_eq!(io.outstanding(), 0, "destroy ends the reads under way");
+}
+
 /// The n-gram rows of a pass are read through the host's queue. A read that fails ends the call at
 /// once and leaves nothing behind; one that is slow only delays it.
 #[cfg(feature = "cuda")]

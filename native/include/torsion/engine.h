@@ -174,6 +174,17 @@ typedef struct {
     double cpu_ms;     /* time the CPU spent computing experts, file reads excluded */
     uint64_t cpu_uses; /* uses computed on the CPU, a part of the sum of hits */
     uint64_t promoted; /* experts copied to VRAM in the background, for later tokens */
+    /* The experts such passes (those that compute on the CPU) read from the files, each counted once per read. An expert
+     * under way when its layer is served was found in the files, as hits counts it, although its read had begun. */
+    uint64_t lookahead_runs; /* layers in which the GPU predicted the experts of later ones */
+    uint64_t predicted;      /* experts read because they were predicted for a layer */
+    uint64_t predicted_used; /* of those, chosen by that layer. predicted_used / predicted is how often a predicted
+                              * read was right, predicted_used / (predicted_used + direct_reads) the share of the
+                              * experts needed from the files that was predicted. */
+    uint64_t direct_reads;   /* experts read because a layer had chosen them: not in VRAM, in RAM or under way */
+    uint64_t file_waits;     /* experts, predicted or not, that the host still waited for after it had computed all
+                              * others of their layer */
+    double file_wait_ms;     /* the time it waited for them */
     /* The RAM tier as allocated, at most what the placement allowed: pinned and ordinary memory. */
     uint64_t ram_pinned_bytes, ram_pageable_bytes;
     int32_t n_layers;

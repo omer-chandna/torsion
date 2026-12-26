@@ -111,6 +111,12 @@ struct RawExpertStats {
     cpu_ms: f64,
     cpu_uses: u64,
     promoted: u64,
+    lookahead_runs: u64,
+    predicted: u64,
+    predicted_used: u64,
+    direct_reads: u64,
+    file_waits: u64,
+    file_wait_ms: f64,
     ram_pinned_bytes: u64,
     ram_pageable_bytes: u64,
     n_layers: i32,
@@ -336,6 +342,18 @@ pub struct ExpertStats {
     pub cpu_uses: u64,
     /// Experts copied to VRAM in the background, for later tokens.
     pub promoted: u64,
+    /// Layers in which the GPU predicted the experts of later ones.
+    pub lookahead_runs: u64,
+    /// Experts read from the files because they were predicted for a layer.
+    pub predicted: u64,
+    /// Of those, chosen by that layer.
+    pub predicted_used: u64,
+    /// Experts read from the files because a layer had chosen them.
+    pub direct_reads: u64,
+    /// Experts the host still waited for after it had computed all others of their layer.
+    pub file_waits: u64,
+    /// The time it waited for them.
+    pub file_wait_ms: f64,
     /// Pinned memory the RAM tier got, at most [`Placement::ram_expert_bytes`].
     pub ram_pinned_bytes: u64,
     /// Ordinary memory the RAM tier got, at most [`Placement::ram_pageable_bytes`].
@@ -351,6 +369,22 @@ impl ExpertStats {
             "RAM tier allocated: {} MiB pinned, {} MiB ordinary memory",
             self.ram_pinned_bytes >> 20,
             self.ram_pageable_bytes >> 20
+        )
+    }
+
+    /// One line about the experts read from the files while decoding, and how well they were
+    /// predicted.
+    pub fn file_reads(&self) -> String {
+        let percent = |part: u64, of: u64| 100.0 * part as f64 / of.max(1) as f64;
+        let needed = self.predicted_used + self.direct_reads;
+        format!(
+            "file reads: {needed} experts needed, {:.1}% of them predicted; {} read ahead, {:.1}% of them used; \
+             waited for {} experts, {:.1} ms",
+            percent(self.predicted_used, needed),
+            self.predicted,
+            percent(self.predicted_used, self.predicted),
+            self.file_waits,
+            self.file_wait_ms
         )
     }
 }
@@ -1148,6 +1182,12 @@ impl Engine for NativeEngine {
             cpu_ms: 0.0,
             cpu_uses: 0,
             promoted: 0,
+            lookahead_runs: 0,
+            predicted: 0,
+            predicted_used: 0,
+            direct_reads: 0,
+            file_waits: 0,
+            file_wait_ms: 0.0,
             ram_pinned_bytes: 0,
             ram_pageable_bytes: 0,
             n_layers: 0,
@@ -1172,6 +1212,12 @@ impl Engine for NativeEngine {
             cpu_ms: raw.cpu_ms,
             cpu_uses: raw.cpu_uses,
             promoted: raw.promoted,
+            lookahead_runs: raw.lookahead_runs,
+            predicted: raw.predicted,
+            predicted_used: raw.predicted_used,
+            direct_reads: raw.direct_reads,
+            file_waits: raw.file_waits,
+            file_wait_ms: raw.file_wait_ms,
             ram_pinned_bytes: raw.ram_pinned_bytes,
             ram_pageable_bytes: raw.ram_pageable_bytes,
             layer_hits: (0..have)
@@ -1185,6 +1231,26 @@ impl Engine for NativeEngine {
 mod tests {
     use super::*;
     use crate::io::{Completion, ShardIo};
+
+    #[test]
+    fn file_reads_line_tells_both_rates_of_the_predictor() {
+        let mut st = ExpertStats {
+            predicted: 60,
+            predicted_used: 30,
+            direct_reads: 10,
+            file_waits: 12,
+            file_wait_ms: 3.25,
+            ..Default::default()
+        };
+        assert_eq!(
+            st.file_reads(),
+            "file reads: 40 experts needed, 75.0% of them predicted; 60 read ahead, 50.0% of them used; \
+             waited for 12 experts, 3.2 ms"
+        );
+        st.predicted = 0;
+        st.predicted_used = 0;
+        assert!(st.file_reads().contains("0 read ahead, 0.0% of them used"));
+    }
 
     /// What an engine must never do comes back as `TORSION_ERR_INVALID`, and nothing is accepted.
     #[test]

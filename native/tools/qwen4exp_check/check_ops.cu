@@ -14,6 +14,7 @@
 // root: see CONTRIBUTING.md ("Kernel bit-equality checks").
 #include "qwen4exp_fused.cuh"
 #include "qwen4exp_hybrid.cuh"
+#include "qwen4exp_lookahead.cuh"
 #include "qwen4exp_ops.cuh"
 #include "qwen4exp_ref.h"
 #include "quant_ref.h"
@@ -922,6 +923,49 @@ static void check_fused_handoff(std::mt19937& rng) {
     for (Handoff* x : h) CK(cudaFreeHost(x));
 }
 
+// k_predict: the experts with the highest logits, likeliest first, for every target layer and however many are asked
+// for. Nothing depends on its last bits, so the reference is computed in double.
+static void check_prediction(std::mt19937& rng) {
+    using namespace q4x;
+    Pool m;
+    Prediction* p = nullptr;
+    CK(cudaHostAlloc(reinterpret_cast<void**>(&p), sizeof(Prediction) * kMaxLookahead, cudaHostAllocDefault));
+    const std::vector<float> R0 = randn(kDH, rng, 3.f);
+    PredictionTargets targets{};
+    std::vector<int> want[kMaxLookahead];
+    for (int d = 0; d < kMaxLookahead; ++d) {
+        const std::vector<float> norm = randn(kDH, rng), router = randn(static_cast<size_t>(kNExp) * kD, rng);
+        targets.at[d] = {m.to(norm), m.to(router), p + d};
+        std::vector<double> x(kD), logits(kNExp);
+        for (int s = 0; s < kHc; ++s) {
+            double ss = 0;
+            for (int i = 0; i < kD; ++i) ss += static_cast<double>(R0[s * kD + i]) * R0[s * kD + i];
+            const double inv = 1 / std::sqrt(ss / kD + 1e-6);
+            for (int i = 0; i < kD; ++i) x[i] += inv * R0[s * kD + i] * norm[s * kD + i] / kHc;
+        }
+        for (int e = 0; e < kNExp; ++e) {
+            for (int i = 0; i < kD; ++i) logits[e] += x[i] * router[static_cast<size_t>(e) * kD + i];
+            want[d].push_back(e);
+        }
+        std::sort(want[d].begin(), want[d].end(), [&](int a, int b) { return logits[a] > logits[b]; });
+    }
+    float *R = m.to(R0), *logits = m.n<float>(kMaxLookahead * kNExp);
+    int* finished = m.to(std::vector<int>(kMaxLookahead, 0));
+    unsigned long long number = 6;
+    for (const int n : {kNUsed, kNUsed + kMaxLookaheadExtra}) {
+        std::memset(static_cast<void*>(p), 0xff, sizeof(Prediction) * kMaxLookahead);
+        ++number;
+        k_predict<<<dim3(kPredictBlocks, kMaxLookahead), 256>>>(R, targets, n, logits, finished, number);
+        CK(cudaDeviceSynchronize());
+        for (int d = 0; d < kMaxLookahead; ++d) {
+            expect_bits("prediction: ids", p[d].ids, want[d].data(), n);
+            const unsigned long long posted = p[d].posted.value;
+            expect_bits("prediction: posted", &posted, &number, 1);
+        }
+    }
+    CK(cudaFreeHost(p));
+}
+
 // The shared expert with 8 routed ones of format `code`, some of them null.
 template <int code>
 static void check_fused_experts(const char* name, std::mt19937& rng) {
@@ -1541,6 +1585,7 @@ int main() {
     check_expert_group<akd::kQtIQ4_XS>("IQ4_XS", rng);
     check_fused_hc(rng);
     check_fused_handoff(rng);
+    check_prediction(rng);
     check_fused_experts<akd::kQtQ8_0>("Q8_0", rng);
     check_fused_experts<akd::kQtQ4_K>("Q4_K", rng);
     check_fused_experts<akd::kQtQ5_K>("Q5_K", rng);

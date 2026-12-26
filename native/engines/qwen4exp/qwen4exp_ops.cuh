@@ -843,6 +843,38 @@ __global__ void __launch_bounds__(256) k_attn_sparse(const float* q, const __hal
 }
 
 // ---- MoE (facts §3.9).
+// The highest of the warp's 256 values, v[i] of lane l being number l + 32 i, and its number; ties go to the lower one.
+// The value is replaced by -infinity.
+__device__ __forceinline__ int take_highest(float* v, float* value) {
+    const int lane = threadIdx.x & 31;
+    float mv = v[0];
+    int me = lane;
+#pragma unroll
+    for (int i = 1; i < 8; ++i) {
+        if (v[i] > mv) {
+            mv = v[i];
+            me = lane + 32 * i;
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float val = __shfl_xor_sync(0xffffffff, mv, o);
+        const int ex = __shfl_xor_sync(0xffffffff, me, o);
+        if (val > mv || (val == mv && ex < me)) {
+            mv = val;
+            me = ex;
+        }
+    }
+    if ((me & 31) == lane) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (i == me / 32) v[i] = -INFINITY;
+        }
+    }
+    *value = mv;
+    return me;
+}
+
 // Router, one warp per column, topk-moe.cu's topk_moe_cuda for 256 experts (8 per lane, lane l holds experts
 // l + 32 i): softmax_warp_inplace (max, expf(x - max), sum, * 1/sum, xor-butterfly warp reductions), NaN -> -FLT_MAX,
 // eight rounds of argmax with ties to the lower expert (the selected weight's lane accumulates it), then
@@ -874,29 +906,9 @@ __device__ __forceinline__ void route_column(const float* logits, int* ids, floa
     }
     float wsum = 0.f, outw = 0.f;
     for (int k = 0; k < kNUsed; ++k) {
-        float mv = wt[0];
-        int me = lane;
-#pragma unroll
-        for (int i = 1; i < 8; ++i) {
-            if (wt[i] > mv) {
-                mv = wt[i];
-                me = lane + 32 * i;
-            }
-        }
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            const float val = __shfl_xor_sync(0xffffffff, mv, o);
-            const int ex = __shfl_xor_sync(0xffffffff, me, o);
-            if (val > mv || (val == mv && ex < me)) {
-                mv = val;
-                me = ex;
-            }
-        }
+        float mv;
+        const int me = take_highest(wt, &mv);
         if ((me & 31) == lane) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                if (i == me / 32) wt[i] = -INFINITY;
-            }
             ids[c * kNUsed + k] = me;
             wsum = __fadd_rn(wsum, mv);
         }

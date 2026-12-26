@@ -4,6 +4,7 @@
 
 #include "qwen4exp_experts.cuh"
 #include "qwen4exp_hybrid.cuh"
+#include "qwen4exp_lookahead.cuh"
 
 #include "cpu/expert_pool.h"
 #include "host_reads.h"
@@ -36,6 +37,7 @@ struct Bufs {
     const uint8_t** wave_ptrs;  // GPU indirection table [n_layers * kNExp]
     const uint8_t** pair_ptrs;  // the current group's weights by pair [kMaxPairs]
     unsigned long long* hand_idle;  // ns spent in the hybrid pass's waits A and B [2]
+    int* predicted;  // k_predict's blocks that are done [kMaxLookahead]
     // embedding rows, PLE, QSA indexer scratch, output
     uint8_t* rows;
     uint8_t* ple_raw;
@@ -108,6 +110,7 @@ struct Q4Engine {
     uint64_t eset = 0;                   // bytes of largest expert's gate + up + down slot
     ExpertManager ex;
     Hybrid hy;
+    Lookahead look;
     bool stuck = false;                  // the GPU did not finish its work in time: nothing may be reused or freed
     int p = 0;                           // committed positions
     std::vector<int32_t> seq_tokens;     // committed token history for PLE n-gram hashing
@@ -116,6 +119,10 @@ struct Q4Engine {
     uint64_t hits[3] = {0, 0, 0};
     uint64_t bytes_in[3] = {0, 0, 0};
     double stall_ms = 0;
+    // of the hybrid passes
+    uint64_t direct_reads = 0;  // experts read because a layer needed them
+    uint64_t file_waits = 0;    // experts the host waited for with nothing else to compute
+    double file_wait_ms = 0;
     std::vector<uint64_t> layer_hits;
 };
 
@@ -156,7 +163,9 @@ ak_status take_reads(Q4Engine& e, int wait_ms) {
     TRY(e.reads.poll(wait_ms, [&](uint64_t tag, torsion_status st) {
         if (tag & kExpertTag) {
             const int p = static_cast<int>(tag & ~kExpertTag);
-            if (e.ex.ram.end_part(p, st)) e.bytes_in[TORSION_TIER_FILE] += e.ex.ram.places[p].bytes;
+            const RamPlace& place = e.ex.ram.places[p];
+            if (e.ex.ram.end_part(p, st)) e.bytes_in[TORSION_TIER_FILE] += place.bytes;
+            if (place.reading == 0 && place.read_for != 0) --e.look.under_way;
             return;
         }
         --e.rows_under_way;

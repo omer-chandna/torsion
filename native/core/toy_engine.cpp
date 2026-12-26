@@ -427,6 +427,12 @@ torsion_status toy_expert_stats(torsion_engine *e, torsion_expert_stats *st) {
     st->cpu_ms = 0.0;
     st->cpu_uses = 0;
     st->promoted = 0;
+    st->lookahead_runs = 0;
+    st->predicted = 0;
+    st->predicted_used = 0;
+    st->direct_reads = 0;
+    st->file_waits = 0;
+    st->file_wait_ms = 0;
     st->ram_pinned_bytes = e->ram_pinned;
     st->ram_pageable_bytes = e->ram_pageable;
     const int32_t have = static_cast<int32_t>(e->layer_tiers.size() / 3);

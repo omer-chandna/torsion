@@ -28,7 +28,7 @@
 //
 // This file and the headers of its folder are one translation unit: qwen4exp_model.cuh (GGUF headers, model
 // description), qwen4exp_experts.cuh (the experts' memory), qwen4exp_ram_cache.cuh (which experts are in RAM),
-// qwen4exp_engine.cuh (the engine's state),
+// qwen4exp_lookahead.cuh (predicting experts), qwen4exp_engine.cuh (the engine's state),
 // qwen4exp_hybrid.cuh and qwen4exp_serve.cuh (GPU and host side of the hybrid pass), qwen4exp_ops.cuh (kernels),
 // qwen4exp_fused.cuh (kernels that do several of those kernels' work, for decode).
 
@@ -78,6 +78,10 @@ constexpr int kGemvColsDefault = 8;
 constexpr int kExpertComputeDefault = 1;
 constexpr int kPromoteMaxDefault = 64;
 constexpr int kRamMarginMibDefault = 1908;  // 2 GB, as the planner's
+// Measured on an RTX 4060 with 32 GB of RAM: 2 layers ahead gain no more than 1. Every expert read in vain costs a token
+// about 0.08 ms, so predicting more than kNUsed experts for a layer costs more than it finds.
+constexpr int kLookaheadDefault = 1;
+constexpr int kLookaheadExtraDefault = 0;
 constexpr int kCpuThreadsDefault = 4;   // more do not help: they share the RAM's bandwidth
 constexpr int kFlushLayers = 4;         // Windows holds launches back until something flushes them
 constexpr uint64_t kReserve = 256ull << 20;   // headroom for the CUDA runtime, as qwen35
@@ -88,7 +92,7 @@ constexpr size_t kLoadChunk = 32ull << 20;    // pinned staging for loading dens
 // ------------------------------------------------------------------------------------------------
 
 enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads, kTPromoteMax, kTRamMargin,
-       kTRamAvailable, kTRefuseVram, kTCount };
+       kTRamAvailable, kTRefuseVram, kTLookahead, kTLookaheadExtra, kTCount };
 
 // pf_cols 1 runs a prefill one column per pass, as token-by-token forward does (tests compare the two bitwise).
 // pin_limit_mib is a test hook: the RAM tier behaves as if the driver refused pinned memory past that many MiB
@@ -101,6 +105,9 @@ enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads
 // copying them; 1 on the CPU; 2 on the CPU, along with a pseudo-random half of the uses found in VRAM (a test hook).
 // cpu_threads 0 is one per physical core, at most kCpuThreadsDefault. promote_max bounds the experts such a pass copies
 // to VRAM in the background for later ones. None of them changes a bit of the output.
+// lookahead: with expert_compute 1 or 2, how many layers ahead passes of one column predict the experts, to read them
+// from the files in time: kNUsed + lookahead_extra experts for each layer. 0 = not at all. It does nothing if no expert
+// is only in the files, or if there is no RAM tier to read into. Neither changes a bit of the output.
 //
 // With expert_compute 1 or 2 the GPU waits at most 1 s (kHandWaitNs) for a layer's missing experts, file reads
 // included: up to 128 of them at 16 columns. On a disk too slow for that such a pass fails every time with
@@ -116,6 +123,8 @@ const torsion_tunable kTunables[kTCount] = {
     {"ram_margin_mib", 0, 0, 1 << 20, kRamMarginMibDefault, nullptr},
     {"ram_available_mib", 0, 0, 1 << 20, 0, nullptr},
     {"refuse_vram", 0, 0, 3, 0, nullptr},
+    {"lookahead", 0, 0, kMaxLookahead, kLookaheadDefault, nullptr},
+    {"lookahead_extra", 0, 0, kMaxLookaheadExtra, kLookaheadExtraDefault, nullptr},
 };
 
 torsion_status read_tunables(const int32_t* in, std::array<int32_t, kTCount>* out) {
@@ -191,6 +200,7 @@ void carve(Arena& a, const Model& m, int tc, int max_seq, Bufs* b, std::vector<L
     b->wave_ptrs = a.take<const uint8_t*>(static_cast<uint64_t>(m.cfg.n_layers) * kNExp);
     b->pair_ptrs = a.take<const uint8_t*>(kMaxPairs);
     b->hand_idle = a.take<unsigned long long>(2);
+    b->predicted = a.take<int>(kMaxLookahead);
     b->rows = a.take<uint8_t>(T * m.embd_row_bytes);
     b->ple_raw = a.take<uint8_t>(T * kPleHeads * m.ple_row_bytes);
     // PLE scratch runs before layer 1's hc_attn mix; alias onto disjoint scratch buffers to save ~167 MB VRAM.
@@ -426,7 +436,7 @@ void destroy_engine(Q4Engine* e) {
     e->embd.release();
     for (void* p : {static_cast<void*>(e->h_rows), static_cast<void*>(e->h_ple_raw), static_cast<void*>(e->h_ids),
                     static_cast<void*>(e->h_idx), static_cast<void*>(e->h_wave_ptrs),
-                    static_cast<void*>(e->h_pair_ptrs), static_cast<void*>(e->hy.h)}) {
+                    static_cast<void*>(e->h_pair_ptrs), static_cast<void*>(e->hy.h), static_cast<void*>(e->look.h)}) {
         if (p) cudaFreeHost(p);
     }
     delete e;
@@ -999,8 +1009,22 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
 
 // ---- The hybrid pass (qwen4exp_hybrid.cuh): up to kMaxCols columns, experts missing in VRAM computed on the CPU
 
+// Predicts the experts of the layers after `layer` from R as it is now (qwen4exp_lookahead.cuh).
+void launch_prediction(Q4Engine& e, const HybridPass& hp, int layer) {
+    const int n = std::min(e.look.layers, e.m.cfg.n_layers - 1 - layer);
+    if (n <= 0) return;
+    PredictionTargets targets{};
+    for (int d = 0; d < n; ++d) {
+        const Layer& to = e.m.layers[layer + 1 + d];
+        targets.at[d] = {fp(to.hc_ffn_norm), fp(to.router), e.look.h + d};
+    }
+    k_predict<<<dim3(kPredictBlocks, n), 256, 0, e.stream>>>(e.b.R, targets, e.look.experts, e.b.rlog, e.b.predicted,
+                                                             hp.first + static_cast<uint64_t>(layer));
+    ++e.look.runs;
+}
+
 // The launches of a hybrid MoE layer. Its kernels, like all others of a hybrid pass, are loaded by load_kernels.
-ak_status launch_moe_hybrid(const Q4Engine& e, const Layer& L, const HybridPass& hp, int layer) {
+ak_status launch_moe_hybrid(Q4Engine& e, const Layer& L, const HybridPass& hp, int layer) {
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
     Handoff* h = e.hy.h;
@@ -1026,6 +1050,7 @@ ak_status launch_moe_hybrid(const Q4Engine& e, const Layer& L, const HybridPass&
     } else {
         launch_group(e, L, g, pairs);
     }
+    if (hp.predicts) launch_prediction(e, hp, layer);
     if (one) {
         k_hand_finish<<<kD / 256, 256, 0, s>>>(h, b.pair_ptrs, b.ybuf, b.wts, b.sh, b.sg, b.inj, b.R, number, hp.first,
                                                b.hand_idle);
@@ -1211,6 +1236,7 @@ ak_status load_kernels(const Q4Engine& e, const std::set<int>& codes) {
         kernel_of(k_router), kernel_of(k_swiglu), kernel_of(k_swiglu_expert_group), kernel_of(k_moe_reduce),
         kernel_of(k_router_post), kernel_of(k_hand_finish),
         kernel_of(k_hand_post), kernel_of(k_hand_table), kernel_of(k_hand_wait), kernel_of(k_hand_fetch),
+        kernel_of(k_predict),
         // Output
         kernel_of(k_argmax), kernel_of(k_argmax_final),
     };
@@ -1235,6 +1261,23 @@ ak_status load_kernels(const Q4Engine& e, const std::set<int>& codes) {
         cudaFuncAttributes unused;  // asking for them loads the kernel
         TRY(ck(cudaFuncGetAttributes(&unused, k)));
     }
+    return AK_OK;
+}
+
+// Turns the lookahead on if it can save anything: some expert must be read from the files when it is needed, and the RAM
+// tier must have places to read it to before. After load_ram_tier.
+ak_status init_lookahead(Q4Engine& e, int layers, int experts) {
+    const size_t places = e.ex.ram.places.size();
+    const bool f32 = std::all_of(e.m.layers.begin(), e.m.layers.end(),
+                                 [](const Layer& L) { return L.router.code == akd::kQtF32; });
+    if (layers == 0 || !e.hy.pool || !f32 || places == 0 || places == e.ex.ram.place_of.size()) return AK_OK;
+    void* q = nullptr;
+    TRY(pin(sizeof(Prediction) * kMaxLookahead, "the lookahead's predictions", &q));
+    std::memset(q, 0, sizeof(Prediction) * kMaxLookahead);
+    e.look.h = static_cast<Prediction*>(q);
+    TRY(ck(cudaMemsetAsync(e.b.predicted, 0, sizeof(int) * kMaxLookahead, e.stream)));
+    e.look.layers = layers;
+    e.look.experts = experts;
     return AK_OK;
 }
 
@@ -1437,6 +1480,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     // Last, so that it takes what is left and not what the others need.
     auto mib = [&](int tunable) { return static_cast<uint64_t>(t[tunable]) << 20; };
     TRY(load_ram_tier(e->ex, e->m, e->io, *placement, {mib(kTRamMargin), mib(kTRamAvailable), mib(kTPinLimit)}));
+    TRY(init_lookahead(*e, t[kTLookahead], kNUsed + t[kTLookaheadExtra]));
     info->vocab = e->m.cfg.vocab;
     info->n_layers = e->m.cfg.n_layers;
     info->d_model = kD;
@@ -1617,6 +1661,12 @@ torsion_status q_expert_stats(torsion_engine* eng, torsion_expert_stats* st) {
     st->cpu_ms = e.hy.cpu_ms;
     st->cpu_uses = e.hy.cpu_uses;
     st->promoted = e.hy.promoted;
+    st->lookahead_runs = e.look.runs;
+    st->predicted = e.look.read;
+    st->predicted_used = e.look.used;
+    st->direct_reads = e.direct_reads;
+    st->file_waits = e.file_waits;
+    st->file_wait_ms = e.file_wait_ms;
     st->ram_pinned_bytes = e.ex.pinned_bytes;
     st->ram_pageable_bytes = e.ex.ordinary_bytes;
     const int32_t cap = st->n_layers;

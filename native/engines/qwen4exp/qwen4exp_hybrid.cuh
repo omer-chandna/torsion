@@ -8,6 +8,7 @@
 //   k_hand_post   ids and activations, posted  ->    looks the experts up, writes the pointer table
 //   k_hand_table  waits (A), takes the table   <-    table; then computes the experts missing in VRAM
 //   the grouped expert kernels (null = skip); with one column they run the shared expert too
+//   with one column, maybe k_predict (qwen4exp_lookahead.cuh)
 //   k_hand_wait   waits (B)                    <-    outputs
 //   k_hand_fetch  takes the CPU's outputs
 // With one column, k_router_post is the router and the post, and k_hand_finish everything from wait B to the end of the
@@ -126,13 +127,13 @@ __device__ __forceinline__ void hand_copy(T* to, const T* from, int n, int t, in
     for (int i = t; i < n; i += threads) out[i] = from[i];
 }
 
-// Sets `posted` after everything the block has written. Block-wide.
-__device__ __forceinline__ void hand_set_posted(Handoff* h, unsigned long long layer) {
+// Sets a flag after everything the block has written. Block-wide.
+__device__ __forceinline__ void hand_set(HandFlag& flag, unsigned long long layer) {
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence_system();
-        *static_cast<volatile unsigned long long*>(&h->posted.value) = layer;
+        *static_cast<volatile unsigned long long*>(&flag.value) = layer;
         __threadfence_system();
     }
 }
@@ -144,7 +145,7 @@ __global__ void __launch_bounds__(256)
     hand_copy(h->ids, ids, T * kNUsed, t, 256);
     hand_copy(reinterpret_cast<int*>(h->xq), reinterpret_cast<const int*>(xq), T * kD / 4, t, 256);
     hand_copy(h->xd, xd, T * kD / 32, t, 256);
-    hand_set_posted(h, layer);
+    hand_set(h->posted, layer);
 }
 
 // k_router and k_hand_post of one column: warp 0 routes while the others copy the MoE input. One block of 256 threads.
@@ -159,7 +160,7 @@ __global__ void __launch_bounds__(256) k_router_post(const float* logits, int* i
     }
     __syncthreads();
     hand_copy(h->ids, ids, kNUsed, t, 256);
-    hand_set_posted(h, layer);
+    hand_set(h->posted, layer);
 }
 
 // Wait A, then the layer's pointer table into device memory. One block of kMaxPairs threads.

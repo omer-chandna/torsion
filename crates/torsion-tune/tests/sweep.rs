@@ -517,6 +517,35 @@ fn creating_engines_counts_towards_the_time() {
     assert_eq!(r.out.tunables, picked(&[("cpu_threads", 2)]));
 }
 
+/// A change that goes wrong costs the engine. If there is no time left to try the candidate with a new one,
+/// what was found before is still confirmed in time, on an engine that has to be created first.
+#[test]
+fn an_engine_lost_to_a_failed_change_counts_towards_the_time() {
+    let mut d = does(|v, _| if v[0] == 2 { 9.0 } else { 10.0 });
+    d.sticks = Some((0, 3));
+    d.create_ms = 5000.0;
+    let mut s = sweep(&[("cpu_threads", 2), ("cpu_threads", 3)]);
+    let mut met = 0;
+    // From too little time for the first candidate to enough for both.
+    for quarters in 60..240 {
+        s.until = Duration::from_millis(250 * quarters);
+        let r = run(&s, d.clone());
+        assert!(
+            r.clock.now() <= s.until,
+            "{:?}: {:?}, {:?}",
+            s.until,
+            r.clock.now(),
+            r.out
+        );
+        let lost = r.lines.iter().any(|l| l.contains("a read failed"));
+        if lost && r.out.rows[1].verdict == Verdict::NotTried {
+            assert_eq!(r.out.tunables, picked(&[("cpu_threads", 2)]));
+            met += 1;
+        }
+    }
+    assert!(met > 0, "the case did not come up");
+}
+
 /// With every expert in VRAM all candidates would be the same engine, loaded again for each. The profile and
 /// the speed are still measured.
 #[test]

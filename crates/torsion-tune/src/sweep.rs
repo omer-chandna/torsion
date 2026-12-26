@@ -87,10 +87,20 @@ pub fn candidates(tunables: &[Tunable], physical_cores: u32, all_in_vram: bool) 
     order
 }
 
+/// What came of changing an engine to other values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Made,
+    /// It takes a new engine. The one there is stays as it was.
+    NeedsNew,
+    /// The change went wrong, or there was no engine: the next one must be created, for any values.
+    NoEngine,
+}
+
 /// Gives the sweep an engine to measure.
 pub trait Rig {
-    /// Changes the engine there is to these values, one per tunable. False if it takes a new one.
-    fn change(&mut self, values: &[i32]) -> bool;
+    /// Changes the engine there is to these values, one per tunable.
+    fn change(&mut self, values: &[i32]) -> Change;
     /// An engine that runs with these values and whose caches nothing has run on: the one there is if it can
     /// be changed.
     fn engine(&mut self, values: &[i32]) -> Result<&mut dyn Engine, EngineError>;
@@ -128,23 +138,23 @@ where
     F: FnMut(&[i32]) -> Result<E, EngineError>,
     P: FnMut(&str),
 {
-    fn change(&mut self, values: &[i32]) -> bool {
+    fn change(&mut self, values: &[i32]) -> Change {
         let Some(e) = &mut self.engine else {
-            return false;
+            return Change::NoEngine;
         };
         match e.set_tunables(values) {
-            Ok(()) => true,
-            Err(e) if e.status == Status::Unsupported => false,
+            Ok(()) => Change::Made,
+            Err(e) if e.status == Status::Unsupported => Change::NeedsNew,
             Err(e) => {
                 (self.report)(&format!("changing the settings failed, loading again: {e}"));
                 self.engine = None;
-                false
+                Change::NoEngine
             }
         }
     }
 
     fn engine(&mut self, values: &[i32]) -> Result<&mut dyn Engine, EngineError> {
-        if !self.change(values) {
+        if self.change(values) != Change::Made {
             // Dropped before the next one is created: two would not fit.
             self.engine = None;
             self.engine = Some((self.create)(values)?);
@@ -401,7 +411,7 @@ impl Sweep {
         let mut rows = Vec::new();
         // By setting: the value, its gain, and whether it needs a new engine.
         let mut best: BTreeMap<String, (i32, f64, bool)> = BTreeMap::new();
-        // The last candidate was rejected, and its engine is gone.
+        // The last candidate was rejected or could not be changed to, and the engine is gone.
         let mut lost = false;
         for (i, c) in self.candidates.iter().enumerate() {
             let row = |gain, verdict| Row {
@@ -428,8 +438,10 @@ impl Sweep {
                 rig.engine(&self.defaults)?;
                 lost = false;
             }
-            let new = !rig.change(&values);
+            let change = rig.change(&values);
+            let new = change != Change::Made;
             if new && !fits(true, false) {
+                lost = change == Change::NoEngine;
                 rows.push(row(None, Verdict::NotTried));
                 continue;
             }

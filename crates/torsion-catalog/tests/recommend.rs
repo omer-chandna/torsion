@@ -1,8 +1,13 @@
 use torsion_catalog::{
     Budget, Catalog, CatalogFile, CatalogModel, CatalogQuant, Filters, FitClass, FitFilter,
-    WeightBreakdown, estimate_tok_s, plan_preview, recommend,
+    Recommendation, WeightBreakdown, estimate_tok_s, plan_preview,
 };
 use torsion_hw::{CpuInfo, GpuBackend, GpuInfo, HardwareProfile, RamInfo};
+
+/// With nothing measured.
+fn recommend(c: &Catalog, b: &Budget, f: &Filters) -> Vec<Recommendation> {
+    torsion_catalog::recommend(c, b, f, &|_, _| None)
+}
 
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
@@ -230,7 +235,7 @@ fn three_quants() -> Catalog {
     }
 }
 
-fn names(rows: &[torsion_catalog::Recommendation]) -> Vec<&str> {
+fn names(rows: &[Recommendation]) -> Vec<&str> {
     rows.iter().map(|r| r.quant_label.as_str()).collect()
 }
 
@@ -470,4 +475,35 @@ fn unranked_quant_is_excluded_by_bounds() {
     assert_eq!(with(None, None), 1);
     assert_eq!(with(Some("IQ1_S"), None), 0);
     assert_eq!(with(None, Some("Q8_0")), 0);
+}
+
+/// Where a speed was measured, that is what is shown, so it is also what counts.
+#[test]
+fn a_measured_speed_counts_in_place_of_the_estimate() {
+    let six = |name: &str| model(name, 0, vec![quant("Q6_K", "Q6_K", 6 * GIB, 0, 0)]);
+    let c = Catalog {
+        models: vec![six("a"), six("b"), six("c")],
+    };
+    // All three are estimated at ~31 tok/s; b was measured below 30 and c above 40.
+    let measured = |m: &str, q: &str| match (m, q) {
+        ("b", "Q6_K") => Some(28.0),
+        ("c", "Q6_K") => Some(43.0),
+        _ => None,
+    };
+    let get = |min_speed| {
+        let f = Filters {
+            min_speed,
+            ..Filters::default()
+        };
+        let rows = torsion_catalog::recommend(&c, &budget(8.0, 16), &f, &measured);
+        let row = |r: &Recommendation| (r.model_id.clone(), r.measured_tok_s);
+        rows.iter().map(row).collect::<Vec<_>>()
+    };
+    let (a, b, c) = (None, Some(28.0), Some(43.0));
+    let rows = |rows: &[(&str, Option<f64>)]| -> Vec<(String, Option<f64>)> {
+        rows.iter().map(|(m, s)| (m.to_string(), *s)).collect()
+    };
+    assert_eq!(get(Some(30.0)), rows(&[("c", c), ("a", a)]), "b is slow");
+    assert_eq!(get(Some(40.0)), rows(&[("c", c)]), "c is fast enough");
+    assert_eq!(get(None), rows(&[("c", c), ("a", a), ("b", b)]));
 }

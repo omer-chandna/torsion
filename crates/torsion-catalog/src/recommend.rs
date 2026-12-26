@@ -86,9 +86,18 @@ pub struct Recommendation {
     pub size_bytes: u64,
     pub fit: FitClass,
     pub est_tok_s: Option<f64>,
+    /// Decode speed measured on this machine, if it was.
+    pub measured_tok_s: Option<f64>,
     pub context: u64,
     pub engine: String,
     pub placement: Placement,
+}
+
+impl Recommendation {
+    /// The measured speed, or else the estimate.
+    pub fn tok_s(&self) -> Option<f64> {
+        self.measured_tok_s.or(self.est_tok_s)
+    }
 }
 
 fn quant_matches(want: &str, q: &CatalogQuant) -> bool {
@@ -114,8 +123,14 @@ fn rank_ok(q: &CatalogQuant, f: &Filters) -> bool {
     min_ok && max_ok
 }
 
-/// Matching models and quants for this machine, best fit first, then fastest.
-pub fn recommend(c: &Catalog, b: &Budget, f: &Filters) -> Vec<Recommendation> {
+/// Matching models and quants for this machine, best fit first, then fastest. `measured` gives the speed that a
+/// quant of a model was measured at, if it was; it counts in place of the estimate.
+pub fn recommend(
+    c: &Catalog,
+    b: &Budget,
+    f: &Filters,
+    measured: &dyn Fn(&str, &str) -> Option<f64>,
+) -> Vec<Recommendation> {
     let mut rows: Vec<(Recommendation, Option<u32>)> = Vec::new();
     for m in &c.models {
         if f.family
@@ -138,34 +153,34 @@ pub fn recommend(c: &Catalog, b: &Budget, f: &Filters) -> Vec<Recommendation> {
             let est = (fit != FitClass::DoesntFit)
                 .then(|| estimate_tok_s(m, q, &placement, b))
                 .filter(|e| e.is_finite() && *e > 0.0);
-            if f.min_speed.is_some_and(|s| est.is_none_or(|e| e < s))
+            let row = Recommendation {
+                model_id: m.id.clone(),
+                quant_name: q.name.clone(),
+                quant_label: q.label.clone(),
+                size_bytes: q.total_bytes(),
+                fit,
+                est_tok_s: est,
+                measured_tok_s: measured(&m.id, &q.name),
+                context,
+                engine: m.engine.clone(),
+                placement,
+            };
+            if f.min_speed
+                .is_some_and(|s| row.tok_s().is_none_or(|e| e < s))
                 || f.min_ctx.is_some_and(|c| context < c)
             {
                 continue;
             }
-            rows.push((
-                Recommendation {
-                    model_id: m.id.clone(),
-                    quant_name: q.name.clone(),
-                    quant_label: q.label.clone(),
-                    size_bytes: q.total_bytes(),
-                    fit,
-                    est_tok_s: est,
-                    context,
-                    engine: m.engine.clone(),
-                    placement,
-                },
-                quant_rank(&q.name),
-            ));
+            rows.push((row, quant_rank(&q.name)));
         }
     }
     rows.sort_by(|(a, ra), (b, rb)| {
         a.fit
             .cmp(&b.fit)
             .then_with(|| {
-                b.est_tok_s
+                b.tok_s()
                     .unwrap_or(0.0)
-                    .partial_cmp(&a.est_tok_s.unwrap_or(0.0))
+                    .partial_cmp(&a.tok_s().unwrap_or(0.0))
                     .unwrap_or(Ordering::Equal)
             })
             .then_with(|| a.model_id.cmp(&b.model_id))

@@ -5,7 +5,7 @@ use crate::{commands, config::Config, paths, table};
 use anyhow::Result;
 use clap::Parser;
 use std::collections::HashMap;
-use torsion_catalog::{Budget, Catalog, Filters, Recommendation, recommend};
+use torsion_catalog::{Budget, Catalog, Filters, recommend};
 use torsion_hw::HardwareProfile;
 use torsion_tune::cache;
 
@@ -23,7 +23,7 @@ pub struct Args {
     /// Fit classes to show: gpu, gpu+ram, gpu+ram+ssd or any.
     #[arg(long)]
     fit: Option<String>,
-    /// Minimum estimated tokens per second.
+    /// Minimum tokens per second: as `torsion tune` has measured them, or else as estimated.
     #[arg(long, value_parser = parse_speed, allow_negative_numbers = true)]
     min_speed: Option<f64>,
     /// Only this model family.
@@ -120,7 +120,10 @@ pub fn run(args: Args) -> Result<()> {
     let (profile, _) = commands::load_profile(&commands::models_dir(&cfg))?;
     let catalog = commands::load_catalog()?;
     let budget = Budget::from_profile(&profile, cfg.ram_safety_bytes());
-    let rows = recommend(&catalog, &budget, &filters);
+    let speeds = measured(&cfg, &catalog, &profile);
+    let rows = recommend(&catalog, &budget, &filters, &|model, quant| {
+        speeds.get(&(model.to_string(), quant.to_string())).copied()
+    });
 
     const NO_GPU: &str =
         "No NVIDIA GPU detected (see `torsion hw`); v1 engines need an NVIDIA GPU.";
@@ -131,20 +134,7 @@ pub fn run(args: Args) -> Result<()> {
             println!("{NO_GPU}");
         }
     }
-    let speeds = measured(&cfg, &catalog, &profile);
-    let measured = |r: &Recommendation| {
-        let key = (r.model_id.clone(), r.quant_name.clone());
-        speeds.get(&key).copied()
-    };
     if args.json {
-        let rows = rows
-            .iter()
-            .map(|r| {
-                let mut v = serde_json::to_value(r)?;
-                v["measured_tok_s"] = measured(r).into();
-                Ok(v)
-            })
-            .collect::<Result<Vec<_>>>()?;
         println!("{}", serde_json::to_string_pretty(&rows)?);
         return Ok(());
     }
@@ -160,7 +150,7 @@ pub fn run(args: Args) -> Result<()> {
                 r.quant_name.clone(),
                 table::size_g(r.size_bytes),
                 r.fit.to_string(),
-                speed(measured(r), r.est_tok_s),
+                speed(r.measured_tok_s, r.est_tok_s),
                 table::context(r.context),
                 match profile.gpus.first() {
                     Some(g) => format!("{}/{}", r.engine, g.backend.as_str()),

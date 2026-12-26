@@ -333,7 +333,7 @@ fn pinned_sha(name: &str) -> String {
 }
 
 /// A [`HostIo`] over the shards that fails or delays the Nth expert-sized read (64 KiB or more: an
-/// expert matrix) once armed. The n-gram rows go through the queue and have faults of their own.
+/// expert matrix read directly) once armed. The queue has faults of its own.
 #[cfg(feature = "cuda")]
 struct FailingIo {
     inner: ShardIo,
@@ -352,6 +352,11 @@ struct QueueFaults {
     /// From the next request on, no completion comes for so long, then until `quiet_until`.
     delay: Option<Duration>,
     quiet_until: Option<Instant>,
+    /// The requests for parts of an expert, counted from 1 on since `fail_experts`, that fail.
+    fail_experts: std::ops::Range<usize>,
+    /// From the next request for a part of an expert on, no completion comes for so long.
+    delay_expert: Option<Duration>,
+    experts: usize,
     accepted: usize,
     reported: usize,
 }
@@ -387,6 +392,23 @@ impl FailingIo {
         let mut q = self.queue.lock().unwrap();
         q.fail_after = nth.map(|n| n - 1);
         q.delay = Some(delay);
+    }
+
+    /// From now on, these requests for parts of an expert fail: the first is 1.
+    fn fail_experts(&self, which: std::ops::Range<usize>) {
+        let mut q = self.queue.lock().unwrap();
+        q.fail_experts = which;
+        q.experts = 0;
+    }
+
+    /// The next request for a part of an expert, and all completions from then on, come `delay` late.
+    fn delay_experts(&self, delay: Duration) {
+        self.queue.lock().unwrap().delay_expert = Some(delay);
+    }
+
+    /// Requests for parts of an expert since `fail_experts`.
+    fn experts(&self) -> usize {
+        self.queue.lock().unwrap().experts
     }
 
     /// Whether the armed request has come.
@@ -429,6 +451,15 @@ impl HostIo for FailingIo {
             }
             n => n.map(|n| n - 1),
         };
+        if r.len >= 64 << 10 {
+            q.experts += 1;
+            if let Some(delay) = q.delay_expert.take() {
+                q.quiet_until = Some(Instant::now() + delay);
+            }
+            if q.fail_experts.contains(&q.experts) {
+                r.offset = 1 << 50;
+            }
+        }
         // SAFETY: the caller keeps the same contract.
         unsafe { self.inner.submit(r) }?;
         q.accepted += 1;
@@ -1205,6 +1236,76 @@ fn qwen4exp_failed_read_keeps_the_expert_cache_consistent() {
         .forward(&[task.greedy_tokens[0]], task.prompt_tokens.len())
         .expect("forward after recovery");
     assert_eq!(next[0], task.greedy_tokens[1]);
+}
+
+/// Experts missing in VRAM and RAM are read through the host's queue, into the RAM tier. One that
+/// cannot be read there is read directly, and only if that fails too the call does.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_failed_queued_expert_reads_are_read_directly() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let pinned = pinned_sha("implement");
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    pl.vram_expert_bytes = 256 * LARGEST_EXPERT;
+    let io = FailingIo::open(&pl.files);
+    let set = tunables(&desc, &[]);
+    let mut eng = desc
+        .create_with(&pl.files[0], MAX_SEQ, &set, Some(&pl), Some(io.clone()))
+        .expect("create");
+    let want = decode_trace(&mut eng, task);
+
+    // The first part of an expert, a later one, many in a row, all.
+    for which in [1..2, 50..51, 100..160, 1..usize::MAX] {
+        io.fail_experts(which.clone());
+        let got = decode_trace(&mut eng, task);
+        assert!(io.experts() >= which.start, "{which:?}: never asked for");
+        assert!(want.logits == got.logits, "{which:?}: the logits differ");
+        assert_eq!(want.argmax, got.argmax, "{which:?}");
+    }
+
+    // The direct read fails as well.
+    let end = task.prompt_tokens.len();
+    for nth in [1, 40] {
+        eng.prefill(&task.prompt_tokens, 0, &[], false)
+            .expect("prefill");
+        io.fail_experts(1..usize::MAX);
+        io.arm(nth);
+        let t0 = Instant::now();
+        let err = task.greedy_tokens[..32]
+            .iter()
+            .enumerate()
+            .find_map(|(i, &tok)| eng.forward(&[tok], end + i).err())
+            .expect("the failed read fails a forward");
+        let took = t0.elapsed();
+        io.disarm();
+        io.fail_experts(0..0);
+        assert_eq!(err.status, Status::Io, "read {nth}: {err:?}");
+        assert!(err.message.contains("reading"), "{}", err.message);
+        assert!(took < Duration::from_secs(2), "read {nth}: took {took:?}");
+        assert_eq!(io.outstanding(), 0, "read {nth}");
+        let sha = prefill_sha(&mut eng, &task.prompt_tokens);
+        assert_eq!(sha, pinned, "after read {nth} failed");
+        let got = decode_trace(&mut eng, task);
+        assert!(want.logits == got.logits, "after read {nth} failed");
+    }
+
+    // Reads later than the 1 s that the GPU waits end the call, and nothing is left under way.
+    eng.prefill(&task.prompt_tokens, 0, &[], false)
+        .expect("prefill");
+    io.delay_experts(Duration::from_secs(20));
+    let err = task.greedy_tokens[..32]
+        .iter()
+        .enumerate()
+        .find_map(|(i, &tok)| eng.forward(&[tok], end + i).err())
+        .expect("the GPU gives up waiting");
+    assert_eq!(err.status, Status::Device, "{err:?}");
+    assert_eq!(io.outstanding(), 0);
+    let sha = prefill_sha(&mut eng, &task.prompt_tokens);
+    assert_eq!(sha, pinned, "after the GPU gave up");
 }
 
 /// The n-gram rows of a pass are read through the host's queue. A read that fails ends the call at

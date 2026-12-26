@@ -82,7 +82,8 @@ struct Hybrid {
 struct Q4Engine {
     Model m;
     torsion_host_io io{};
-    torsion::HostReads reads;  // through the queue of `io`
+    torsion::HostReads reads;  // through the queue of `io`: n-gram rows and experts
+    size_t rows_under_way = 0;  // of `reads`, the n-gram rows
     int dev = 0;
     int max_seq = 0;
     int tc = 0;        // buffer columns: max(pf_cols, kMaxCols)
@@ -117,6 +118,52 @@ struct Q4Engine {
     double stall_ms = 0;
     std::vector<uint64_t> layer_hits;
 };
+
+// Tags of `reads`: the number of an n-gram row, or this bit and the number of the place in the RAM tier that a part of
+// an expert goes to.
+constexpr uint64_t kExpertTag = 1ull << 63;
+
+// Asks the host for an expert, into place p of the RAM tier. False if the host refused all of it, or a part: the place
+// is empty then, or will be once the other parts have ended.
+bool submit_expert(Q4Engine& e, int layer, int x, int p) {
+    const Layer& L = e.m.layers[layer];
+    const ExpertLayout at = expert_layout(L);
+    RamCache& ram = e.ex.ram;
+    RamPlace& to = ram.places[p];
+    ram.empty(p);
+    ram.fill(p, ExpertManager::key(layer, x), e.ex.lfu_tick);
+    const std::pair<const ExpertMat*, uint64_t> parts[] = {{&L.e_gate, 0}, {&L.e_up, at.up}, {&L.e_down, at.down}};
+    for (const auto& [m, off] : parts) {
+        if (e.reads.submit(m->file, m->offset + static_cast<uint64_t>(x) * m->slice, m->slice, to.at + off,
+                           kExpertTag | static_cast<uint64_t>(p)) == TORSION_OK) {
+            ++to.reading;
+            continue;
+        }
+        if (to.reading > 0) {
+            to.failed = true;
+        } else {
+            ram.empty(p);
+        }
+        return false;
+    }
+    return true;
+}
+
+// Takes the reads that have ended, waiting up to wait_ms for the first. An expert is in RAM from then on, or not if its
+// read failed: a layer that needs it reads it again. An n-gram row that could not be read is an error.
+ak_status take_reads(Q4Engine& e, int wait_ms) {
+    ak_status failed = AK_OK;
+    TRY(e.reads.poll(wait_ms, [&](uint64_t tag, torsion_status st) {
+        if (tag & kExpertTag) {
+            const int p = static_cast<int>(tag & ~kExpertTag);
+            if (e.ex.ram.end_part(p, st)) e.bytes_in[TORSION_TIER_FILE] += e.ex.ram.places[p].bytes;
+            return;
+        }
+        --e.rows_under_way;
+        if (st != TORSION_OK) failed = torsion::HostReads::fail(tag, st);
+    }));
+    return failed;
+}
 
 // Waits until everything queued on a stream has run or failed; false if that takes longer than kHostWait. Leaves the
 // last error message alone.

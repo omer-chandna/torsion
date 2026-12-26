@@ -23,6 +23,7 @@ constexpr uint32_t kRamPromoteMargin = 4;
 // A layer has at most about 35 commands.
 constexpr int kMaxLead = 16;
 constexpr std::chrono::milliseconds kHostCheck{10};     // between looks at the stream's state during such a wait
+constexpr int kReadPollMs = 10;  // between looks at whether the GPU has given up, while the host waits for experts
 
 ak_status check_expert_id(int x) {
     if (x >= 0 && x < kNExp) return AK_OK;
@@ -251,13 +252,51 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp) {
     }
     hand_store(h.table, number);
 
-    run_jobs(hy);
-    // Experts from the files, one at a time: into the RAM tier, where they stay, or into staging if it has no place.
-    int fi = -1;
+    auto add_jobs = [&](int x, const uint8_t* w) {
+        for (int i = 0; i < n_waiting; ++i) {
+            if (ids[waiting[i]] == x) add_job(waiting[i], w);
+        }
+    };
+    // The experts the files have to give are asked for all at once, into the RAM tier, where they stay. They come while
+    // the CPU computes the others. What the queue cannot do, for want of a place or because a read failed, is read
+    // directly afterwards.
+    const uint64_t eb = layer_expert_bytes(L);
+    std::array<int, kMaxPairs> direct;
+    int n_direct = 0;
+    int n_queued = 0;
     for (int r = 0; r < n_reads; ++r) {
         const int x = reads[r];
+        const int place = ex.ram.coldest_place(eb, layer_tick, ex.freq);
+        if (place >= 0 && submit_expert(e, layer, x, place)) {
+            reads[n_queued++] = x;
+        } else {
+            direct[n_direct++] = x;
+        }
+    }
+    run_jobs(hy);
+    while (n_queued > 0) {
+        TRY(take_reads(e, kReadPollMs));
+        if (gave_up(e)) return fail_gave_up();
+        int left = 0;
+        for (int r = 0; r < n_queued; ++r) {
+            const int x = reads[r];
+            const size_t key = ExpertManager::key(layer, x);
+            if (const uint8_t* w = ex.ram.find(key)) {
+                add_jobs(x, w);
+            } else if (ex.ram.reading(key)) {
+                reads[left++] = x;
+            } else {
+                direct[n_direct++] = x;
+            }
+        }
+        n_queued = left;
+        run_jobs(hy);
+    }
+    int fi = -1;
+    for (int r = 0; r < n_direct; ++r) {
+        const int x = direct[r];
         const size_t key = ExpertManager::key(layer, x);
-        const int place = ex.ram.coldest_place(layer_expert_bytes(L), layer_tick, ex.freq);
+        const int place = ex.ram.coldest_place(eb, layer_tick, ex.freq);
         const uint8_t* w = nullptr;
         if (place >= 0) {
             ex.ram.empty(place);
@@ -278,10 +317,8 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp) {
             TRY(read_expert(e.io, L, x, ex.h_fstage[fi]));
             w = ex.h_fstage[fi];
         }
-        e.bytes_in[TORSION_TIER_FILE] += layer_expert_bytes(L);
-        for (int i = 0; i < n_waiting; ++i) {
-            if (ids[waiting[i]] == x) add_job(waiting[i], w);
-        }
+        e.bytes_in[TORSION_TIER_FILE] += eb;
+        add_jobs(x, w);
         run_jobs(hy);
     }
     hand_store(h.outputs, number);
@@ -330,6 +367,7 @@ private:
     void abandon() {
         if (e.hy.h) hand_store(e.hy.h->aborted, e.hy.pass);
         e.reads.cancel();
+        e.ex.ram.drop_reads();
         if (!wait_idle(e.stream) || !wait_idle(e.copy_stream)) {
             e.stuck = true;
             return;

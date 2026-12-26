@@ -1046,6 +1046,7 @@ ak_status submit_ple_rows(Q4Engine& e, const int32_t* tokens, int T, int pos0) {
         return tokens[rank - pos0];
     };
     e.ple_repeats.clear();
+    e.rows_under_way = 0;
     std::unordered_map<int32_t, size_t> seen;
     seen.reserve(static_cast<size_t>(T) * kPleHeads);
     const uint64_t rb = e.m.ple_row_bytes;
@@ -1062,6 +1063,7 @@ ak_status submit_ple_rows(Q4Engine& e, const int32_t* tokens, int T, int pos0) {
             }
             const uint64_t row = static_cast<uint64_t>(rows[h]);
             TRY(e.reads.submit(e.m.ple_file, e.m.ple_offset + row * rb, rb, e.h_ple_raw + to * rb, row));
+            ++e.rows_under_way;
         }
     }
     return AK_OK;
@@ -1071,14 +1073,10 @@ ak_status submit_ple_rows(Q4Engine& e, const int32_t* tokens, int T, int pos0) {
 // waits for the host give up after 1 s, and a read may take longer. That is also why nothing that needs the rows is
 // launched before they are here.
 ak_status upload_ple_rows(Q4Engine& e, HybridPass& hp, int T) {
-    ak_status failed = AK_OK;
-    while (e.reads.under_way() && failed == AK_OK) {
+    while (e.rows_under_way > 0) {
         TRY(serve(e, hp, kMaxLead));
-        TRY(e.reads.poll(hp.served < hp.launched ? 0 : 100, [&](uint64_t row, torsion_status st) {
-            if (st != TORSION_OK) failed = torsion::HostReads::fail(row, st);
-        }));
+        TRY(take_reads(e, hp.served < hp.launched ? 0 : 100));
     }
-    TRY(failed);
     const uint64_t rb = e.m.ple_row_bytes;
     for (const auto& [to, from] : e.ple_repeats) std::memcpy(e.h_ple_raw + to * rb, e.h_ple_raw + from * rb, rb);
     return ck(cudaMemcpyAsync(e.b.ple_raw, e.h_ple_raw, static_cast<size_t>(T) * kPleHeads * rb, cudaMemcpyHostToDevice,

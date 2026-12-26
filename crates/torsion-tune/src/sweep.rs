@@ -21,8 +21,9 @@ const TOO_SLOW: f64 = 1.2;
 const DEFAULTS_EVERY: usize = 3;
 
 /// The settings that are tuned. None of them changes what is computed, only where and when. Left out:
-/// `lookahead_extra` and `lfu_age`, for which no other value than the default was ever measured to be better; `pf_cols` and `gemv_cols`, which are about reading prompts and not decoding; and those
-/// that are for tests or limit memory.
+/// `lookahead_extra` and `lfu_age`, for which no other value than the default was ever measured to be better;
+/// `pf_cols` and `gemv_cols`, which are about reading prompts and not decoding; and those that are for tests or
+/// limit memory.
 const SWEPT: [&str; 4] = ["cpu_threads", "promote_max", "lookahead", "expert_compute"];
 
 pub(crate) fn is_swept(name: &str) -> bool {
@@ -48,8 +49,12 @@ impl std::fmt::Display for Candidate {
 }
 
 /// What to try on an engine with these tunables, the most promising first, because the time may run out.
-/// Empty if it has nothing to tune.
-pub fn candidates(tunables: &[Tunable], physical_cores: u32) -> Vec<Candidate> {
+/// Empty if it has nothing to tune, and with `all_in_vram`: they are about experts that are not in VRAM, so
+/// with every one of them there (`Plan::all_in_vram`) all would be the same engine.
+pub fn candidates(tunables: &[Tunable], physical_cores: u32, all_in_vram: bool) -> Vec<Candidate> {
+    if all_in_vram {
+        return Vec::new();
+    }
     let cores = i32::try_from(physical_cores).unwrap_or(i32::MAX);
     // The automatic number of threads is one per core and at most 4.
     let mut threads: Vec<i32> = [cores, cores - 1, 8, 3, 2]
@@ -84,7 +89,10 @@ pub fn candidates(tunables: &[Tunable], physical_cores: u32) -> Vec<Candidate> {
 
 /// Gives the sweep an engine to measure.
 pub trait Rig {
-    /// An engine that runs with these values, one per tunable, and whose caches nothing has run on.
+    /// Changes the engine there is to these values, one per tunable. False if it takes a new one.
+    fn change(&mut self, values: &[i32]) -> bool;
+    /// An engine that runs with these values and whose caches nothing has run on: the one there is if it can
+    /// be changed.
     fn engine(&mut self, values: &[i32]) -> Result<&mut dyn Engine, EngineError>;
     /// The engine has failed, or computed something wrong: the next one must be new.
     fn discard(&mut self);
@@ -120,20 +128,28 @@ where
     F: FnMut(&[i32]) -> Result<E, EngineError>,
     P: FnMut(&str),
 {
-    fn engine(&mut self, values: &[i32]) -> Result<&mut dyn Engine, EngineError> {
-        if let Some(e) = &mut self.engine
-            && let Err(e) = e.set_tunables(values)
-        {
-            if e.status != Status::Unsupported {
+    fn change(&mut self, values: &[i32]) -> bool {
+        let Some(e) = &mut self.engine else {
+            return false;
+        };
+        match e.set_tunables(values) {
+            Ok(()) => true,
+            Err(e) if e.status == Status::Unsupported => false,
+            Err(e) => {
                 (self.report)(&format!("changing the settings failed, loading again: {e}"));
+                self.engine = None;
+                false
             }
+        }
+    }
+
+    fn engine(&mut self, values: &[i32]) -> Result<&mut dyn Engine, EngineError> {
+        if !self.change(values) {
             // Dropped before the next one is created: two would not fit.
             self.engine = None;
-        }
-        if self.engine.is_none() {
             self.engine = Some((self.create)(values)?);
         }
-        Ok(self.engine.as_mut().expect("created above"))
+        Ok(self.engine.as_mut().expect("changed or created above"))
     }
 
     fn discard(&mut self) {
@@ -187,7 +203,7 @@ pub enum Verdict {
     NotFaster,
     /// Stopped early.
     MuchSlower,
-    /// It computed something else, or the engine failed.
+    /// It computed something else, or its engine failed.
     Rejected(String),
     /// The time was up.
     NotTried,
@@ -340,6 +356,10 @@ impl Sweep {
     ) -> Result<Outcome, EngineError> {
         progress("recording what the default settings compute");
         let t0 = clock.now();
+        rig.engine(&self.defaults)?;
+        let create = clock.now() - t0;
+        let create_if = |when: bool| if when { create } else { Duration::ZERO };
+        let t0 = clock.now();
         let mut references = Vec::new();
         let mut uses = Vec::new();
         for p in &self.prompts {
@@ -352,8 +372,7 @@ impl Sweep {
                 *u += a - b;
             }
         }
-        // As long as comparing every step of a winner takes.
-        let check = clock.now() - t0;
+        let recording = clock.now() - t0;
         let n_experts = rig
             .engine(&self.defaults)?
             .expert_stats()
@@ -373,32 +392,59 @@ impl Sweep {
         }
         let one = (clock.now() - t0) / (self.prompts.len() as u32 + 1);
 
-        // Leaves time to confirm once: without that, nothing that is found counts.
-        let round = one * (2 * self.prompts.len()) as u32;
+        // How long runs take. If the settings need a `new` engine, each may have to create one, as it takes
+        // turns with the defaults.
+        let runs = |n: usize, new: bool| (one + create_if(new)) * n as u32;
+        // To confirm a winner, a round of runs and the comparison of every step.
+        let round = |new| runs(2 * self.prompts.len(), new);
+        let check = |new| recording + create_if(new);
         let mut rows = Vec::new();
-        let mut best: BTreeMap<String, (i32, f64)> = BTreeMap::new();
+        // By setting: the value, its gain, and whether it needs a new engine.
+        let mut best: BTreeMap<String, (i32, f64, bool)> = BTreeMap::new();
+        // The last candidate was rejected, and its engine is gone.
+        let mut lost = false;
         for (i, c) in self.candidates.iter().enumerate() {
             let row = |gain, verdict| Row {
                 setting: c.to_string(),
                 gain,
                 verdict,
             };
-            if clock.now() + one * 2 + round + check > self.until {
+            let defaults_due = i > 0 && i % DEFAULTS_EVERY == 0;
+            let best_new = best.values().any(|b| b.2);
+            // Leaves time to confirm once: without that, nothing that is found counts. What was found before
+            // must be confirmed also if this candidate's engine is `lost`.
+            let spare = create_if(!best.is_empty());
+            let fits = |new: bool, lost: bool| {
+                let this = create_if(lost) + runs(1 + usize::from(defaults_due), new);
+                let confirm = round(new || best_new) + check(new || best_new) + spare;
+                clock.now() + this + confirm <= self.until
+            };
+            if !fits(false, lost) {
                 rows.push(row(None, Verdict::NotTried));
                 continue;
             }
-            if i > 0 && i % DEFAULTS_EVERY == 0 {
+            let values = self.values([(c.name.as_str(), c.value)]);
+            if lost {
+                rig.engine(&self.defaults)?;
+                lost = false;
+            }
+            let new = !rig.change(&values);
+            if new && !fits(true, false) {
+                rows.push(row(None, Verdict::NotTried));
+                continue;
+            }
+            if defaults_due {
                 m.time_defaults(rig, 0)?;
             }
-            let values = self.values([(c.name.as_str(), c.value)]);
             let (gain, verdict) = m.compare(rig, &values);
             let r = row(gain, verdict);
             progress(&r.to_string());
+            lost = matches!(r.verdict, Verdict::Rejected(_));
             if r.verdict == Verdict::Faster
                 && let Some(g) = r.gain
-                && best.get(&c.name).is_none_or(|(_, b)| g > *b)
+                && best.get(&c.name).is_none_or(|b| g > b.1)
             {
-                best.insert(c.name.clone(), (c.value, g));
+                best.insert(c.name.clone(), (c.value, g, new));
             }
             rows.push(r);
         }
@@ -426,8 +472,10 @@ impl Sweep {
                 .collect::<Vec<_>>()
                 .join(", ");
             progress(&format!("confirming {setting}"));
-            let left = self.until.saturating_sub(clock.now() + check);
-            let fit = left.as_secs_f64() / round.as_secs_f64();
+            let new = best.values().any(|b| b.2);
+            let reserved = create_if(lost) + check(new);
+            let left = self.until.saturating_sub(clock.now() + reserved);
+            let fit = left.as_secs_f64() / round(new).as_secs_f64();
             let rounds = (fit as usize).clamp(1, self.confirm_rounds.max(1));
             let values = self.values(tunables.iter().map(|(k, v)| (k.as_str(), *v)));
             // If they fail together none is tried alone, although one might win: that would take as long

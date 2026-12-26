@@ -244,6 +244,7 @@ fn author_machine_q4() {
     );
     assert!(count(&p.expert_tier, TIER_FILE) > 0);
     assert_eq!(count(&p.expert_tier, TIER_VRAM), 0);
+    assert!(!p.all_in_vram());
     // The lowest ids of each layer are the RAM ones.
     for layer in p.expert_tier.chunks(256) {
         let k = layer.iter().filter(|t| **t == TIER_RAM).count();
@@ -265,6 +266,7 @@ fn big_gpu_everything_in_vram() {
     assert_eq!(p.vram_expert_bytes, total_experts(&l));
     assert_eq!(p.ram_bytes(), 0);
     assert!(p.expert_tier.iter().all(|t| *t == TIER_VRAM));
+    assert!(p.all_in_vram());
 }
 
 #[test]

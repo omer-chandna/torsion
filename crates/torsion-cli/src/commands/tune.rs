@@ -108,6 +108,12 @@ pub fn run(args: Args) -> Result<()> {
     };
     eprintln!("placement: {}", placed.plan);
     let say = |line: &str| eprintln!("[{:3.0} s] {line}", clock.now().as_secs_f64());
+    let all_in_vram = placed.plan.all_in_vram();
+    if all_in_vram {
+        say(
+            "every expert fits in VRAM, where no setting makes a difference: measuring the defaults only",
+        );
+    }
     let create = |values: &[i32]| {
         spec.engine.create_with(
             &spec.gguf,
@@ -119,7 +125,7 @@ pub fn run(args: Args) -> Result<()> {
     };
     let mut rig = LiveRig::new(create, say);
     let sweep = Sweep {
-        candidates: candidates(&tunables, hw.cpu.physical_cores),
+        candidates: candidates(&tunables, hw.cpu.physical_cores, all_in_vram),
         defaults: placed.tunables.clone(),
         tunables,
         prompts,
@@ -154,7 +160,9 @@ pub fn run(args: Args) -> Result<()> {
         println!("confirmed: {row}");
     }
     let noise = found.noise * 100.0;
-    if found.tunables.is_empty() {
+    if all_in_vram {
+        println!("Stored the defaults: with every expert in VRAM there is nothing to try.");
+    } else if found.tunables.is_empty() {
         println!(
             "Nothing was reliably faster than the defaults (by 1 % and more than the noise, {noise:.1} %): they stay."
         );

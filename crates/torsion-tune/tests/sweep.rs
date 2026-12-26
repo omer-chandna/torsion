@@ -44,6 +44,7 @@ struct Behaviour {
     /// Values to which a live engine fails to change, with an error of its own.
     sticks: Option<(usize, i32)>,
     live: Live,
+    create_ms: f64,
 }
 
 /// What `set_tunables` takes.
@@ -185,6 +186,7 @@ fn does(ms: impl Fn(&[i32], usize) -> f64 + 'static) -> Behaviour {
         breaks: None,
         sticks: None,
         live: Live::Any,
+        create_ms: 0.0,
     }
 }
 
@@ -221,6 +223,7 @@ fn try_run(s: &Sweep, does: Behaviour) -> Result<Ran, EngineError> {
     let say = |l: &str| lines.borrow_mut().push(l.to_string());
     let create = |values: &[i32]| {
         created += 1;
+        clock.advance_ms(does.create_ms);
         if has(values, does.refuses) {
             return Err(error(Status::Oom, "no room for the threads"));
         }
@@ -490,6 +493,46 @@ fn the_sweep_ends_in_time_and_keeps_what_it_has_confirmed() {
     assert!(r.clock.now() > Duration::from_secs(8), "it uses the time");
 }
 
+/// A candidate that needs a new engine takes the time to create it, and to create one for the defaults
+/// again, also when it is confirmed.
+#[test]
+fn creating_engines_counts_towards_the_time() {
+    let set: Vec<(&str, i32)> = (2..=16).map(|n| ("cpu_threads", n)).collect();
+    let mut d = does(|v, _| if v[0] == 2 { 9.0 } else { 10.0 });
+    d.live = Live::Same;
+    d.create_ms = 5000.0;
+    let mut s = sweep(&set);
+    // The first engine and 5 runs take 8.5 s.
+    for (until, found) in [(30, false), (60, true), (90, true)] {
+        s.until = Duration::from_secs(until);
+        let r = run(&s, d.clone());
+        assert!(r.clock.now() <= s.until, "{until}: {:?}", r.clock.now());
+        assert_eq!(!r.out.tunables.is_empty(), found, "{until}: {:?}", r.out);
+    }
+    // One that can change is created once, and 30 s are enough.
+    d.live = Live::Any;
+    s.until = Duration::from_secs(30);
+    let r = run(&s, d);
+    assert_eq!(r.created, 1);
+    assert_eq!(r.out.tunables, picked(&[("cpu_threads", 2)]));
+}
+
+/// With every expert in VRAM all candidates would be the same engine, loaded again for each. The profile and
+/// the speed are still measured.
+#[test]
+fn nothing_is_tried_with_every_expert_in_vram() {
+    assert!(!candidates(&tunables(), 8, false).is_empty());
+    let mut s = sweep(&[]);
+    s.candidates = candidates(&tunables(), 8, true);
+    let mut d = does(|_, _| 10.0);
+    d.live = Live::Same;
+    let r = run(&s, d);
+    assert_eq!(r.created, 1);
+    assert_eq!((r.out.tunables.len(), r.out.rows.len()), (0, 0));
+    assert!((r.out.decode_tok_s - 100.0).abs() < 1e-6);
+    assert_eq!(r.out.expert_uses.len(), 2);
+}
+
 #[test]
 fn the_defaults_must_work() {
     let mut d = does(|_, _| 10.0);
@@ -500,13 +543,13 @@ fn the_defaults_must_work() {
 
 #[test]
 fn candidates_are_what_the_engine_has_and_the_machine_can() {
-    let c = candidates(&tunables(), 8);
+    let c = candidates(&tunables(), 8, false);
     assert!(c.iter().all(|c| {
         let t = &tunables()[if c.name == "cpu_threads" { 0 } else { 1 }];
         (t.min..=t.max).contains(&c.value) && c.value != t.default
     }));
     let threads = |cores| -> Vec<i32> {
-        candidates(&tunables(), cores)
+        candidates(&tunables(), cores, false)
             .iter()
             .filter(|c| c.name == "cpu_threads")
             .map(|c| c.value)
@@ -516,10 +559,10 @@ fn candidates_are_what_the_engine_has_and_the_machine_can() {
     assert_eq!(threads(8), [8, 7, 3, 2]);
     assert_eq!(threads(4), [3, 2]);
     assert_eq!(threads(1), [0; 0]);
-    assert_eq!(candidates(&[], 8), []);
+    assert_eq!(candidates(&[], 8, false), []);
     let other = Tunable {
         name: "chunk".into(),
         ..tunables()[0].clone()
     };
-    assert_eq!(candidates(&[other], 8), []);
+    assert_eq!(candidates(&[other], 8, false), []);
 }

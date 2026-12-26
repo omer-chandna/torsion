@@ -286,6 +286,11 @@ impl Plan {
     pub fn ram_bytes(&self) -> u64 {
         self.ram_expert_bytes + self.ram_pageable_bytes
     }
+
+    /// Whether every expert is in VRAM, from the start and for good.
+    pub fn all_in_vram(&self) -> bool {
+        self.expert_tier.iter().all(|t| *t == TIER_VRAM)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

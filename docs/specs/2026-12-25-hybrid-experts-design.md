@@ -71,6 +71,13 @@ shared expert, wait A, grouped expert kernels, wait B, fetch, reduce. The host, 
 ids up; write the slot pointer table (null = computed on the CPU) and set A; compute the misses into a mapped buffer; set
 B. Prompt reading keeps M3's streaming path.
 
+A pass of one column, which is what decoding runs, does the same in fewer launches: router and post in one kernel
+(`k_router_post`); wait A (`k_hand_table`); the shared expert together with the grouped ones, one launch each for gate + up,
+activation and down (`qwen4exp_fused.cuh`), after wait A because they need the pointer table; the prediction for later
+layers, if the lookahead is on (`k_predict`); and wait B, fetch, reduce and the combine of the residual streams in one
+(`k_hand_finish`). In a layer whose formats have no fused expert kernels, the shared expert runs on its own before wait A
+and the grouped kernels after it, as above.
+
 **Grouped expert kernels.** One launch each for gate + up, activation and down over all of a layer's (expert, column)
 pairs through the pointer table, replacing six launches per expert.
 

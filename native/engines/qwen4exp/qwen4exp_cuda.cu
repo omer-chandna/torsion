@@ -111,8 +111,8 @@ enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads
 // expert has a place in RAM, or if there is no RAM tier to read into. Neither changes a bit of the output.
 //
 // With expert_compute 1 or 2 the GPU waits at most 1 s (kHandWaitNs) for a layer's missing experts, file reads
-// included: up to 128 of them at 16 columns. On a disk too slow for that such a pass fails every time with
-// TORSION_ERR_DEVICE. expert_compute 0 has no such limit.
+// included: up to 128 of them at 16 columns. On a drive too slow for that such a pass fails with TORSION_ERR_IO.
+// expert_compute 0 has no such limit.
 const torsion_tunable kTunables[kTCount] = {
     {"pf_cols", 0, 1, 4096, kPfColsDefault, nullptr},
     {"gemv_cols", 0, 1, kMaxCols, kGemvColsDefault, nullptr},
@@ -1293,7 +1293,7 @@ void set_lookahead(Q4Engine& e, int layers, int experts) {
 // go on.
 ak_status finish_passes(Q4Engine& e) {
     TRY(ck(cudaStreamSynchronize(e.stream)));
-    if (gave_up(e)) return fail_gave_up();
+    if (gave_up(e)) return fail_gave_up(e);
     return flush_stall(e);
 }
 

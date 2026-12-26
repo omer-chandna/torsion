@@ -84,6 +84,9 @@ struct Hybrid {
     uint64_t last_layer = 0;
     uint64_t pass = 0;
     uint64_t call = 1;
+    // Why a wait of the running call was given up, if one was: true from when the CPU has nothing left to compute for a
+    // layer but experts the files have yet to give, until that layer's outputs are there in time.
+    bool awaits_files = false;
     uint64_t cpu_uses = 0;
     uint64_t promoted = 0;
     double cpu_ms = 0;

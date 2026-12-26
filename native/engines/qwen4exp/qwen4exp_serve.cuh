@@ -106,9 +106,17 @@ HybridPass begin_hybrid(Q4Engine& e, int T) {
 // True if a wait of the running call was given up. Its later results are useless.
 bool gave_up(const Q4Engine& e) { return e.hy.h && hand_load(e.hy.h->aborted) >= e.hy.call; }
 
-ak_status fail_gave_up() {
-    return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: the GPU gave up waiting for experts after %.1f s",
-                        static_cast<double>(kHandWaitNs) * 1e-9);
+// The error of a call one of whose waits was given up. A drive that is too slow is no fault of the device: a server
+// throws the model away after one, and would load it again from the same drive.
+ak_status fail_gave_up(const Q4Engine& e) {
+    constexpr double kSeconds = static_cast<double>(kHandWaitNs) * 1e-9;
+    if (e.hy.awaits_files) {
+        return torsion_fail(TORSION_ERR_IO,
+                            "qwen4exp: reading experts from the model files took longer than %.1f s; is the drive slow "
+                            "or asleep?",
+                            kSeconds);
+    }
+    return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: the GPU gave up waiting for experts after %.1f s", kSeconds);
 }
 
 // Makes the driver start what is queued on a stream.
@@ -178,7 +186,7 @@ ak_status await_post(Q4Engine& e, const HybridPass& hp, uint64_t number) {
         torsion::cpu::cpu_pause();
         if (round % 64 == 0) TRY(look_ahead(e, hp));
         if (round % 256 != 0) continue;
-        if (gave_up(e)) return fail_gave_up();
+        if (gave_up(e)) return fail_gave_up(e);
         const auto now = std::chrono::steady_clock::now();
         if (now < check) continue;
         TRY(flush(e, e.stream));  // also reports a failed kernel
@@ -435,7 +443,6 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
         const auto t0 = std::chrono::steady_clock::now();
         TRY(take_reads(e, wait ? kReadPollMs : 0));
         if (wait) e.file_wait_ms += ms_since(t0);
-        if (gave_up(e)) return fail_gave_up();
         int left = 0;
         for (int r = 0; r < n_queued; ++r) {
             const int x = reads[r];
@@ -450,11 +457,16 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
             }
         }
         n_queued = left;
+        // Reads that ended while the CPU computed held nothing up.
+        if (n_queued + n_direct > 0) hy.awaits_files = true;
+        if (gave_up(e)) return fail_gave_up(e);
         run_jobs(hy);
     }
+    if (n_direct > 0) hy.awaits_files = true;
     e.file_waits += static_cast<uint64_t>(n_direct);
     int fi = -1;
     for (int r = 0; r < n_direct; ++r) {
+        if (gave_up(e)) return fail_gave_up(e);  // the rest would be read in vain
         const int x = direct[r];
         const size_t key = ExpertManager::key(layer, x);
         const int place = ex.ram.coldest_place(eb, layer_tick, number, ex.freq);
@@ -485,6 +497,7 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
         run_jobs(hy);
     }
     hand_store(h.outputs, number);
+    if (!gave_up(e)) hy.awaits_files = false;
     ++hp.served;
     *out = {layer, layer_tick, std::move(missed)};
     return AK_OK;
@@ -536,7 +549,7 @@ ak_status serve(Q4Engine& e, HybridPass& hp, int lead) {
             TRY(await_post(e, hp, number));
             if (hp.served != layer || e.hy.failed != TORSION_OK) continue;
         }
-        if (gave_up(e)) return fail_gave_up();
+        if (gave_up(e)) return fail_gave_up(e);
         Served done;
         TRY(serve_layer(e, hp, &done));
         TRY(promote(e, hp, done));
@@ -548,7 +561,10 @@ ak_status serve(Q4Engine& e, HybridPass& hp, int lead) {
 // unused.
 class Call {
 public:
-    explicit Call(Q4Engine& engine) : e(engine) { e.hy.call = e.hy.last_layer + 1; }
+    explicit Call(Q4Engine& engine) : e(engine) {
+        e.hy.call = e.hy.last_layer + 1;
+        e.hy.awaits_files = false;
+    }
     ~Call() {
         if (!ok) {
             abandon();

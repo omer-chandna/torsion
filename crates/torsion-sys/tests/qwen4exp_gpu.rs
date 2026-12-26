@@ -1244,7 +1244,7 @@ fn qwen4exp_failed_read_keeps_the_expert_cache_consistent() {
         );
     }
 
-    // 3. A read takes longer than the GPU waits (1 s). The step fails, the engine lives on.
+    // 3. A read takes longer than the GPU waits (1 s). The step fails and says why, the engine lives on.
     io.arm_delay(10, 1500);
     let t0 = Instant::now();
     let err = eng
@@ -1252,7 +1252,7 @@ fn qwen4exp_failed_read_keeps_the_expert_cache_consistent() {
         .expect_err("the GPU gives up waiting");
     let took = t0.elapsed();
     io.disarm();
-    assert_eq!(err.status, Status::Device, "{err:?}");
+    assert_slow_drive(&err);
     assert!(took < Duration::from_secs(4), "took {took:?}");
     assert_eq!(
         prefill_sha(&mut eng, &task.prompt_tokens),
@@ -1263,6 +1263,19 @@ fn qwen4exp_failed_read_keeps_the_expert_cache_consistent() {
         .forward(&[task.greedy_tokens[0]], task.prompt_tokens.len())
         .expect("forward after recovery");
     assert_eq!(next[0], task.greedy_tokens[1]);
+}
+
+/// The error of a call whose expert reads took longer than the GPU waits: not a failure of the device,
+/// after which a server would load the model again, from the same slow drive.
+#[cfg(feature = "cuda")]
+fn assert_slow_drive(err: &EngineError) {
+    assert_eq!(err.status, Status::Io, "{err:?}");
+    assert!(
+        err.message.contains("took longer than 1.0 s"),
+        "{}",
+        err.message
+    );
+    assert!(err.message.contains("drive"), "{}", err.message);
 }
 
 /// Experts missing in VRAM and RAM are read through the host's queue, into the RAM tier. One that
@@ -1340,7 +1353,7 @@ fn qwen4exp_failed_queued_expert_reads_are_read_directly() {
         .enumerate()
         .find_map(|(i, &tok)| eng.forward(&[tok], end + i).err())
         .expect("the GPU gives up waiting");
-    assert_eq!(err.status, Status::Device, "{err:?}");
+    assert_slow_drive(&err);
     assert_eq!(io.outstanding(), 0);
     let sha = prefill_sha(&mut eng, &task.prompt_tokens);
     assert_eq!(sha, pinned, "after the GPU gave up");

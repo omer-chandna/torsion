@@ -566,9 +566,7 @@ private:
     // Sets no error message: the caller has the one that matters.
     void abandon() {
         if (e.hy.h) hand_store(e.hy.h->aborted, e.hy.pass);
-        e.reads.cancel();
-        e.ex.ram.drop_reads();
-        e.look.stop();
+        stop_reads(e);
         if (!wait_idle(e.stream) || !wait_idle(e.copy_stream)) {
             e.stuck = true;
             return;

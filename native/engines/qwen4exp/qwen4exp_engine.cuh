@@ -184,15 +184,20 @@ ak_status take_reads(Q4Engine& e, int wait_ms) {
     return failed;
 }
 
+// Ends the reads under way. An expert that was not there yet is in no memory afterwards.
+void stop_reads(Q4Engine& e) {
+    e.reads.cancel();
+    e.ex.ram.drop_reads();
+    e.look.stop();
+}
+
 // Puts the experts where they were when the engine was created, and forgets how often they were used. Between calls,
-// once every background copy has ended. If it fails, no read is under way, and an expert that could not be read is in no
-// memory: a layer that needs it reads it.
+// once every background copy has ended. If it fails, no read is under way, and an expert that could not be read is in
+// no memory: a layer that needs it reads it.
 ak_status reset_experts(Q4Engine& e) {
     ExpertManager& ex = e.ex;
     if (ex.full_preload) return AK_OK;
-    e.reads.cancel();
-    ex.ram.drop_reads();
-    e.look.stop();
+    stop_reads(e);
     for (int sl = 0; sl < ex.n_slots; ++sl) ex.empty_slot(sl);
     std::fill(ex.freq.begin(), ex.freq.end(), 0u);
     ex.lfu_lookups = 0;

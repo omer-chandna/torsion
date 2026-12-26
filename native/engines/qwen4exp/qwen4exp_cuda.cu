@@ -1660,8 +1660,9 @@ torsion_status q_set_tunables(torsion_engine* eng, const int32_t* tunables) {
             return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: this engine cannot change %s after create",
                                 kTunables[i].name);
         }
-        TRY(use_device(e));
         e.ready = false;
+        stop_reads(e);
+        TRY(use_device(e));
         TRY(finish_promotions(e, true));
         TRY(reset_experts(e));
         apply_tunables(e, t);

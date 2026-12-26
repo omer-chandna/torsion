@@ -251,14 +251,17 @@ typedef struct torsion_engine_desc {
     /* Expert statistics. May be NULL, which the host treats as TORSION_ERR_UNSUPPORTED; an engine
      * without experts may also return TORSION_ERR_UNSUPPORTED. */
     torsion_status (*expert_stats)(torsion_engine *, torsion_expert_stats *);
-    /* Makes of a live engine what create would have made with these tunables (one value per entry of `tunables`, or NULL
-     * for the defaults), without loading the model again: the engine holds no sequence, and its expert caches hold what
-     * they held after create, whatever has run since. So measurements that each start with it do not depend on their
-     * order. The statistics go on counting. If a tunable that changes can only be set by create, fails with
-     * TORSION_ERR_UNSUPPORTED, names it and changes nothing. May be NULL, which the host treats the same way.
-     * After any other failure the engine holds no sequence, has no read of the host's queue under way, and runs with the
-     * old tunables or the new ones. Experts may be missing from its caches: what it computes is right, but slower. It can
-     * be used, asked again or destroyed. */
+    /* Makes of a live engine what create would have made with these tunables (one value per entry
+     * of `tunables`, or NULL for the defaults), without loading the model again: the engine holds no
+     * sequence, and its expert caches hold what they held after create, whatever has run since. So
+     * measurements that each start with it do not depend on their order. The statistics go on
+     * counting.
+     * Changes nothing, and keeps the sequence, if it fails with TORSION_ERR_INVALID (an argument is
+     * NULL or a value out of range) or TORSION_ERR_UNSUPPORTED (a tunable that changes can only be
+     * set by create; the message names it). May be NULL, which the host treats as the latter.
+     * After any other failure the engine holds no sequence, has no read of the host's queue under
+     * way, and runs with the old tunables or the new ones. Experts may be missing from its caches:
+     * what it computes is right, but slower. It can be used, asked again or destroyed. */
     torsion_status (*set_tunables)(torsion_engine *, const int32_t *tunables);
 } torsion_engine_desc;
 

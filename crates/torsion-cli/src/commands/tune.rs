@@ -71,7 +71,8 @@ pub fn run(args: Args) -> Result<()> {
     let calibration = torsion_tune::calibration();
     let effort = if args.quick {
         Effort {
-            until: Duration::from_secs(40),
+            // Only a setting that was faster takes it that far: to be confirmed. Otherwise 30 s.
+            until: Duration::from_secs(45),
             prompts: 1,
             n_gen: calibration.n_gen / 2,
             confirm_rounds: 1,

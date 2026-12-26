@@ -64,7 +64,7 @@ enum { TORSION_ROUND_MTP = 0, TORSION_ROUND_LOOKUP = 1, TORSION_ROUND_LOOKUP_GAT
  * from any thread. A CUDA engine must make its device current at the start of each call.
  * An engine type may limit how many instances live at once: qwen35 allows one live instance per
  * process at a time (it captures CUDA graphs in global capture mode, which another instance's CUDA
- * calls would break), so destroy one before creating the next. */
+ * calls would break), and so does qwen4exp, so destroy one before creating the next. */
 
 /* One speculative round. It runs at the committed end of the sequence (there is no pos: going
  * back means restore).
@@ -84,8 +84,8 @@ typedef struct {
 } torsion_round_in;
 
 /* k is the number of drafts used. first_ms is the time of the MTP fill / first-draft pass, reported
- * on every round kind. gate_rejected is set only by a gate that ran. target[i] is the argmax of column i (0..k); draft[i] is the token
- * fed at column i (draft[0] = g). */
+ * on every round kind. gate_rejected is set only by a gate that ran. target[i] is the argmax of
+ * column i (0..k); draft[i] is the token fed at column i (draft[0] = g). */
 typedef struct {
     int32_t k, gate_rejected;
     int32_t target[16], draft[16];
@@ -178,8 +178,8 @@ typedef struct {
     uint64_t cpu_uses; /* uses computed on the CPU, a part of the sum of hits */
     uint64_t promoted; /* experts copied to VRAM in the background, for later tokens */
     /* The experts such passes (those that compute on the CPU) read from the files, counted when their read starts. A
-     * read that fails while its layer waits for it is repeated, which is not counted again. An expert under way when its
-     * layer is served was found in the files, as hits counts it, although its read had begun. */
+     * read that fails while its layer waits for it is repeated, which is not counted again. An expert under way when
+     * its layer is served was found in the files, as hits counts it, although its read had begun. */
     uint64_t lookahead_runs; /* layers in which the GPU predicted the experts of later ones */
     uint64_t predicted;      /* experts read because they were predicted for a layer */
     uint64_t predicted_used; /* of those, chosen by that layer. predicted_used / predicted is how often a predicted
@@ -223,8 +223,8 @@ typedef struct torsion_engine_desc {
      * [0, start), and tokens[0, start) must equal the sequence the engine holds, with no round
      * pending (else TORSION_ERR_INVALID). Snapshot positions lie strictly inside (start, n) and strictly
      * increase (else TORSION_ERR_INVALID); each is taken inside the pass when the pass reaches pos.
-     * A snapshot at n is a snapshot() call after prefill. `first` is the argmax after the last column. last_logits (vocab floats)
-     * may be NULL. */
+     * A snapshot at n is a snapshot() call after prefill. `first` is the argmax after the last
+     * column. last_logits (vocab floats) may be NULL. */
     torsion_status (*prefill)(torsion_engine *, const int32_t *tokens, int32_t n, int32_t start,
                               const torsion_snap *snaps, int32_t n_snaps, int32_t *first,
                               float *last_logits);
@@ -258,8 +258,8 @@ typedef struct torsion_engine_desc {
      * sequence, and its expert caches hold what they held after create, whatever has run since. So
      * measurements that each start with it do not depend on their order. The statistics go on
      * counting.
-     * Changes nothing, and keeps the sequence, if it fails with TORSION_ERR_INVALID (an argument is
-     * NULL or a value out of range) or TORSION_ERR_UNSUPPORTED (a tunable that changes can only be
+     * Changes nothing, and keeps the sequence, if it fails with TORSION_ERR_INVALID (the engine is
+     * NULL or a value is out of range) or TORSION_ERR_UNSUPPORTED (a tunable that changes can only be
      * set by create; the message names it). May be NULL, which the host treats as the latter.
      * After any other failure the engine holds no sequence, has no read of the host's queue under
      * way, and runs with the old tunables or the new ones. Experts may be missing from its caches:

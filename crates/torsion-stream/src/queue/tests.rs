@@ -330,7 +330,8 @@ fn poll_waits_only_for_what_can_come() {
 }
 
 /// One request at a time, each submitted while the reader is on its way back to sleep after the last:
-/// if a wake-up is lost, nothing ever comes.
+/// if a wake-up is lost, nothing ever comes. In practice this does not catch such a bug, because the
+/// moment in which a wake-up could get lost is too short to hit. It shows only that the sequence works.
 #[test]
 fn no_wake_up_is_lost() {
     let dir = tempfile::tempdir().unwrap();

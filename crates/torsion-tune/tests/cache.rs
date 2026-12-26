@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 
 use torsion_gguf::testutil::GgufBuilder;
 use torsion_gguf::{GgmlType, Value};
-use torsion_sys::engine::{Tunable, TunableKind};
-use torsion_tune::cache::{Key, ModelId, Tuned, load, save};
+use torsion_hw::{CpuInfo, GpuBackend, GpuInfo, HardwareProfile, RamInfo};
+use torsion_sys::engine::{EngineDesc, Tunable, TunableKind, builtin_engines};
+use torsion_tune::cache::{Key, ModelId, Tuned, find, load, save};
 
 const EXPERTS: Option<(usize, usize)> = Some((2, 3));
 
@@ -43,6 +44,46 @@ fn tuned() -> Tuned {
         decode_tok_s: 43.5,
         created: 1_800_000_000,
     }
+}
+
+fn hardware() -> HardwareProfile {
+    HardwareProfile {
+        os: "x".into(),
+        arch: "x".into(),
+        cpu: CpuInfo {
+            vendor: "x".into(),
+            brand: "CPU".into(),
+            physical_cores: 6,
+            logical_cores: 12,
+            features: vec![],
+        },
+        ram: RamInfo {
+            total_bytes: 32 << 30,
+            available_bytes: 20 << 30,
+        },
+        gpus: vec![GpuInfo {
+            index: 0,
+            backend: GpuBackend::Cuda,
+            name: "GPU".into(),
+            compute_capability: (8, 9),
+            vram_total_bytes: 8188 << 20,
+            vram_free_bytes: Some(7 << 30),
+            sm_count: 1,
+            mem_bus_width_bits: 1,
+            mem_clock_khz: 1,
+            pcie_gen: None,
+            pcie_width: None,
+            driver_version: "610.1".into(),
+        }],
+        notes: vec![],
+        measured: None,
+    }
+}
+
+/// The toy engine called `name`. `toy_greedy` has a setting that is tuned, `cpu_threads`.
+fn toy(name: &str) -> EngineDesc {
+    let mut all = builtin_engines().into_iter();
+    all.find(|d| d.name() == name).unwrap()
 }
 
 fn get(dir: &Path, k: &Key) -> Result<Option<Tuned>, String> {
@@ -94,6 +135,84 @@ fn anything_else_in_the_key_misses() {
         change(&mut k);
         assert_eq!(get(dir.path(), &k), Ok(None), "{k:?}");
     }
+}
+
+type Change = fn(&mut HardwareProfile);
+
+/// What a result depends on, and what differs from one start to the next.
+const OTHER_MACHINE: [Change; 6] = [
+    |h| h.gpus[0].driver_version = "610.2".into(),
+    |h| h.gpus[0].name = "GPU Ti".into(),
+    |h| h.gpus[0].vram_total_bytes = 12282 << 20,
+    |h| h.cpu.brand = "CPU 2".into(),
+    |h| h.cpu.physical_cores = 8,
+    |h| h.ram.total_bytes = 64 << 30,
+];
+const SAME_MACHINE: [Change; 4] = [
+    |h| h.gpus[0].vram_free_bytes = Some(1 << 30),
+    |h| h.ram.available_bytes = 1 << 30,
+    |h| h.ram.total_bytes -= 100 << 20,
+    |h| h.notes.push("something".into()),
+];
+
+#[test]
+fn a_key_is_of_the_model_the_engine_and_the_machine() {
+    let id = |s: &str| ModelId {
+        fingerprint: s.into(),
+        experts: None,
+    };
+    let engine = toy("toy_greedy");
+    let k = Key::new(&id("abc"), &engine, &hardware());
+    assert_eq!(
+        k,
+        Key {
+            engine: "toy_greedy/cpu".into(),
+            torsion: env!("CARGO_PKG_VERSION").into(),
+            ..key()
+        }
+    );
+    assert_ne!(k, Key::new(&id("abd"), &engine, &hardware()));
+    assert_ne!(k, Key::new(&id("abc"), &toy("toy"), &hardware()));
+    for (changes, same) in [(&OTHER_MACHINE[..], false), (&SAME_MACHINE[..], true)] {
+        for (i, change) in changes.iter().enumerate() {
+            let mut hw = hardware();
+            change(&mut hw);
+            let other = Key::new(&id("abc"), &engine, &hw);
+            assert_eq!(k == other, same, "{i}: {other:?}");
+        }
+    }
+    // A machine without a GPU has a key too.
+    let mut hw = hardware();
+    hw.gpus.clear();
+    assert_eq!(Key::new(&id("abc"), &engine, &hw).gpu, "none");
+}
+
+#[test]
+fn a_stored_result_is_found_for_its_model_engine_and_machine() {
+    let dir = tempfile::tempdir().unwrap();
+    let results = dir.path().join("tune");
+    let gguf = model(dir.path(), "a.gguf", "t", None);
+    let engine = toy("toy_greedy");
+    let find = |gguf: &Path, engine: &EngineDesc, hw: HardwareProfile| {
+        find(&results, gguf, engine, &|| hw.clone())
+    };
+    assert_eq!(find(&gguf, &engine, hardware()), Ok(None));
+    let mut t = tuned();
+    t.key = Key::new(&ModelId::read(&gguf).unwrap(), &engine, &hardware());
+    t.expert_uses.clear();
+    save(&results, &t).unwrap();
+    assert_eq!(find(&gguf, &engine, hardware()), Ok(Some(t)));
+    for (changes, same) in [(&OTHER_MACHINE[..], false), (&SAME_MACHINE[..], true)] {
+        for change in changes {
+            let mut hw = hardware();
+            change(&mut hw);
+            let found = find(&gguf, &engine, hw).unwrap();
+            assert_eq!(found.is_some(), same);
+        }
+    }
+    let other = model(dir.path(), "b.gguf", "u", None);
+    assert_eq!(find(&other, &engine, hardware()), Ok(None));
+    assert_eq!(find(&gguf, &toy("toy"), hardware()), Ok(None));
 }
 
 #[test]

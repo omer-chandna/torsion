@@ -462,6 +462,7 @@ torsion_status toy_expert_stats(torsion_engine *e, torsion_expert_stats *st) {
 
 const char *const kArchitectures[] = {"toy"};
 const char *const kGreedyArchitectures[] = {"toy-greedy"};
+const torsion_tunable kGreedyTunables[] = {{"cpu_threads", 0, 0, 16, 0, nullptr}};
 
 }  // namespace
 
@@ -476,11 +477,12 @@ const torsion_engine_desc &torsion_toy_engine_desc() {
     return desc;
 }
 
-// The toy engine as a greedy-only engine (has_mtp = 0, n_snapshot_slots = 0), for the runtime tests.
+// The toy engine as a greedy-only engine (has_mtp = 0, n_snapshot_slots = 0), for the runtime tests. It has a tunable
+// of the kind `torsion tune` measures, which does nothing, for the tests of how a stored result is found.
 const torsion_engine_desc &torsion_toy_greedy_engine_desc() {
     static const torsion_engine_desc desc = {
         "toy_greedy",    "cpu",       kGreedyArchitectures, 1,
-        0,               nullptr,     0,              toy_vram_bytes,
+        0,               kGreedyTunables, 1,          toy_vram_bytes,
         toy_greedy_create, toy_destroy, toy_prefill,  toy_forward,
         toy_round,       toy_commit,  toy_snapshot,   toy_restore,
         toy_drop_slot,   toy_profile, toy_expert_stats,

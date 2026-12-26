@@ -81,7 +81,7 @@ copied only if its aged frequency beats the victim's by more than 4 uses; one th
 tier") if it beats it at all. Measured on the reference machine (RTX 4060 on PCIe 3.0 x4): the kernels beside a copy
 lose about 0.35 ms, the CPU computes a RAM-tier expert in 0.04 ms, and a file read takes 0.9 ms. So a copy nearly always
 pays for an expert that would be read again, and for one in RAM only if it stays in use. (A margin of 2 instead of 4 was
-as fast on average once read experts stayed in RAM.) Before they did, with the plain "beats the victim's" rule the
+as fast on average once read experts stayed in RAM, and 2 % slower with the lookahead.) Before they did, with the plain "beats the victim's" rule the
 refactor prompt took 63.5 ms per token in the second half of 128 tokens, with this one 34.5 (budget 16). Budget 64 gave
 27.3 tok/s in `torsion bench` against 25.2 with 16.
 
@@ -161,9 +161,17 @@ of which it hides 1.3 / 0.7 ms and costs about half of that again. A read takes 
 beside it), about as long as a layer, so a prediction one layer ahead is often still being read when it is needed; two
 layers ahead more are in time, but more are wrong, and every expert read in vain costs about 0.08 ms.
 
-**Tuner** (`torsion-tune`). `torsion tune` measures decode over compute location, CPU threads, the copy budget and the
-lookahead width, records which experts are used, checks that logits are bitwise unchanged, and stores the result per
-model file, GPU, driver and Torsion version. The usage profile decides which experts start in which tier.
+**Tuner** (`torsion-tune`). `torsion tune` measures decode over CPU threads, the lookahead width, the copy budget and
+the compute location, records which experts are used, checks that logits are bitwise unchanged, and stores the result per
+model file, GPU, driver, CPU and Torsion version (`2026-12-12-torsion-design.md` 6.10). The usage profile decides which
+experts of each layer start in RAM; the planner starts none in VRAM, because reading a prompt replaces them.
+
+On the reference machine no setting beats the defaults (`UD-Q4_K_M`, cold caches before every run, noise 0.3 %): 5 or 6
+threads and a lookahead of 2 gain 0.6 %, below the 1 % the tuner asks for; 3 threads lose 2.5 %, 2 threads 13 %, no
+lookahead 1.6 %. Copy margins other than 4 lose too (2: 2.0 %, 8: 3.7 %), so the margin is not a setting. The profile
+is worth more than any of them: on the six `torsion bench` prompts, none of which it was recorded on, the first 64 tokens
+after a load take 25.7 instead of 27.0 ms each, tokens 65 to 256 take 23.3 instead of 23.5. The time to read the prompts
+stays the same.
 
 ## Acceptance
 

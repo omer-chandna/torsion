@@ -152,7 +152,7 @@ torsion recommend                  # default: --quant q6_k
 torsion recommend --min-quant q4_k_m --fit gpu+ram --min-speed 40 --family qwen4
 torsion pull qwen4-35b-a3b:q6_k    # download (resumable) + verify hash
 torsion models                     # downloaded + discovered local GGUFs
-torsion tune qwen4-35b-a3b:q6_k    # explicit autotune (otherwise runs on first load), --force to redo
+torsion tune qwen4-35b-a3b:q6_k    # measure the fastest settings, --quick or --force to redo
 torsion serve [--port 8090] [--ctx 262144] [--kv k8v4|kv8|fp16]
 torsion bench <model> [--suite coding]
 ```
@@ -293,8 +293,8 @@ Rules:
    on 2026-12-14); Q6's 26.1 GB always leaves several GB on SSD.
    Risk for the builder to measure early: very large pinned allocations on Windows (WDDM); fall back to a pinned
    staging ring + pageable RAM tier if pinning 20 GB fails or slows the system.
-5. Usage profile: recorded during autotune by running a calibration set (the coding suite + a prose set) and
-   counting expert selections per layer; refreshed in the background from real use (counts only, kept locally).
+5. Usage profile: recorded by `torsion tune` on its calibration prompts (code and prose, none of them from the
+   benchmark's suite), as the number of passes that used each expert; the most used ones of each layer start in RAM.
 6. If nothing fits even with SSD streaming (e.g. VRAM cannot hold non-expert weights + minimum context), the fit
    class is `doesn't fit` and `recommend` hides it.
 7. Dense models (no experts) in v1 must fit their layers in VRAM; only their embedding tables go to RAM. Offloading
@@ -444,22 +444,28 @@ tools off). Loads a model on first request, unloads after 1 h idle. Bound to 127
 
 ### 6.10 Autotuner (`torsion-tune`)
 
-On first load of a (model file hash, quant, GPU, driver version, Torsion version) tuple, or on `torsion tune`:
+Only on `torsion tune`: `serve` and `bench` load a stored result, and without one they use the defaults and print how to
+tune. A first request that takes three minutes would look like a hang.
 
-1. Measure the reference: greedy logits on frozen tuning prompts with default tunables.
-2. Record the expert usage profile and lookahead training pairs (6.5).
-3. Sweep each tunable group independently (kernel tiles, thresholds, chunk sizes, expert cache policy, compute
-   location, CPU threads, lookahead widths), timing decode, verify and prefill shapes separately.
-4. Acceptance depends on how the engine declares the tunable (my call):
-   - *arithmetic-preserving* (tile shapes, thread counts, cache policy, prefetch widths, and compute location if
-     6.6's rule holds): logits must be bitwise identical to the reference.
-   - *arithmetic-changing* (prefill chunk size when it changes split-K, attention slice tiers): the candidate's
-     speculative output must equal its own greedy output, its greedy output must agree with llama.cpp at least as
-     long as the reference does on the tuning prompts, and its logits must correlate ≥ 0.9995 with the reference.
-   - KV precision is never chosen by the tuner: it is the default mode (6.8) or the user's `--kv` choice.
-5. Store the winner and measured speeds in the tuning cache (`~/.torsion/tune/…json`); `recommend` uses them.
+1. Measure the reference: greedy tokens and logits on the calibration prompts with the default tunables. This also
+   records the expert usage profile (6.4).
+2. Time the defaults again: how far their runs lie apart is the noise.
+3. Change one tunable at a time (CPU threads, lookahead, copy budget, compute location), the most promising values
+   first, timing decode only. Every run starts with the expert caches as they are after a load (`set_tunables` in
+   `engine.h` puts them back without loading the model again): once a prompt has been repeated, its experts are all in
+   RAM, and reading ahead looks useless.
+4. A candidate counts only if its tokens and logits are bitwise identical to the reference. Tunables that change the
+   arithmetic, KV precision among them, are not tuned.
+5. What was faster on the first prompt, by at least 1 % and by more than the noise, is put together and has to win again
+   by as much, on every prompt, in fresh runs taken in turn with the defaults. Otherwise the defaults stay: a sweep of
+   many candidates always finds a lucky one.
+6. Store the settings that differ from the defaults, the profile and the speed in `tune/<sha256 of the key>.json` in the
+   data directory, by a rename and only at the end; `recommend` shows the speed. The key: a fingerprint of the model
+   files (sizes, tensor list, 64 sampled blocks of each), the engine with its tunables and their defaults, GPU, driver,
+   CPU, RAM size and Torsion version. Not the context or the free memory: they differ at every start, and no result can
+   make the output wrong. A file that is damaged or does not fit the engine or model is ignored with a warning.
 
-Budget: ≤ 3 minutes by default, progress shown; `--quick` for ~30 s.
+Budget: 3 minutes by default, progress shown; `--quick` for about 30 s, with one prompt and the first candidate or two. What does not fit is not tried.
 
 ### 6.11 Engines in v1
 

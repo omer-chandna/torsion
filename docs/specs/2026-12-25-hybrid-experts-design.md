@@ -93,6 +93,14 @@ finished). Copies from the staging buffers leave at least 8 of the 16 free for r
 error and the next prefill starts clean. A wait gives up after 1 s (Windows resets a GPU that hangs for 2 s) and the
 call then fails with `TORSION_ERR_DEVICE`.
 
+**Stand-in.** The thread that serves the layers also launches them, and a call of the CUDA driver can block for as long
+as another program changes the use of video memory. On the reference machine (Windows 11) a thread of the driver then
+locks launches out until the GPU has done all it was given, for 0.6 to 3.3 s. If that included a layer not yet served,
+the GPU waited for the host, the host for the driver and the driver for the GPU, until the wait gave up. So the serving
+thread lets go of the layers around every driver call. When it has not come back after 10 ms or so, a second thread
+serves those already launched, without calling the driver: experts from any tier, but no background copies. Decoding then
+pauses for the driver's time and goes on, with the same results.
+
 **RAM tier.** CPU compute needs no pinned memory, so Windows' pinning limit no longer bounds the tier. Pinned memory is
 used up to the cap (prompt reading copies from it), ordinary memory for the rest of the budget (available RAM less the 2
 GB margin and the engine's other host memory). `--ram-budget` bounds the sum. Ordinary memory reaches the GPU through

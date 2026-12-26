@@ -13,6 +13,9 @@ int physical_core_count();
 // Tells the CPU that the calling thread spins.
 void cpu_pause();
 
+// Gives the calling thread the default floating-point environment: round to nearest, keep subnormals.
+void set_default_float_env();
+
 // One expert applied to one column: out = down . (silu(gate . x) * (up . x)), the bits of the GPU's kernels.
 struct ExpertJob {
     // gate [512 rows of 2048], up [512 rows of 2048], down [2048 rows of 512], as gemv takes them, and their formats.

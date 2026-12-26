@@ -1,8 +1,10 @@
-//! Safe view of the test entry of the CPU expert kernels and their thread pool
+//! Safe view of the test entry of the CPU expert kernels, their thread pool and the stand-in
 //! (`native/include/torsion/cpu.h`).
 
+use std::ffi::c_void;
 use std::ops::Range;
 use std::ptr::{self, NonNull};
+use std::time::Duration;
 
 use crate::engine::Status;
 
@@ -19,6 +21,12 @@ struct RawExpertJob {
 /// `torsion_cpu_pool`.
 #[repr(C)]
 struct RawPool {
+    _opaque: [u8; 0],
+}
+
+/// `torsion_cpu_stand_in`.
+#[repr(C)]
+struct RawStandIn {
     _opaque: [u8; 0],
 }
 
@@ -50,6 +58,18 @@ unsafe extern "C" {
     fn torsion_cpu_pool_begin(pool: *mut RawPool) -> i32;
     fn torsion_cpu_pool_end(pool: *mut RawPool) -> i32;
     fn torsion_cpu_pool_run(pool: *mut RawPool, jobs: *const RawExpertJob, n: i32) -> i32;
+    fn torsion_cpu_stand_in_create(
+        patience_ms: i32,
+        work: unsafe extern "C" fn(*mut c_void, *const RawStandIn),
+        ctx: *mut c_void,
+        out: *mut *mut RawStandIn,
+    ) -> i32;
+    fn torsion_cpu_stand_in_destroy(s: *mut RawStandIn);
+    fn torsion_cpu_stand_in_begin(s: *mut RawStandIn);
+    fn torsion_cpu_stand_in_end(s: *mut RawStandIn);
+    fn torsion_cpu_stand_in_leave(s: *mut RawStandIn);
+    fn torsion_cpu_stand_in_come_back(s: *mut RawStandIn);
+    fn torsion_cpu_stand_in_wanted(s: *const RawStandIn) -> i32;
 }
 
 fn check(status: i32) -> Result<(), Status> {
@@ -294,5 +314,100 @@ impl Drop for ExpertPool {
     fn drop(&mut self) {
         // SAFETY: the handle came from `torsion_cpu_pool_create` and is not used again.
         unsafe { torsion_cpu_pool_destroy(self.0.as_ptr()) }
+    }
+}
+
+/// Whether the owner of the work has come back, for the work itself.
+pub struct Wanted(*const RawStandIn);
+
+impl Wanted {
+    pub fn get(&self) -> bool {
+        // SAFETY: made for the time of a call from the live stand-in.
+        unsafe { torsion_cpu_stand_in_wanted(self.0) != 0 }
+    }
+}
+
+type Work = Box<dyn Fn(&Wanted) + Send + Sync>;
+
+/// The thread that goes on with the owner's work while that one is stuck (`native/cpu/stand_in.h`).
+/// The owner is whoever has this value; it cannot be sent to another thread.
+pub struct StandIn {
+    raw: NonNull<RawStandIn>,
+    /// What `raw` calls, as a thin pointer.
+    work: *mut Work,
+}
+
+impl StandIn {
+    pub fn new(
+        patience: Duration,
+        work: impl Fn(&Wanted) + Send + Sync + 'static,
+    ) -> Result<Self, Status> {
+        unsafe extern "C" fn call(ctx: *mut c_void, s: *const RawStandIn) {
+            // SAFETY: `ctx` is the `Work` below, freed only after the stand-in is destroyed. A panic
+            // cannot leave an `extern "C"` function: it aborts the process.
+            unsafe { (*ctx.cast::<Work>())(&Wanted(s)) }
+        }
+        let patience = i32::try_from(patience.as_millis()).map_err(|_| Status::Invalid)?;
+        let work: *mut Work = Box::into_raw(Box::new(Box::new(work)));
+        let mut raw = ptr::null_mut();
+        // SAFETY: `call` fits `work`, which outlives the stand-in.
+        let made =
+            check(unsafe { torsion_cpu_stand_in_create(patience, call, work.cast(), &mut raw) });
+        if let Err(e) = made {
+            // SAFETY: from `into_raw`, and nothing was created that could use it.
+            drop(unsafe { Box::from_raw(work) });
+            return Err(e);
+        }
+        Ok(Self {
+            raw: NonNull::new(raw).expect("a created stand-in"),
+            work,
+        })
+    }
+
+    /// Runs `f` as the owner, who has the turn except inside [`Turn::away`].
+    pub fn owned<R>(&mut self, f: impl FnOnce(&mut Turn<'_>) -> R) -> R {
+        struct End<'a>(&'a mut StandIn);
+        impl Drop for End<'_> {
+            fn drop(&mut self) {
+                // SAFETY: live, and begun below on this thread.
+                unsafe { torsion_cpu_stand_in_end(self.0.raw.as_ptr()) }
+            }
+        }
+        // SAFETY: live; `&mut` keeps a second begin away.
+        unsafe { torsion_cpu_stand_in_begin(self.raw.as_ptr()) }
+        let end = End(self);
+        f(&mut Turn(&mut *end.0))
+    }
+}
+
+/// The owner's turn.
+pub struct Turn<'a>(&'a mut StandIn);
+
+impl Turn<'_> {
+    /// Lets go of the turn while `f` runs.
+    pub fn away<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        struct Back(*mut RawStandIn);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                // SAFETY: as below, and after `leave`.
+                unsafe { torsion_cpu_stand_in_come_back(self.0) }
+            }
+        }
+        let raw = self.0.raw.as_ptr();
+        // SAFETY: live, between begin and end, on the owner's thread.
+        unsafe { torsion_cpu_stand_in_leave(raw) }
+        let _back = Back(raw);
+        f()
+    }
+}
+
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        // SAFETY: from create, with the turn given back, and not used again. Its thread has ended when
+        // destroy returns, so nothing uses `work` any more, which came from `into_raw`.
+        unsafe {
+            torsion_cpu_stand_in_destroy(self.raw.as_ptr());
+            drop(Box::from_raw(self.work));
+        }
     }
 }

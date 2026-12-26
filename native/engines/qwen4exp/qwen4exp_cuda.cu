@@ -59,6 +59,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -424,6 +425,7 @@ void destroy_engine(Q4Engine* e) {
     cudaSetDevice(e->dev);
     if (e->stuck || (e->stream && !wait_idle(e->stream)) || (e->copy_stream && !wait_idle(e->copy_stream))) {
         std::fprintf(stderr, "qwen4exp: the GPU does not finish its work; its memory is not freed\n");
+        e->hy.stand_in.reset();
         e->hy.pool.reset();
         return;
     }
@@ -1105,6 +1107,7 @@ ak_status upload_ple_rows(Q4Engine& e, HybridPass& hp, int T) {
     }
     const uint64_t rb = e.m.ple_row_bytes;
     for (const auto& [to, from] : e.ple_repeats) std::memcpy(e.h_ple_raw + to * rb, e.h_ple_raw + from * rb, rb);
+    const Away away(e);
     return ck(cudaMemcpyAsync(e.b.ple_raw, e.h_ple_raw, static_cast<size_t>(T) * kPleHeads * rb, cudaMemcpyHostToDevice,
                               e.stream));
 }
@@ -1159,7 +1162,7 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out) {
         // moe_block orders its copies after earlier reads of a slot by ev_slot_used, which hybrid passes do not record.
         // It need not know of theirs: within a call only the last pass can be narrow (or all are), and a call ends
         // with the compute stream empty.
-        TRY(finish_promotions(e.ex, true));
+        TRY(finish_promotions(e, true));
     }
     // §3.1: token_embd rows (pinned host) -> four streams.
     const uint64_t erb = e.m.embd_row_bytes;
@@ -1172,38 +1175,49 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out) {
         k_embed<akd::kQtQ6_K><<<T, 256, 0, s>>>(b.rows, erb, b.R);
     }
     HybridPass hp;
-    if (hybrid) hp = begin_hybrid(e, T);
+    std::optional<Running> running;
+    if (hybrid) {
+        hp = begin_hybrid(e, T);
+        running.emplace(e, hp);
+    }
     for (int l = 0; l < e.m.cfg.n_layers; ++l) {
         if (l == e.m.cfg.ple_layer) {
             TRY(upload_ple_rows(e, hp, T));
+            const Away away(e);
             TRY(ple_block(e, T));
         }
         const Layer& L = e.m.layers[l];
-        TRY(hc_mix(e, b.R, L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up, false, T));
-        if (L.linear) {
-            TRY(gdn_block(e, L, T));
-        } else {
-            TRY(attn_block(e, L, T, pos0));
+        {
+            const Away away(e);
+            TRY(hc_mix(e, b.R, L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up, false, T));
+            if (L.linear) {
+                TRY(gdn_block(e, L, T));
+            } else {
+                TRY(attn_block(e, L, T, pos0));
+            }
+            k_hc_post<<<dim3(kDH / 256, T), 256, 0, s>>>(b.R, b.blk, b.inj);
+            TRY(hc_mix(e, b.R, L.hc_ffn_norm, L.hc_ffn_di, L.hc_ffn_up, false, T));
         }
-        k_hc_post<<<dim3(kDH / 256, T), 256, 0, s>>>(b.R, b.blk, b.inj);
-        TRY(hc_mix(e, b.R, L.hc_ffn_norm, L.hc_ffn_di, L.hc_ffn_up, false, T));
         if (hybrid) {
             TRY(serve(e, hp, kMaxLead));  // here too, so that a posted layer does not wait for a whole one's launches
-            TRY(launch_moe_hybrid(e, L, hp, l));
-        } else {
-            TRY(moe_block(e, L, l, T));
-        }
-        if (hybrid) {
+            // Before its launches: the GPU may post the layer, and wait, while one of them blocks.
             hp.launched = l + 1;
+            {
+                const Away away(e);
+                TRY(launch_moe_hybrid(e, L, hp, l));
+            }
             if (l % kFlushLayers == 0) {
-                TRY(flush(s));
+                TRY(flush(e, s));
                 hp.flushed = hp.launched;
             }
             TRY(serve(e, hp, kMaxLead));
+        } else {
+            TRY(moe_block(e, L, l, T));
         }
     }
     TRY(ck(cudaGetLastError()));
     if (n_out > 0) {  // §3.5: output head mixer, LM head, argmax
+        const Away away(e);
         const float* Rl = b.R + static_cast<size_t>(T - n_out) * kDH;
         TRY(hc_mix(e, Rl, e.m.out_hc_norm, e.m.out_hc_down, e.m.out_hc_up, true, n_out));
         TRY(gemv(e, e.m.output, b.cq, b.cd, b.logits, e.m.cfg.vocab, n_out));
@@ -1479,6 +1493,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
         TRY(pin(sizeof(Handoff), "the experts' handoff", &q));
         std::memset(q, 0, sizeof(Handoff));
         e->hy.h = static_cast<Handoff*>(q);
+        e->hy.stand_in.reset(new torsion::cpu::StandIn(kPatience, [engine = e.get()] { serve_instead(*engine); }));
         TRY(ck(cudaMemsetAsync(e->b.hand_idle, 0, sizeof(unsigned long long) * 2, e->stream)));
         TRY(pin(sizeof(Prediction) * kMaxLookahead, "the lookahead's predictions", &q));
         std::memset(q, 0, sizeof(Prediction) * kMaxLookahead);
@@ -1647,7 +1662,7 @@ torsion_status q_set_tunables(torsion_engine* eng, const int32_t* tunables) {
         }
         TRY(use_device(e));
         e.ready = false;
-        TRY(finish_promotions(e.ex, true));
+        TRY(finish_promotions(e, true));
         TRY(reset_experts(e));
         apply_tunables(e, t);
         return TORSION_OK;

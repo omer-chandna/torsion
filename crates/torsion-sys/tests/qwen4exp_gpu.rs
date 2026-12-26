@@ -1672,6 +1672,130 @@ fn qwen4exp_expert_compute_does_not_change_bits() {
     }
 }
 
+#[cfg(feature = "cuda")]
+const TAKE_VRAM: &str = "TORSION_TEST_TAKE_VRAM";
+
+/// Another program that takes and returns video memory again and again. On Windows the driver then locks
+/// every launch out until the GPU has done all it was given, and that includes waits for experts from the
+/// thread that is launching. Decoding must get over that, and compute the same.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_decodes_while_another_program_takes_vram() {
+    const STEPS: usize = 400;
+    const ROUNDS: usize = 2;
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+    // The tokens of a greedy decode, and how long the longest step took.
+    let decode = |eng: &mut NativeEngine| {
+        let mut end = task.prompt_tokens.len();
+        eng.prefill(&task.prompt_tokens, 0, &[], false)
+            .expect("prefill");
+        let mut tokens = vec![task.greedy_tokens[0]];
+        let mut longest = Duration::ZERO;
+        for step in 0..STEPS {
+            let t0 = Instant::now();
+            let next = eng
+                .forward(&tokens[step..], end)
+                .unwrap_or_else(|e| panic!("step {step}, after {:?}: {e}", t0.elapsed()));
+            longest = longest.max(t0.elapsed());
+            tokens.push(next[0]);
+            end += 1;
+        }
+        (tokens, longest)
+    };
+    let (want, alone) = decode(&mut eng);
+
+    let mut other = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "--nocapture", "vram_taking_child"])
+        .env(TAKE_VRAM, "1")
+        .stdin(Stdio::piped()) // it ends when this closes, however this test ends
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run the child");
+    let mut longest = Duration::ZERO;
+    for round in 0..ROUNDS {
+        let (got, l) = decode(&mut eng);
+        assert!(want == got, "round {round}: the tokens differ");
+        longest = longest.max(l);
+    }
+    drop(other.stdin.take());
+    let out = other.wait_with_output().expect("wait for the child");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let times: usize = text
+        .lines()
+        .find_map(|l| l.split_once("took VRAM ")?.1.parse().ok())
+        .unwrap_or_else(|| panic!("{}: {text}", out.status));
+    eprintln!("VRAM taken {times} times; longest step {longest:?}, alone {alone:?}");
+    assert!(
+        times >= 5 || !cfg!(windows),
+        "the other program took VRAM {times} times"
+    );
+}
+
+/// The other program of `qwen4exp_decodes_while_another_program_takes_vram`; does nothing by itself.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "run by qwen4exp_decodes_while_another_program_takes_vram"]
+fn vram_taking_child() {
+    use std::ffi::{c_int, c_uint, c_void};
+    const BYTES: usize = 256 << 20;
+    if std::env::var_os(TAKE_VRAM).is_none() {
+        return;
+    }
+    let ended = Arc::new(AtomicBool::new(false));
+    let seen = ended.clone();
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        seen.store(true, Ordering::Relaxed);
+    });
+    let ok = |status: c_int| assert_eq!(status, 0, "CUDA error");
+    let mut times = 0;
+    // SAFETY: the signatures are those of the driver API (cuda.h), `cuInit` and a context come first, and
+    // only memory that was allocated is set and freed.
+    unsafe {
+        let name = if cfg!(windows) {
+            "nvcuda.dll"
+        } else {
+            "libcuda.so.1"
+        };
+        let lib = libloading::Library::new(name).expect("the CUDA driver");
+        let init: libloading::Symbol<unsafe extern "system" fn(c_uint) -> c_int> =
+            lib.get(b"cuInit").unwrap();
+        let context: libloading::Symbol<
+            unsafe extern "system" fn(*mut *mut c_void, c_uint, c_int) -> c_int,
+        > = lib.get(b"cuCtxCreate_v2").unwrap();
+        let alloc: libloading::Symbol<unsafe extern "system" fn(*mut u64, usize) -> c_int> =
+            lib.get(b"cuMemAlloc_v2").unwrap();
+        let set: libloading::Symbol<unsafe extern "system" fn(u64, u8, usize) -> c_int> =
+            lib.get(b"cuMemsetD8_v2").unwrap();
+        let sync: libloading::Symbol<unsafe extern "system" fn() -> c_int> =
+            lib.get(b"cuCtxSynchronize").unwrap();
+        let free: libloading::Symbol<unsafe extern "system" fn(u64) -> c_int> =
+            lib.get(b"cuMemFree_v2").unwrap();
+        ok(init(0));
+        let mut ctx = std::ptr::null_mut();
+        ok(context(&mut ctx, 0, 0));
+        while !ended.load(Ordering::Relaxed) {
+            let mut at = 0;
+            // On Linux there may be no room beside the engine.
+            if alloc(&mut at, BYTES) == 0 {
+                ok(set(at, 1, BYTES));
+                ok(sync());
+                std::thread::sleep(Duration::from_millis(300));
+                ok(free(at));
+                times += 1;
+            }
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+    }
+    println!("\ntook VRAM {times}");
+}
+
 /// A live engine computes the same bits with every setting `torsion tune` may choose, and takes each
 /// one between two calls.
 #[cfg(feature = "cuda")]

@@ -155,17 +155,6 @@ void pin(std::thread&, const Core&) {}
 
 #endif
 
-// Round to nearest, keep subnormals. A new thread starts so on Windows, but on Linux with the settings of its creator.
-void set_default_float_env() {
-    std::fesetenv(FE_DFL_ENV);
-    // The flush-to-zero bits are no part of the C standard's environment: older C libraries leave them as they are.
-#if defined(_M_X64) || defined(__x86_64__)
-    _mm_setcsr(0x1F80);
-#elif defined(__aarch64__) && !defined(_MSC_VER)
-    __asm__ volatile("msr fpcr, %0" : : "r"(uint64_t{0}));
-#endif
-}
-
 // ---- Waiting
 
 // One round of a spinning wait. Now and then it offers the CPU to other threads: with more threads than free cores, the
@@ -423,6 +412,17 @@ void ExpertPool::Impl::down_piece(int64_t piece) {
     while (!s.activated.load(std::memory_order_acquire)) spin.wait();
     const int row = static_cast<int>(piece % kDownPieces) * kDownRows;
     gemv(isa_, job.code[2], job.w[2], s.down_acts, s.q, s.d, job.out, row, row + kDownRows, kFfn);
+}
+
+// A new thread starts so on Windows, but on Linux with the settings of its creator.
+void set_default_float_env() {
+    std::fesetenv(FE_DFL_ENV);
+    // The flush-to-zero bits are no part of the C standard's environment: older C libraries leave them as they are.
+#if defined(_M_X64) || defined(__x86_64__)
+    _mm_setcsr(0x1F80);
+#elif defined(__aarch64__) && !defined(_MSC_VER)
+    __asm__ volatile("msr fpcr, %0" : : "r"(uint64_t{0}));
+#endif
 }
 
 void cpu_pause() {

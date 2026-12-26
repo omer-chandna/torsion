@@ -7,6 +7,7 @@
 #include "qwen4exp_lookahead.cuh"
 
 #include "cpu/expert_pool.h"
+#include "cpu/stand_in.h"
 #include "host_reads.h"
 
 #include <cuda_runtime.h>
@@ -14,6 +15,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -23,6 +25,8 @@ namespace {
 constexpr int kLfuAgeDefault = 1024;    // lookups between LFU counter halvings (0 = no aging)
 constexpr std::chrono::seconds kHostWait{5};            // for the GPU, before the call fails
 constexpr std::chrono::seconds kReadLimit{10};          // for any queued read to end, before the call fails
+// How long the caller's thread may sit in the driver before the stand-in serves for it. The GPU gives up after 1 s.
+constexpr std::chrono::milliseconds kPatience{10};
 
 struct Bufs {
     float *R, *xn, *y, *inj, *g, *cur, *qkvz, *ba, *conv, *o, *blk;
@@ -63,6 +67,8 @@ struct PinnedRows {
     }
 };
 
+struct HybridPass;
+
 // What the hybrid pass keeps between layers and calls.
 struct Hybrid {
     Handoff* h = nullptr;  // pinned
@@ -81,6 +87,11 @@ struct Hybrid {
     uint64_t cpu_uses = 0;
     uint64_t promoted = 0;
     double cpu_ms = 0;
+    // Serves layers while the caller's thread is stuck in the driver (qwen4exp_serve.cuh, "Who serves").
+    std::unique_ptr<torsion::cpu::StandIn> stand_in;
+    HybridPass* running = nullptr;  // the pass under way
+    torsion_status failed = TORSION_OK;  // how the stand-in failed in this pass, and its message
+    std::string failure;
 };
 
 struct Q4Engine {

@@ -9,7 +9,8 @@
 extern "C" {
 #endif
 
-/* Entry points for testing the CPU expert kernels and their thread pool (native/cpu). Engines call those directly. */
+/* Entry points for testing the CPU expert kernels, their thread pool and the stand-in (native/cpu). Engines call those
+ * directly. */
 
 /* The fastest instruction set the kernels can use on this CPU under this OS: 0 scalar, 1 AVX2 (with FMA3 and F16C),
  * 2 AVX-512 (F, BW, DQ, VL, CD, VNNI). */
@@ -62,6 +63,20 @@ torsion_status torsion_cpu_pool_begin(torsion_cpu_pool *pool);
 torsion_status torsion_cpu_pool_end(torsion_cpu_pool *pool);
 /* Computes n jobs and returns when all outputs are written. Works outside begin and end too, more slowly. */
 torsion_status torsion_cpu_pool_run(torsion_cpu_pool *pool, const torsion_cpu_expert_job *jobs, int32_t n);
+
+/* A torsion::cpu::StandIn (native/cpu/stand_in.h), whose comments say who may call what and when. */
+typedef struct torsion_cpu_stand_in torsion_cpu_stand_in;
+
+/* `work` is called on a thread of its own and may call only torsion_cpu_stand_in_wanted. patience_ms from 1. */
+torsion_status torsion_cpu_stand_in_create(int32_t patience_ms,
+                                           void (*work)(void *ctx, const torsion_cpu_stand_in *s), void *ctx,
+                                           torsion_cpu_stand_in **out);
+void torsion_cpu_stand_in_destroy(torsion_cpu_stand_in *s);
+void torsion_cpu_stand_in_begin(torsion_cpu_stand_in *s);
+void torsion_cpu_stand_in_end(torsion_cpu_stand_in *s);
+void torsion_cpu_stand_in_leave(torsion_cpu_stand_in *s);
+void torsion_cpu_stand_in_come_back(torsion_cpu_stand_in *s);
+int32_t torsion_cpu_stand_in_wanted(const torsion_cpu_stand_in *s);
 
 #ifdef __cplusplus
 }

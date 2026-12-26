@@ -2,6 +2,16 @@
 
 // The host side of the hybrid pass (qwen4exp_hybrid.cuh has the GPU's): up to kMaxCols columns, experts missing in VRAM
 // computed on the CPU. The engine launches the kernels of a layer and calls serve, which answers the layers posted.
+//
+// Who serves: the caller's thread, which also launches. But a call of the CUDA driver may not return for seconds. When
+// another program takes video memory, a thread of the driver (seen on Windows) locks launches out and waits until the
+// GPU has done all it was given. If that includes a layer the host has not served, each waits for the other until the
+// GPU gives up. So around every driver call it makes while layers may be waiting, the caller's thread lets go of the
+// turn (class Away). If it does not come back soon, the stand-in serves the layers launched so far. It does not call
+// the driver, so it starts no background copies.
+//
+// Everything the host keeps (ExpertManager, Lookahead, HybridPass, the counts, `reads`, the CPU pool) belongs to
+// whoever has the turn. After an Away, layers may have been served, and what was known of the caches may be wrong.
 
 #include "qwen4exp_engine.cuh"
 
@@ -9,6 +19,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -40,10 +51,45 @@ void count_uses(Q4Engine& e, int layer, int tier, uint64_t n) {
 struct HybridPass {
     int T = 0;
     uint64_t first = 0;  // layer l has the number first + l, the pass the number first
-    int launched = 0, served = 0;
+    int launched = 0, served = 0;  // a layer counts as launched from its handoff's first kernel on
     int flushed = 0;     // layers launched at the last flush
     int promoted = 0;    // background copies started by this pass
     bool predicts = false;  // its layers predict the experts of later ones
+};
+
+// While one lives, another thread may serve. For calls of the driver, and nothing that uses the host's state.
+class Away {
+public:
+    explicit Away(Q4Engine& e) : stand_in(e.hy.running ? e.hy.stand_in.get() : nullptr) {
+        if (stand_in) stand_in->leave();
+    }
+    ~Away() {
+        if (stand_in) stand_in->come_back();
+    }
+    Away(const Away&) = delete;
+    Away& operator=(const Away&) = delete;
+
+private:
+    torsion::cpu::StandIn* stand_in;
+};
+
+// A hybrid pass is under way as long as one lives.
+class Running {
+public:
+    Running(Q4Engine& engine, HybridPass& hp) : e(engine) {
+        e.hy.stand_in->begin();
+        e.hy.failed = TORSION_OK;
+        e.hy.running = &hp;
+    }
+    ~Running() {
+        e.hy.running = nullptr;
+        e.hy.stand_in->end();
+    }
+    Running(const Running&) = delete;
+    Running& operator=(const Running&) = delete;
+
+private:
+    Q4Engine& e;
 };
 
 HybridPass begin_hybrid(Q4Engine& e, int T) {
@@ -66,7 +112,8 @@ ak_status fail_gave_up() {
 }
 
 // Makes the driver start what is queued on a stream.
-ak_status flush(cudaStream_t s) {
+ak_status flush(Q4Engine& e, cudaStream_t s) {
+    const Away away(e);
     const cudaError_t q = cudaStreamQuery(s);
     return q == cudaErrorNotReady ? AK_OK : ck(q);
 }
@@ -122,9 +169,10 @@ ak_status look_ahead(Q4Engine& e, const HybridPass& hp) {
     return AK_OK;
 }
 
-// Waits until the GPU has posted the next layer to serve, `number`, which must be launched and flushed.
+// Waits until the GPU has posted the next layer to serve, `number`, which must be launched and flushed, or until the
+// stand-in has served it or failed.
 ak_status await_post(Q4Engine& e, const HybridPass& hp, uint64_t number) {
-    const auto t0 = std::chrono::steady_clock::now();
+    auto t0 = std::chrono::steady_clock::now();
     auto check = t0 + kHostCheck;
     for (unsigned round = 1; hand_load(e.hy.h->posted) != number; ++round) {
         torsion::cpu::cpu_pause();
@@ -133,19 +181,28 @@ ak_status await_post(Q4Engine& e, const HybridPass& hp, uint64_t number) {
         if (gave_up(e)) return fail_gave_up();
         const auto now = std::chrono::steady_clock::now();
         if (now < check) continue;
-        TRY(flush(e.stream));  // also reports a failed kernel
+        TRY(flush(e, e.stream));  // also reports a failed kernel
+        if (hp.first + static_cast<uint64_t>(hp.served) != number || e.hy.failed != TORSION_OK) return AK_OK;
         if (now - t0 > kHostWait) return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: the GPU does not respond");
-        check = now + kHostCheck;
+        // The time the driver kept this thread is not the GPU's.
+        const auto back = std::chrono::steady_clock::now();
+        t0 += back - now;
+        check = back + kHostCheck;
     }
     return AK_OK;
 }
 
 // Turns the background copies that are done into hits. wait: all of them, waiting for the rest.
-ak_status finish_promotions(ExpertManager& ex, bool wait) {
+ak_status finish_promotions(Q4Engine& e, bool wait) {
+    ExpertManager& ex = e.ex;
     while (!ex.promotions.empty()) {
         const ExpertManager::Promotion c = ex.promotions.front();
         const cudaEvent_t done = ex.ev_slot_ready[c.slot];
-        const cudaError_t q = wait ? cudaEventSynchronize(done) : cudaEventQuery(done);
+        cudaError_t q;
+        {
+            const Away away(e);  // the stand-in neither starts nor ends a copy
+            q = wait ? cudaEventSynchronize(done) : cudaEventQuery(done);
+        }
         if (q == cudaErrorNotReady) return AK_OK;
         TRY(ck(q));
         ex.end_promotion(c);
@@ -160,13 +217,24 @@ struct Missed {
     int stage;
 };
 
+// A layer that has been served.
+struct Served {
+    int layer = 0;
+    uint64_t tick = 0;  // of its first use of an expert
+    std::vector<Missed> missed;
+};
+
 // Starts background copies of a layer's missed experts to slots of experts used less: those of the file tier first,
 // then the most used. Nothing on the GPU reads such a slot: the kernels of earlier layers are done, this layer does not
-// use it (it was not used since tick `layer_tick`), and later layers get their pointers from the cache as it is when
-// they are served.
-ak_status promote(Q4Engine& e, HybridPass& hp, int layer, uint64_t layer_tick, std::vector<Missed>& missed) {
+// use it (it was not used since `tick`), and later layers get their pointers from the cache as it is when they are
+// served.
+ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
     ExpertManager& ex = e.ex;
-    TRY(finish_promotions(ex, false));
+    const int layer = of.layer;
+    std::vector<Missed>& missed = of.missed;
+    TRY(finish_promotions(e, false));
+    // The stand-in has served since: the staging slots may hold other experts now, and the ticks are old.
+    if (hp.served != layer + 1 || e.hy.failed != TORSION_OK) return AK_OK;
     // The budget is spread over the layers, or the first ones would use it up.
     const int NL = e.m.cfg.n_layers;
     const int budget = (e.hy.promote_max * (layer + 1) + NL - 1) / NL;
@@ -183,8 +251,13 @@ ak_status promote(Q4Engine& e, HybridPass& hp, int layer, uint64_t layer_tick, s
     int stages = kFileStage - kNUsed;
     for (const bool busy : ex.stage_busy) stages -= busy ? 1 : 0;
     const uint64_t eb = layer_expert_bytes(e.m.layers[layer]);
-    const int before = hp.promoted;
-    int victim = ex.coldest_slot(layer_tick);
+    struct Copy {
+        uint8_t* to;
+        const uint8_t* from;
+        cudaEvent_t done;
+    };
+    std::vector<Copy> copies;  // the last ones of ex.promotions
+    int victim = ex.coldest_slot(of.tick);
     for (const Missed& m : missed) {
         if (victim < 0 || hp.promoted >= budget) break;
         if (ex.promotions.size() >= static_cast<size_t>(e.hy.promote_max)) break;
@@ -204,9 +277,7 @@ ak_status promote(Q4Engine& e, HybridPass& hp, int layer, uint64_t layer_tick, s
         if (staged && ram) stage_ram(ex, key, eb, stage);
         ex.empty_slot(victim);
         uint8_t* dst = ex.vram_blob + static_cast<uint64_t>(victim) * ex.slot_stride;
-        TRY(ck(cudaMemcpyAsync(dst, staged ? ex.h_fstage[stage] : ram, eb, cudaMemcpyHostToDevice,
-                               e.copy_stream)));
-        TRY(ck(cudaEventRecord(ex.ev_slot_ready[victim], e.copy_stream)));
+        copies.push_back({dst, staged ? ex.h_fstage[stage] : ram, ex.ev_slot_ready[victim]});
         ex.fill_slot(victim, layer, m.x);
         ex.slot_copying[victim] = 1;
         const int place = staged ? -1 : ex.ram.place_of[key];
@@ -219,9 +290,29 @@ ak_status promote(Q4Engine& e, HybridPass& hp, int layer, uint64_t layer_tick, s
         }
         ++hp.promoted;
         ++e.hy.promoted;
-        victim = ex.coldest_slot(layer_tick);
+        victim = ex.coldest_slot(of.tick);
     }
-    return hp.promoted > before ? flush(e.copy_stream) : AK_OK;
+    if (copies.empty()) return AK_OK;
+    // Marked as under way, a copy keeps its slot and its source from everyone until finish_promotions has seen its end.
+    size_t started = 0;
+    ak_status st = AK_OK;
+    {
+        const Away away(e);
+        for (const Copy& c : copies) {
+            st = ck(cudaMemcpyAsync(c.to, c.from, eb, cudaMemcpyHostToDevice, e.copy_stream));
+            if (st == AK_OK) st = ck(cudaEventRecord(c.done, e.copy_stream));
+            if (st != AK_OK) break;
+            ++started;
+        }
+    }
+    if (st == AK_OK) return flush(e, e.copy_stream);
+    // The call fails and waits for the stream. No event tells of these copies.
+    for (; started < copies.size(); ++started) {
+        ex.empty_slot(ex.promotions.back().slot);
+        ex.end_promotion(ex.promotions.back());
+        ex.promotions.pop_back();
+    }
+    return st;
 }
 
 // A pseudo-random bit: splitmix64 of n.
@@ -244,9 +335,9 @@ void run_jobs(Hybrid& hy) {
     hy.jobs.clear();
 }
 
-// The host's part of the next layer, which the GPU has posted: tells the GPU which experts it has in VRAM, computes
-// the others meanwhile, and then starts background copies.
-ak_status serve_layer(Q4Engine& e, HybridPass& hp) {
+// The host's part of the next layer, which the GPU has posted: tells the GPU which experts it has in VRAM and computes
+// the others meanwhile. Does not call the driver.
+ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
     Hybrid& hy = e.hy;
     ExpertManager& ex = e.ex;
     Handoff& h = *hy.h;
@@ -396,28 +487,62 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp) {
         run_jobs(hy);
     }
     hand_store(h.outputs, number);
+    ++hp.served;
+    *out = {layer, layer_tick, std::move(missed)};
+    return AK_OK;
+}
 
-    return promote(e, hp, layer, layer_tick, missed);
+// What the stand-in does: serves the layers launched so far as the GPU posts them, until the caller's thread is back.
+// If the GPU does not post one soon, it is still computing or not launched yet; there is another call then.
+void serve_instead(Q4Engine& e) {
+    Hybrid& hy = e.hy;
+    if (!hy.running || hy.failed != TORSION_OK) return;
+    HybridPass& hp = *hy.running;
+    torsion::cpu::set_default_float_env();
+    const torsion_status st = torsion_guard([&]() -> torsion_status {
+        while (hp.served < hp.launched) {
+            const uint64_t number = hp.first + static_cast<uint64_t>(hp.served);
+            const auto t0 = std::chrono::steady_clock::now();
+            while (hand_load(hy.h->posted) != number) {
+                if (hy.stand_in->wanted() || std::chrono::steady_clock::now() - t0 > kPatience) return TORSION_OK;
+                torsion::cpu::cpu_pause();
+            }
+            if (hy.stand_in->wanted() || gave_up(e)) return TORSION_OK;
+            Served unused;
+            TRY(serve_layer(e, hp, &unused));
+        }
+        return TORSION_OK;
+    });
+    if (st == TORSION_OK) return;
+    hy.failed = st;
+    hy.failure = torsion_last_error();
+    hand_store(hy.h->aborted, hy.pass);  // or the driver, and with it the caller's thread, would wait for the GPU
 }
 
 // Serves the launched layers in order: those already posted, and the next ones too until at most `lead` are left.
 ak_status serve(Q4Engine& e, HybridPass& hp, int lead) {
-    for (; hp.served < hp.launched; ++hp.served) {
-        const uint64_t number = hp.first + static_cast<uint64_t>(hp.served);
+    for (;;) {
+        if (e.hy.failed != TORSION_OK) return torsion_fail(e.hy.failed, "%s", e.hy.failure.c_str());
+        if (hp.served == hp.launched) return AK_OK;
+        const int layer = hp.served;
+        const uint64_t number = hp.first + static_cast<uint64_t>(layer);
         if (hand_load(e.hy.h->posted) != number) {
             TRY(look_ahead(e, hp));
-            if (hp.launched - hp.served <= lead) break;
+            if (hp.launched - hp.served <= lead) return AK_OK;
             TRY(ck(cudaGetLastError()));  // a launch that failed: its layer may never be posted
             if (hp.flushed < hp.launched) {
-                TRY(flush(e.stream));
+                TRY(flush(e, e.stream));
                 hp.flushed = hp.launched;
+                continue;
             }
             TRY(await_post(e, hp, number));
+            if (hp.served != layer || e.hy.failed != TORSION_OK) continue;
         }
         if (gave_up(e)) return fail_gave_up();
-        TRY(serve_layer(e, hp));
+        Served done;
+        TRY(serve_layer(e, hp, &done));
+        TRY(promote(e, hp, done));
     }
-    return AK_OK;
 }
 
 // One prefill or forward call. However it ends, the pool's workers go to sleep. If it fails, every queued wait is

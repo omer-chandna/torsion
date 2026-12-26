@@ -28,7 +28,7 @@ check_cxx_source_compiles("
   #endif
   int main() { return 0; }" TORSION_TARGET_X86_64)
 set(TORSION_CPU_SOURCES cpu/dispatch.cpp cpu/expert_act.cpp cpu/expert_pool.cpp cpu/expert_scalar.cpp
-  core/ref/quant_ref.cpp)
+  cpu/stand_in.cpp core/ref/quant_ref.cpp)
 if(TORSION_TARGET_X86_64)
   list(APPEND TORSION_CPU_SOURCES cpu/expert_avx2.cpp cpu/expert_avx512.cpp)
 endif()

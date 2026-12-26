@@ -45,6 +45,9 @@ struct RamCache {
     std::vector<RamPlace> places;
     std::vector<int> place_of;  // [n_layers * kNExp], -1 = neither in RAM nor being read into it
 
+    // Whether reading experts ahead can save anything: there are places to read them to, and not one for every expert.
+    bool can_read_ahead() const { return !places.empty() && places.size() < place_of.size(); }
+
     // The weights [gate | up | down] of an expert that is in RAM, else null.
     const uint8_t* find(size_t key) const {
         const int p = place_of[key];

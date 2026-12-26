@@ -25,6 +25,7 @@ unsafe extern "C" {
     fn torsion_ram_cache_set_uses(c: *mut RawRamCache, expert: i32, n: u32);
     fn torsion_ram_cache_set_copying(c: *mut RawRamCache, p: i32, copying: i32);
     fn torsion_ram_cache_set_wanted_by(c: *mut RawRamCache, p: i32, layer: u64);
+    fn torsion_ram_cache_can_read_ahead(c: *const RawRamCache) -> i32;
     fn torsion_ram_cache_find(c: *const RawRamCache, expert: i32) -> i32;
     fn torsion_ram_cache_reading(c: *const RawRamCache, expert: i32) -> i32;
     fn torsion_ram_cache_coldest_place(
@@ -115,6 +116,10 @@ impl RamCache {
 
     pub fn set_wanted_by(&mut self, place: usize, layer: u64) {
         unsafe { torsion_ram_cache_set_wanted_by(self.raw.as_ptr(), self.place(place), layer) }
+    }
+
+    pub fn can_read_ahead(&self) -> bool {
+        unsafe { torsion_ram_cache_can_read_ahead(self.raw.as_ptr()) != 0 }
     }
 
     /// The place where the expert is found.

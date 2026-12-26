@@ -1379,44 +1379,23 @@ fn qwen4exp_lookahead_does_not_change_bits() {
     }
 }
 
-/// Without anything to gain the GPU predicts nothing: with no RAM tier to read into, and with every
-/// expert in RAM. The second needs about 24 GB of free RAM and is left out, with a note, on a machine
-/// that has less.
+/// Without a RAM tier to read into the GPU predicts nothing. The other case, a place in RAM for every
+/// expert, needs more memory than most machines have; `tests/ram_cache.rs` checks the condition.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
-fn qwen4exp_predicts_only_if_it_can_save_reads() {
+fn qwen4exp_predicts_nothing_without_a_ram_tier() {
     let _g = gpu();
     let desc = qwen4exp();
     let rf = load_reference_file();
     let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
-    let mut placements = vec![(
-        "no RAM tier",
-        planned_placement(&desc, MAX_SEQ, &[], Some(0)),
-    )];
-    let model = torsion_gguf::GgufModel::open(&shard_paths()[0]).expect("open GGUF model");
-    let layout = torsion_plan::ModelLayout::from_gguf(&model)
-        .expect("layout")
-        .expect("experts");
-    let n = (layout.n_moe_layers * layout.n_experts) as usize;
-    let all = n as u64 * LARGEST_EXPERT;
-    let free = torsion_hw::detect().ram.available_bytes;
-    if free > all + (3 << 30) {
-        let mut pl = placements[0].1.clone();
-        pl.expert_tier = vec![TIER_RAM; n];
-        pl.ram_pageable_bytes = all;
-        placements.push(("every expert in RAM", pl));
-    } else {
-        eprintln!("not tested: every expert in RAM ({} MiB free)", free >> 20);
-    }
-    for (what, mut pl) in placements {
-        pl.vram_expert_bytes = 256 * LARGEST_EXPERT;
-        let mut eng = create_with_placement(&desc, MAX_SEQ, &[("lookahead", 2)], &pl);
-        decode_trace(&mut eng, task);
-        let st = eng.expert_stats().expect("expert_stats");
-        assert_eq!((st.lookahead_runs, st.predicted), (0, 0), "{what}: {st:?}");
-        assert_eq!(st.direct_reads > 0, st.hits[2] > 0, "{what}: {st:?}");
-    }
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(0));
+    pl.vram_expert_bytes = 256 * LARGEST_EXPERT;
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[("lookahead", 2)], &pl);
+    decode_trace(&mut eng, task);
+    let st = eng.expert_stats().expect("expert_stats");
+    assert_eq!((st.lookahead_runs, st.predicted), (0, 0), "{st:?}");
+    assert!(st.direct_reads > 0, "{st:?}");
 }
 
 /// Predicted reads that fail end no call and change no bit: what a layer needs of them is read again.

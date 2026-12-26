@@ -52,6 +52,8 @@ void torsion_ram_cache_set_wanted_by(torsion_ram_cache* c, int32_t p, uint64_t l
     c->cache.places[p].wanted_by = layer;
 }
 
+int32_t torsion_ram_cache_can_read_ahead(const torsion_ram_cache* c) { return c->cache.can_read_ahead(); }
+
 // The place where the expert is found, -1 = none.
 int32_t torsion_ram_cache_find(const torsion_ram_cache* c, int32_t expert) {
     const uint8_t* at = c->cache.find(static_cast<size_t>(expert));

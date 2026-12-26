@@ -106,8 +106,8 @@ enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads
 // cpu_threads 0 is one per physical core, at most kCpuThreadsDefault. promote_max bounds the experts such a pass copies
 // to VRAM in the background for later ones. None of them changes a bit of the output.
 // lookahead: with expert_compute 1 or 2, how many layers ahead passes of one column predict the experts, to read them
-// from the files in time: kNUsed + lookahead_extra experts for each layer. 0 = not at all. It does nothing if no expert
-// is only in the files, or if there is no RAM tier to read into. Neither changes a bit of the output.
+// from the files in time: kNUsed + lookahead_extra experts for each layer. 0 = not at all. It does nothing if every
+// expert has a place in RAM, or if there is no RAM tier to read into. Neither changes a bit of the output.
 //
 // With expert_compute 1 or 2 the GPU waits at most 1 s (kHandWaitNs) for a layer's missing experts, file reads
 // included: up to 128 of them at 16 columns. On a disk too slow for that such a pass fails every time with
@@ -1264,13 +1264,12 @@ ak_status load_kernels(const Q4Engine& e, const std::set<int>& codes) {
     return AK_OK;
 }
 
-// Turns the lookahead on if it can save anything: some expert must be read from the files when it is needed, and the RAM
-// tier must have places to read it to before. After load_ram_tier, which may have left no host memory: allocates none.
+// Turns the lookahead on, unless every expert has a place in RAM or there is no RAM tier to read into. After
+// load_ram_tier, which may have left no host memory: allocates none.
 void start_lookahead(Q4Engine& e, int layers, int experts) {
-    const size_t places = e.ex.ram.places.size();
     const bool f32 = std::all_of(e.m.layers.begin(), e.m.layers.end(),
                                  [](const Layer& L) { return L.router.code == akd::kQtF32; });
-    if (!e.look.h || !f32 || places == 0 || places == e.ex.ram.place_of.size()) return;
+    if (!e.look.h || !f32 || !e.ex.ram.can_read_ahead()) return;
     e.look.layers = layers;
     e.look.experts = experts;
 }

@@ -123,8 +123,8 @@ does the call fail. The n-gram rows of a token are read while the layers before 
 default 1), and the host reads the first `8 + lookahead_extra` of each (default 8) that are only in the files, at most 4
 at a time and never while layer L itself waits for a read. One kernel makes the prediction while the GPU waits for the
 CPU: the four residual streams as they are before layer L's MoE, normalized with the target layer's `hc_ffn_norm` gains
-and averaged, through the target layer's router. A prediction never changes what is computed. An engine that has every
-expert in RAM, or no RAM tier to read into, predicts nothing.
+and averaged, through the target layer's router. A prediction never changes what is computed. The engine
+predicts unless every expert has a place in RAM or there is no RAM tier to read into.
 
 Measured on `UD-Q6_K` before it was built (six prompts, 127 tokens each, 16 GB RAM tier, 2.8 GB VRAM cache): the share of
 a layer's 8 experts among the first 8 / 12 / 16 predicted, and the share of the experts missing from VRAM and RAM.

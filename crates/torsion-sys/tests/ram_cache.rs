@@ -183,3 +183,11 @@ fn a_read_that_fails_late_does_not_hide_the_expert_read_elsewhere() {
         assert_eq!((c.find(5), c.find(6)), (Some(1), None));
     }
 }
+
+/// The lookahead's condition: an engine without a RAM tier has nowhere to read to, and one with a
+/// place for every expert nothing to read.
+#[test]
+fn reading_ahead_needs_places_but_fewer_than_experts() {
+    let can = |places: usize| RamCache::new(8, &vec![SIZE; places]).can_read_ahead();
+    assert_eq!([0, 1, 7, 8].map(can), [false, true, true, false]);
+}

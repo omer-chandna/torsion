@@ -87,6 +87,7 @@ struct ExpertManager {
     std::vector<uint8_t*> pinned_chunks;
     std::vector<std::unique_ptr<uint8_t, FreeOrdinary>> ordinary_chunks;
     torsion::RamCache ram;
+    std::vector<size_t> ram_home;  // by place of `ram`, the expert it held when the engine was created
     uint64_t pinned_bytes = 0;
     uint64_t ordinary_bytes = 0;
 
@@ -104,6 +105,7 @@ struct ExpertManager {
     std::vector<uint8_t> slot_pinned;         // [n_slots], pinned for the active wave
     std::vector<uint8_t> slot_copying;        // [n_slots], in `promotions`: neither a hit nor a victim
     std::vector<uint32_t> freq;               // [n_layers * kNExp], an expert's uses, halved now and then
+    std::vector<uint64_t> uses;               // [n_layers * kNExp], the passes that used an expert, never halved
     std::vector<cudaEvent_t> ev_slot_ready;   // [n_slots], copy_stream -> compute stream
     std::vector<cudaEvent_t> ev_slot_used;    // [n_slots], compute stream -> copy_stream
     uint64_t lfu_tick = 0;
@@ -136,7 +138,7 @@ struct ExpertManager {
     static size_t key(int layer, int x) { return static_cast<size_t>(layer) * kNExp + x; }
     const uint8_t* slot_ptr(int sl) const { return vram_blob + static_cast<uint64_t>(sl) * slot_stride; }
 
-    // Counts one lookup of an expert; every `age` lookups all counts are halved (0 = never).
+    // Counts one lookup of an expert, one for each pass that uses it; every `age` lookups all counts are halved (0 = never).
     void touch(size_t k, int age) {
         ++lfu_tick;
         ++lfu_lookups;
@@ -144,6 +146,7 @@ struct ExpertManager {
             for (uint32_t& f : freq) f >>= 1;
         }
         freq[k] = std::min<uint32_t>(freq[k] + 1, 0x7fffffffu);
+        ++uses[k];
     }
 
     // The slot to overwrite next: an empty one, else the one whose expert has the lowest count, the least recently used
@@ -271,6 +274,7 @@ ak_status load_ram_tier(ExpertManager& ex, const Model& m, const torsion_host_io
     ex.pinned_chunks.reserve(items.size());
     ex.ordinary_chunks.reserve(items.size());
     ex.ram.places.reserve(items.size());
+    ex.ram_home.reserve(items.size());
     // Bytes that may be taken now.
     auto room = [&]() -> uint64_t {
         const uint64_t used = ex.pinned_bytes + ex.ordinary_bytes;
@@ -320,7 +324,8 @@ ak_status load_ram_tier(ExpertManager& ex, const Model& m, const torsion_host_io
                 place.bytes = it.bytes;
                 place.ordinary = ordinary;
                 ex.ram.places.push_back(place);
-                ex.ram.fill(static_cast<int>(ex.ram.places.size()) - 1, ExpertManager::key(it.l, it.x), 0);
+                ex.ram_home.push_back(ExpertManager::key(it.l, it.x));
+                ex.ram.fill(static_cast<int>(ex.ram.places.size()) - 1, ex.ram_home.back(), 0);
                 at += it.bytes;
             }
         }
@@ -342,6 +347,29 @@ void stage_ram(ExpertManager& ex, size_t key, uint64_t bytes, int fi) {
     std::memcpy(ex.h_fstage[fi], ex.ram.find(key), bytes);
 }
 
+// Fills the first slots of an empty cache with the experts whose tier is VRAM, as far as they fit.
+ak_status preload_slots(ExpertManager& ex, const Model& m, const torsion_host_io& io, cudaStream_t copy_stream) {
+    int next_slot = 0;
+    for (int l = 0; l < m.cfg.n_layers && next_slot < ex.n_slots; ++l) {
+        const Layer& L = m.layers[l];
+        const uint64_t eb = layer_expert_bytes(L);
+        for (int x = 0; x < kNExp && next_slot < ex.n_slots; ++x) {
+            if (ex.home_tier[ExpertManager::key(l, x)] != TORSION_TIER_VRAM) continue;
+            const int fi = ex.fstage_next;
+            ex.fstage_next = (ex.fstage_next + 1) % kFileStage;
+            TRY(ck(cudaEventSynchronize(ex.ev_fstage_done[fi])));
+            TRY(read_expert(io, L, x, ex.h_fstage[fi]));
+            uint8_t* dst = ex.vram_blob + static_cast<uint64_t>(next_slot) * ex.slot_stride;
+            TRY(ck(cudaMemcpyAsync(dst, ex.h_fstage[fi], eb, cudaMemcpyHostToDevice, copy_stream)));
+            TRY(ck(cudaEventRecord(ex.ev_fstage_done[fi], copy_stream)));
+            ex.fill_slot(next_slot, l, x);
+            ex.freq[ExpertManager::key(l, x)] = 1;
+            ++next_slot;
+        }
+    }
+    return ck(cudaStreamSynchronize(copy_stream));
+}
+
 // Initializes the VRAM slot cache (or full VRAM preload) and the staging ring. The RAM tier is left to load_ram_tier:
 // until then its experts read as misses of the file tier.
 ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io& io, const torsion_placement* pl,
@@ -352,6 +380,7 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
     ex.ram.place_of.assign(total_ex, -1);
     ex.slot_of.assign(total_ex, -1);
     ex.freq.assign(total_ex, 0);
+    ex.uses.assign(total_ex, 0);
 
     const uint64_t ram_budget = pl->ram_expert_bytes + pl->ram_pageable_bytes;
 
@@ -498,28 +527,10 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
                          "file tier\n",
                          n_vram_pre, ex.n_slots, n_vram_pre - static_cast<size_t>(ex.n_slots));
         }
-        int next_slot = 0;
-        for (int l = 0; l < NL && next_slot < ex.n_slots; ++l) {
-            const Layer& L = m.layers[l];
-            const uint64_t eb = layer_expert_bytes(L);
-            for (int x = 0; x < kNExp && next_slot < ex.n_slots; ++x) {
-                if (ex.home_tier[static_cast<size_t>(l) * kNExp + x] != TORSION_TIER_VRAM) continue;
-                const int fi = ex.fstage_next;
-                ex.fstage_next = (ex.fstage_next + 1) % kFileStage;
-                TRY(ck(cudaEventSynchronize(ex.ev_fstage_done[fi])));
-                TRY(read_expert(io, L, x, ex.h_fstage[fi]));
-                uint8_t* dst = ex.vram_blob + static_cast<uint64_t>(next_slot) * ex.slot_stride;
-                TRY(ck(cudaMemcpyAsync(dst, ex.h_fstage[fi], eb, cudaMemcpyHostToDevice, copy_stream)));
-                TRY(ck(cudaEventRecord(ex.ev_fstage_done[fi], copy_stream)));
-                ex.fill_slot(next_slot, l, x);
-                ex.freq[ExpertManager::key(l, x)] = 1;
-                ++next_slot;
-            }
-        }
+        TRY(preload_slots(ex, m, io, copy_stream));
         for (size_t i = 0; i < total_ex; ++i) {  // the VRAM-tier experts that found no slot
             if (ex.home_tier[i] == TORSION_TIER_VRAM && ex.slot_of[i] < 0) ex.home_tier[i] = TORSION_TIER_FILE;
         }
-        TRY(ck(cudaStreamSynchronize(copy_stream)));
     }
     return AK_OK;
 }

@@ -45,6 +45,10 @@ struct torsion_engine {
     uint64_t probe_sum = 0, reads = 0, read_bytes = 0, tier_ram = 0;
     uint64_t ram_pinned = 0, ram_pageable = 0;
     std::vector<uint64_t> layer_tiers;  // [n_moe_layers * 3]
+    // Every pass "uses" expert (token + layer) % n_experts of each layer, once for each of its tokens; expert_stats
+    // reports the passes by expert.
+    int32_t n_experts = 0;
+    std::vector<uint64_t> uses;  // [n_moe_layers * n_experts]
     // The host's read queue. A prefill or forward pass reads a row of 10 bytes at offset 97 * token + 1 of file 0 for
     // each of its tokens, and leaves the read for the token it chose under way for the next pass. expert_stats reports
     // bytes_in[0] = the sum of the bytes of these rows, bytes_in[1] = rows read.
@@ -116,6 +120,13 @@ void read_ahead(torsion_engine *e, int32_t token) {
     if (e->has_io && submit_row(e, token, e->ahead_row.data()) == TORSION_OK) e->ahead = token;
 }
 
+void count_uses(torsion_engine *e, const int32_t *tokens, int32_t n) {
+    for (size_t i = 0; i < e->uses.size(); ++i) {
+        const int32_t layer = static_cast<int32_t>(i) / e->n_experts, x = static_cast<int32_t>(i) % e->n_experts;
+        if (std::any_of(tokens, tokens + n, [&](int32_t t) { return (t + layer) % e->n_experts == x; })) ++e->uses[i];
+    }
+}
+
 bool token_ok(int32_t t) { return t >= 0 && t < kVocab; }
 
 torsion_status check_slot(int32_t slot) {
@@ -162,6 +173,8 @@ torsion_status create_impl(bool greedy, int32_t max_seq, const torsion_placement
             e->ram_pageable = placement->ram_pageable_bytes;
             if (placement->expert_tier != nullptr && placement->n_moe_layers > 0 && placement->n_experts > 0) {
                 e->layer_tiers.assign(static_cast<size_t>(placement->n_moe_layers) * 3, 0);
+                e->n_experts = placement->n_experts;
+                e->uses.assign(static_cast<size_t>(placement->n_moe_layers) * placement->n_experts, 0);
                 for (int32_t l = 0; l < placement->n_moe_layers; ++l)
                     for (int32_t x = 0; x < placement->n_experts; ++x) {
                         const uint8_t t = placement->expert_tier[static_cast<size_t>(l) * placement->n_experts + x];
@@ -224,6 +237,7 @@ torsion_status toy_prefill(torsion_engine *e, const int32_t *tokens, int32_t n, 
                                     snaps[i].pos, snaps[i].slot, snaps[i - 1].pos);
         }
         if (torsion_status s = read_rows(e, tokens + start, n - start)) return s;
+        count_uses(e, tokens + start, n - start);
         e->hist.assign(tokens, tokens + n);
         e->kv.assign(tokens, tokens + n);
         e->pending = 0;
@@ -256,6 +270,7 @@ torsion_status toy_forward(torsion_engine *e, const int32_t *tokens, int32_t n, 
         for (int32_t i = 0; i < n; ++i)
             if (!token_ok(tokens[i])) return torsion_fail(TORSION_ERR_INVALID, "forward: token %d outside the vocabulary", tokens[i]);
         if (torsion_status s = read_rows(e, tokens, n)) return s;
+        count_uses(e, tokens, n);
         e->kv.resize(e->hist.size());
         for (int32_t i = 0; i < n; ++i) {
             e->hist.push_back(tokens[i]);
@@ -438,7 +453,10 @@ torsion_status toy_expert_stats(torsion_engine *e, torsion_expert_stats *st) {
     const int32_t have = static_cast<int32_t>(e->layer_tiers.size() / 3);
     const int32_t cap = st->layer_hits != nullptr ? st->n_layers : 0;
     for (int32_t i = 0; i < std::min(cap, have) * 3; ++i) st->layer_hits[i] = e->layer_tiers[static_cast<size_t>(i)];
+    if (st->expert_uses != nullptr && st->n_experts == e->n_experts)
+        std::copy_n(e->uses.begin(), static_cast<size_t>(std::min(std::max(st->n_layers, 0), have)) * e->n_experts, st->expert_uses);
     st->n_layers = have;
+    st->n_experts = e->n_experts;
     return TORSION_OK;
 }
 

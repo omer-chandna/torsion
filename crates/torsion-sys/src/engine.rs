@@ -120,7 +120,9 @@ struct RawExpertStats {
     ram_pinned_bytes: u64,
     ram_pageable_bytes: u64,
     n_layers: i32,
+    n_experts: i32,
     layer_hits: *mut u64,
+    expert_uses: *mut u64,
 }
 
 #[repr(C)]
@@ -175,6 +177,8 @@ struct RawDesc {
     profile: unsafe extern "C" fn(*mut RawEngine, *mut f32, *mut i32, i32) -> RawStatus,
     /// NULL: the engine has no expert statistics (`Status::Unsupported`).
     expert_stats: Option<unsafe extern "C" fn(*mut RawEngine, *mut RawExpertStats) -> RawStatus>,
+    /// NULL: tunables are for create only (`Status::Unsupported`).
+    set_tunables: Option<unsafe extern "C" fn(*mut RawEngine, *const i32) -> RawStatus>,
 }
 
 type LastErrorFn = unsafe extern "C" fn() -> *const c_char;
@@ -360,6 +364,11 @@ pub struct ExpertStats {
     pub ram_pageable_bytes: u64,
     /// Hits per layer and tier.
     pub layer_hits: Vec<[u64; 3]>,
+    /// Experts per layer, the row length of `expert_uses`.
+    pub n_experts: usize,
+    /// `[layer * n_experts + expert]`: how many passes used the expert, each counted once however many
+    /// of its columns chose it.
+    pub expert_uses: Vec<u64>,
 }
 
 impl ExpertStats {
@@ -434,6 +443,16 @@ pub trait Engine {
         Err(EngineError::host(
             Status::Unsupported,
             "this engine has no expert statistics",
+        ))
+    }
+    /// Makes of this engine what `create` would have made with these tunables (one value per tunable, or
+    /// none for the defaults), without loading the model again: it holds no sequence and its expert
+    /// caches are as they were after `create`. `Status::Unsupported`, with nothing changed, if only
+    /// `create` can set one of those that differ.
+    fn set_tunables(&mut self, _values: &[i32]) -> Result<(), EngineError> {
+        Err(EngineError::host(
+            Status::Unsupported,
+            "this engine takes tunables only when it is created",
         ))
     }
 }
@@ -1191,16 +1210,22 @@ impl Engine for NativeEngine {
             ram_pinned_bytes: 0,
             ram_pageable_bytes: 0,
             n_layers: 0,
+            n_experts: 0,
             layer_hits: ptr::null_mut(),
+            expert_uses: ptr::null_mut(),
         };
-        // SAFETY: `raw` is valid; with no layer buffer the engine only reports the layer count.
+        // SAFETY: `raw` is valid; with no buffers the engine only reports the counts.
         let st = unsafe { f(self.raw, &mut raw) };
         self.desc.check(st)?;
         let n = usize::try_from(raw.n_layers).unwrap_or(0);
+        let n_experts = usize::try_from(raw.n_experts).unwrap_or(0);
         let mut flat = vec![0u64; n * 3];
+        let mut expert_uses = vec![0u64; n * n_experts];
         if n > 0 {
             raw.layer_hits = flat.as_mut_ptr();
-            // SAFETY: `flat` holds `n_layers` x 3 counters, the capacity declared in `n_layers`.
+            raw.expert_uses = expert_uses.as_mut_ptr();
+            // SAFETY: `flat` holds `n_layers` x 3 counters and `expert_uses` `n_layers` x `n_experts`,
+            // the capacities declared in `raw`.
             let st = unsafe { f(self.raw, &mut raw) };
             self.desc.check(st)?;
         }
@@ -1223,7 +1248,25 @@ impl Engine for NativeEngine {
             layer_hits: (0..have)
                 .map(|l| [flat[l * 3], flat[l * 3 + 1], flat[l * 3 + 2]])
                 .collect(),
+            n_experts,
+            expert_uses,
         })
+    }
+
+    fn set_tunables(&mut self, values: &[i32]) -> Result<(), EngineError> {
+        let Some(f) = self.desc.d().set_tunables else {
+            return Err(EngineError::host(
+                Status::Unsupported,
+                format!(
+                    "engine {} takes tunables only when it is created",
+                    self.desc.name()
+                ),
+            ));
+        };
+        let values = self.desc.tunables_ptr(values)?;
+        // SAFETY: a live engine; `values` is NULL or holds one value per tunable (`tunables_ptr`).
+        let st = unsafe { f(self.raw, values) };
+        self.desc.check(st)
     }
 }
 

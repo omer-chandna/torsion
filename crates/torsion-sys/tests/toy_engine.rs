@@ -498,6 +498,32 @@ fn toy_reads_through_the_host_io_and_reports_the_placement() {
     assert!(e.prefill(&prompt(), 0, &[], false).is_ok());
 }
 
+/// The toy engine "uses" expert `(token + layer) % 4` for every token of a pass, and counts a pass once per
+/// expert.
+#[test]
+fn expert_uses_come_back_by_layer_and_expert() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, _) = test_file(dir.path(), "m.bin", 20_000);
+    let p = placement(&path);
+    let io: Arc<dyn HostIo> = Arc::new(ShardIo::open(&p.files).unwrap());
+    let mut e = toy_desc()
+        .create_with(&path, 256, &[], Some(&p), Some(io))
+        .unwrap();
+    assert_eq!(e.expert_stats().unwrap().expert_uses, [0; 12]);
+    // Experts 1, 1 and 2 of layer 0 in one pass, then 1 in another.
+    e.prefill(&[1, 5, 2], 0, &[], false).unwrap();
+    e.forward(&[1], 3).unwrap();
+    let st = e.expert_stats().unwrap();
+    assert_eq!(st.n_experts, 4);
+    assert_eq!(st.expert_uses, [0, 2, 1, 0, 0, 0, 2, 1, 1, 0, 0, 2]);
+}
+
+#[test]
+fn an_engine_may_take_tunables_only_at_create() {
+    let e = toy().set_tunables(&[]).unwrap_err();
+    assert_eq!(e.status, Status::Unsupported, "{e}");
+}
+
 #[test]
 fn engines_without_experts_report_unsupported_stats() {
     let mut e = toy();

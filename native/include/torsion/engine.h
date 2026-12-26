@@ -162,8 +162,9 @@ typedef struct {
 } torsion_placement;
 
 /* Expert traffic since create. Per-layer detail: the caller sets `n_layers` to the capacity (in
- * layers) of `layer_hits` (NULL = no detail). The engine always sets `n_layers` to its real layer
- * count and, when layer_hits is non-NULL, fills min(capacity, count) layers. */
+ * layers) of `layer_hits` and `expert_uses` (NULL = no detail) and `n_experts` to the experts per layer
+ * of `expert_uses`. The engine always sets both to its real counts and fills min(capacity, count) layers
+ * of the arrays that are not NULL; expert_uses only if `n_experts` was its real count. */
 typedef struct {
     /* By the tier the expert was found in (TORSION_TIER_*), wherever it was then computed. hits counts uses, one per
      * column and chosen expert. bytes_in[RAM] was copied to VRAM, bytes_in[FILE] was read from the files. */
@@ -188,8 +189,10 @@ typedef struct {
     double file_wait_ms;     /* the time it waited for them */
     /* The RAM tier as allocated, at most what the placement allowed: pinned and ordinary memory. */
     uint64_t ram_pinned_bytes, ram_pageable_bytes;
-    int32_t n_layers;
-    uint64_t *layer_hits; /* [n_layers * 3] */
+    int32_t n_layers, n_experts;
+    uint64_t *layer_hits;  /* [n_layers * 3] */
+    uint64_t *expert_uses; /* [n_layers * n_experts] how many passes used the expert, each counted once however many of
+                            * its columns chose the expert: what it costs to have it in the wrong place */
 } torsion_expert_stats;
 
 typedef struct torsion_engine_desc {
@@ -248,6 +251,12 @@ typedef struct torsion_engine_desc {
     /* Expert statistics. May be NULL, which the host treats as TORSION_ERR_UNSUPPORTED; an engine
      * without experts may also return TORSION_ERR_UNSUPPORTED. */
     torsion_status (*expert_stats)(torsion_engine *, torsion_expert_stats *);
+    /* Makes of a live engine what create would have made with these tunables (one value per entry of `tunables`, or NULL
+     * for the defaults), without loading the model again: the engine holds no sequence, and its expert caches hold what
+     * they held after create, whatever has run since. So measurements that each start with it do not depend on their
+     * order. The statistics go on counting. If a tunable that changes can only be set by create, fails with
+     * TORSION_ERR_UNSUPPORTED, names it and changes nothing. May be NULL, which the host treats the same way. */
+    torsion_status (*set_tunables)(torsion_engine *, const int32_t *tunables);
 } torsion_engine_desc;
 
 /* Engines built into the static library: the CPU toy engine. */

@@ -1658,6 +1658,132 @@ fn qwen4exp_expert_compute_does_not_change_bits() {
     }
 }
 
+/// A live engine computes the same bits with every setting `torsion tune` may choose, and takes each
+/// one between two calls.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_tunables_change_between_calls() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+    let want = decode_trace(&mut eng, task);
+    let sets: [&[(&str, i32)]; 9] = [
+        &[("expert_compute", 0)],
+        &[("expert_compute", 2)],
+        &[("cpu_threads", 1)],
+        &[("cpu_threads", 6), ("lookahead", 2)],
+        &[("lookahead", 0)],
+        &[("lookahead", 2), ("lookahead_extra", 16)],
+        &[("promote_max", 0), ("lfu_age", 64)],
+        &[("promote_max", 256)],
+        &[],
+    ];
+    for set in sets {
+        let before = eng.expert_stats().expect("expert_stats");
+        eng.set_tunables(&tunables(&desc, set))
+            .unwrap_or_else(|e| panic!("{set:?}: {e}"));
+        let got = decode_trace(&mut eng, task);
+        assert!(want.logits == got.logits, "{set:?}: the logits differ");
+        assert_eq!(want.argmax, got.argmax, "{set:?}");
+        // The settings are in force.
+        let after = eng.expert_stats().expect("expert_stats");
+        let is = |name: &str, v: i32| set.contains(&(name, v));
+        assert_eq!(
+            after.cpu_uses == before.cpu_uses,
+            is("expert_compute", 0),
+            "{set:?}"
+        );
+        assert_eq!(
+            after.lookahead_runs == before.lookahead_runs,
+            is("expert_compute", 0) || is("lookahead", 0),
+            "{set:?}"
+        );
+        if is("promote_max", 0) {
+            assert_eq!(after.promoted, before.promoted, "{set:?}");
+        }
+    }
+    // What sizes the engine's buffers cannot change, and then nothing does.
+    let e = eng
+        .set_tunables(&tunables(&desc, &[("lookahead", 0), ("pf_cols", 64)]))
+        .expect_err("pf_cols is for create");
+    assert_eq!(e.status, Status::Unsupported, "{e}");
+    assert!(e.message.contains("pf_cols"), "{e}");
+    let runs = eng.expert_stats().expect("expert_stats").lookahead_runs;
+    decode_trace(&mut eng, task);
+    assert!(eng.expert_stats().expect("expert_stats").lookahead_runs > runs);
+}
+
+/// `set_tunables` puts the expert caches back to where create left them: the same tokens then find their
+/// experts where they did the first time, whatever ran in between.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_set_tunables_forgets_what_ran_before() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = |name: &str| rf.tasks.iter().find(|t| t.name == name).unwrap();
+    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    // Without background copies and predictions, nothing depends on timing.
+    let set = [("promote_max", 0), ("lookahead", 0)];
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
+    let traffic = |eng: &mut NativeEngine, name: &str| {
+        let a = eng.expert_stats().unwrap();
+        decode_trace(eng, task(name));
+        let b = eng.expert_stats().unwrap();
+        let hits: Vec<u64> = (0..3).map(|t| b.hits[t] - a.hits[t]).collect();
+        (hits, b.direct_reads - a.direct_reads)
+    };
+    let first = traffic(&mut eng, "implement");
+    let again = traffic(&mut eng, "implement");
+    assert_ne!(first, again, "the RAM tier has learned the prompt");
+    traffic(&mut eng, "refactor");
+    let read = eng.expert_stats().unwrap().bytes_in;
+    eng.set_tunables(&tunables(&desc, &set)).unwrap();
+    assert_eq!(eng.expert_stats().unwrap().bytes_in, read);
+    let e = eng.forward(&[1], 1).expect_err("no sequence is left");
+    assert_eq!(e.status, Status::Invalid, "{e}");
+    assert_eq!(traffic(&mut eng, "implement"), first);
+}
+
+/// A pass counts an expert once, whether one column chose it or many did, and wide passes count like
+/// narrow ones.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_counts_the_passes_that_use_an_expert() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+    assert!(task.prompt_tokens.len() > 16, "the prompt is a wide pass");
+    eng.prefill(&task.prompt_tokens, 0, &[], false).unwrap();
+    let wide = eng.expert_stats().unwrap();
+    assert_eq!((wide.n_experts, wide.expert_uses.len()), (256, 40 * 256));
+    assert!(wide.expert_uses.iter().all(|u| *u <= 1), "one pass");
+    for layer in wide.expert_uses.chunks(256) {
+        assert!(layer.iter().sum::<u64>() > 8, "many columns, many experts");
+    }
+    for (i, tok) in task.greedy_tokens[..5].iter().enumerate() {
+        eng.forward(&[*tok], task.prompt_tokens.len() + i).unwrap();
+    }
+    let after = eng.expert_stats().unwrap().expert_uses;
+    for (l, (a, b)) in after
+        .chunks(256)
+        .zip(wide.expert_uses.chunks(256))
+        .enumerate()
+    {
+        let new = a.iter().sum::<u64>() - b.iter().sum::<u64>();
+        assert_eq!(new, 5 * 8, "layer {l}: 8 experts for each token");
+    }
+}
+
 /// Columns that share experts, on a cache of 16 slots whose slots are replaced all the time: a pass of
 /// 16 columns leaves the state that 16 passes of one column do.
 #[cfg(feature = "cuda")]

@@ -66,7 +66,9 @@ struct PinnedRows {
 // What the hybrid pass keeps between layers and calls.
 struct Hybrid {
     Handoff* h = nullptr;  // pinned
-    std::unique_ptr<torsion::cpu::ExpertPool> pool;  // null: experts are computed on the GPU only
+    std::unique_ptr<torsion::cpu::ExpertPool> pool;
+    int threads = 0;        // asked of the pool
+    bool on = false;        // expert_compute 1 or 2; needs h and pool
     std::vector<torsion::cpu::ExpertJob> jobs;
     bool scatter = false;   // expert_compute 2
     int promote_max = 0;
@@ -92,6 +94,7 @@ struct Q4Engine {
     int pf_cols = 0;
     int gemv_nc = 0;
     int lfu_age = kLfuAgeDefault;
+    std::vector<int32_t> tunables;       // as set last
     uint64_t vram = 0;
     cudaStream_t stream = nullptr;
     cudaStream_t copy_stream = nullptr;
@@ -168,6 +171,40 @@ ak_status take_reads(Q4Engine& e, int wait_ms) {
         if (st != TORSION_OK) failed = torsion::HostReads::fail(tag, st);
     }));
     return failed;
+}
+
+// Puts the experts where they were when the engine was created, and forgets how often they were used. Between calls,
+// once every background copy has ended.
+ak_status reset_experts(Q4Engine& e) {
+    ExpertManager& ex = e.ex;
+    if (ex.full_preload) return AK_OK;
+    e.reads.cancel();
+    ex.ram.drop_reads();
+    e.look.stop();
+    for (int sl = 0; sl < ex.n_slots; ++sl) ex.empty_slot(sl);
+    std::fill(ex.freq.begin(), ex.freq.end(), 0u);
+    ex.lfu_lookups = 0;
+    TRY(preload_slots(ex, e.m, e.io, e.copy_stream));
+    const int places = static_cast<int>(ex.ram_home.size());
+    const uint64_t read = e.bytes_in[TORSION_TIER_FILE];  // the statistics count what passes read
+    auto away = [&](int p) { return ex.ram.places[p].key != ex.ram_home[p]; };
+    auto home = [&](int p) { return std::pair(static_cast<int>(ex.ram_home[p] / kNExp), static_cast<int>(ex.ram_home[p] % kNExp)); };
+    for (int p = 0; p < places; ++p) {
+        if (away(p)) ex.ram.empty(p);
+    }
+    for (int p = 0; p < places; ++p) {
+        if (away(p)) (void)submit_expert(e, home(p).first, home(p).second, p);
+    }
+    while (e.reads.under_way()) TRY(take_reads(e, 100));
+    for (int p = 0; p < places; ++p) {
+        if (away(p)) {  // the queue could not read it
+            const auto [layer, x] = home(p);
+            TRY(read_expert(e.io, e.m.layers[layer], x, ex.ram.places[p].at));
+        }
+        ex.ram.fill(p, ex.ram_home[p], 0);
+    }
+    e.bytes_in[TORSION_TIER_FILE] = read;
+    return AK_OK;
 }
 
 // Waits until everything queued on a stream has run or failed; false if that takes longer than kHostWait. Leaves the

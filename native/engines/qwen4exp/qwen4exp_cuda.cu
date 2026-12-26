@@ -831,6 +831,7 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
         for (size_t j = 0; j < used.size(); ++j) {
             const int x = used[j];
             weights[x] = h_ptrs[j] = ex.preload_ptr[ExpertManager::key(layer, x)];
+            ++ex.uses[ExpertManager::key(layer, x)];
             count_uses(e, layer, TORSION_TIER_VRAM, static_cast<uint64_t>(count[x]));
         }
         if (grouped) {
@@ -1151,7 +1152,7 @@ ak_status ple_block(const Q4Engine& e, int T) {
 ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out) {
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
-    const bool hybrid = e.hy.pool && T <= kMaxCols;
+    const bool hybrid = e.hy.on && T <= kMaxCols;
     if (hybrid) {
         e.hy.pool->begin();
     } else {
@@ -1264,9 +1265,9 @@ ak_status load_kernels(const Q4Engine& e, const std::set<int>& codes) {
     return AK_OK;
 }
 
-// Turns the lookahead on, unless every expert has a place in RAM or there is no RAM tier to read into. After
-// load_ram_tier, which may have left no host memory: allocates none.
-void start_lookahead(Q4Engine& e, int layers, int experts) {
+// Sets how far the lookahead goes, unless every expert has a place in RAM or there is no RAM tier to read into: then it
+// stays off. After load_ram_tier.
+void set_lookahead(Q4Engine& e, int layers, int experts) {
     const bool f32 = std::all_of(e.m.layers.begin(), e.m.layers.end(),
                                  [](const Layer& L) { return L.router.code == akd::kQtF32; });
     if (!e.look.h || !f32 || !e.ex.ram.can_read_ahead()) return;
@@ -1365,6 +1366,24 @@ torsion_status check_fast_math(cudaStream_t s) {
     return TORSION_OK;
 }
 
+// Sets what a live engine can change between calls. Allocates only if the number of CPU threads changes.
+void apply_tunables(Q4Engine& e, const std::array<int32_t, kTCount>& t) {
+    e.tunables.assign(t.begin(), t.end());
+    e.lfu_age = t[kTLfuAge];
+    Hybrid& hy = e.hy;
+    if (!hy.h) return;
+    const int threads = t[kTCpuThreads] > 0 ? t[kTCpuThreads]
+                                            : std::min(kCpuThreadsDefault, torsion::cpu::physical_core_count());
+    if (threads != hy.threads) {
+        hy.pool.reset(new torsion::cpu::ExpertPool(threads));
+        hy.threads = threads;
+    }
+    hy.on = t[kTExpertCompute] != 0;
+    hy.scatter = t[kTExpertCompute] == 2;
+    hy.promote_max = t[kTPromoteMax];
+    set_lookahead(e, t[kTLookahead], kNUsed + t[kTLookaheadExtra]);
+}
+
 torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tunables,
                            const torsion_placement* placement, const torsion_host_io* io, torsion_engine** out,
                            torsion_model_info* info) {
@@ -1402,7 +1421,6 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     e->max_seq = max_seq;
     e->pf_cols = t[kTPfCols];
     e->gemv_nc = t[kTGemvCols];
-    e->lfu_age = t[kTLfuAge];
     e->tc = std::max(e->pf_cols, kMaxCols);
     e->vram = pl->total;
     e->layer_hits.assign(static_cast<size_t>(e->m.cfg.n_layers) * 3, 0);
@@ -1462,24 +1480,18 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
         std::memset(q, 0, sizeof(Handoff));
         e->hy.h = static_cast<Handoff*>(q);
         TRY(ck(cudaMemsetAsync(e->b.hand_idle, 0, sizeof(unsigned long long) * 2, e->stream)));
-        if (t[kTLookahead] > 0) {
-            TRY(pin(sizeof(Prediction) * kMaxLookahead, "the lookahead's predictions", &q));
-            std::memset(q, 0, sizeof(Prediction) * kMaxLookahead);
-            e->look.h = static_cast<Prediction*>(q);
-            TRY(ck(cudaMemsetAsync(e->b.predicted, 0, sizeof(int) * kMaxLookahead, e->stream)));
-        }
-        e->hy.scatter = t[kTExpertCompute] == 2;
-        e->hy.promote_max = t[kTPromoteMax];
-        const int threads = t[kTCpuThreads] > 0 ? t[kTCpuThreads]
-                                                : std::min(kCpuThreadsDefault, torsion::cpu::physical_core_count());
-        e->hy.pool.reset(new torsion::cpu::ExpertPool(threads));
+        TRY(pin(sizeof(Prediction) * kMaxLookahead, "the lookahead's predictions", &q));
+        std::memset(q, 0, sizeof(Prediction) * kMaxLookahead);
+        e->look.h = static_cast<Prediction*>(q);
+        TRY(ck(cudaMemsetAsync(e->b.predicted, 0, sizeof(int) * kMaxLookahead, e->stream)));
         TRY(load_kernels(*e, codes));
     }
+    apply_tunables(*e, t);
     TRY(ck(cudaStreamSynchronize(e->stream)));
     // Last, so that it takes what is left and not what the others need.
     auto mib = [&](int tunable) { return static_cast<uint64_t>(t[tunable]) << 20; };
     TRY(load_ram_tier(e->ex, e->m, e->io, *placement, {mib(kTRamMargin), mib(kTRamAvailable), mib(kTPinLimit)}));
-    start_lookahead(*e, t[kTLookahead], kNUsed + t[kTLookaheadExtra]);
+    apply_tunables(*e, t);  // again: the lookahead depends on the RAM tier. Allocates nothing now
     info->vocab = e->m.cfg.vocab;
     info->n_layers = e->m.cfg.n_layers;
     info->d_model = kD;
@@ -1618,6 +1630,29 @@ torsion_status q_forward(torsion_engine* eng, const int32_t* tokens, int32_t n, 
     });
 }
 
+torsion_status q_set_tunables(torsion_engine* eng, const int32_t* tunables) {
+    return torsion_guard([&]() -> torsion_status {
+        if (!eng) return torsion_fail(TORSION_ERR_INVALID, "set_tunables: NULL argument");
+        Q4Engine& e = *E(eng);
+        std::array<int32_t, kTCount> t{};
+        TRY(read_tunables(tunables, &t));
+        for (int i = 0; i < kTCount; ++i) {
+            if (t[i] == e.tunables[i]) continue;
+            const bool hybrid = i == kTExpertCompute || i == kTCpuThreads || i == kTPromoteMax ||
+                                i == kTLookahead || i == kTLookaheadExtra;
+            if (i == kTLfuAge || (hybrid && e.hy.h)) continue;
+            return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: this engine cannot change %s after create",
+                                kTunables[i].name);
+        }
+        TRY(use_device(e));
+        e.ready = false;
+        TRY(finish_promotions(e.ex, true));
+        TRY(reset_experts(e));
+        apply_tunables(e, t);
+        return TORSION_OK;
+    });
+}
+
 torsion_status q_round(torsion_engine*, const torsion_round_in*, torsion_round_out*) {
     return torsion_fail(TORSION_ERR_UNSUPPORTED, "round: qwen4exp is greedy-only (has_mtp = 0)");
 }
@@ -1668,12 +1703,13 @@ torsion_status q_expert_stats(torsion_engine* eng, torsion_expert_stats* st) {
     st->file_wait_ms = e.file_wait_ms;
     st->ram_pinned_bytes = e.ex.pinned_bytes;
     st->ram_pageable_bytes = e.ex.ordinary_bytes;
-    const int32_t cap = st->n_layers;
-    st->n_layers = e.m.cfg.n_layers;
-    if (st->layer_hits && cap > 0) {
-        const int32_t n = std::min(cap, e.m.cfg.n_layers);
-        std::copy(e.layer_hits.begin(), e.layer_hits.begin() + static_cast<size_t>(n) * 3, st->layer_hits);
+    const int32_t n = std::max(0, std::min(st->n_layers, e.m.cfg.n_layers));
+    if (st->layer_hits) std::copy_n(e.layer_hits.begin(), static_cast<size_t>(n) * 3, st->layer_hits);
+    if (st->expert_uses && st->n_experts == kNExp) {
+        std::copy_n(e.ex.uses.begin(), static_cast<size_t>(n) * kNExp, st->expert_uses);
     }
+    st->n_layers = e.m.cfg.n_layers;
+    st->n_experts = kNExp;
     return TORSION_OK;
 }
 
@@ -1685,7 +1721,7 @@ const torsion_engine_desc& torsion_qwen4exp_cuda_desc() {
     static const torsion_engine_desc desc = {
         "qwen4exp",   "cuda",     kArchitectures, 1,          80,        kTunables, kTCount,
         q_vram_bytes, q_create,   q_destroy,      q_prefill,  q_forward, q_round,   q_commit,
-        q_snapshot,   q_restore,  q_drop_slot,    q_profile,  q_expert_stats,
+        q_snapshot,   q_restore,  q_drop_slot,    q_profile,  q_expert_stats, q_set_tunables,
     };
     return desc;
 }

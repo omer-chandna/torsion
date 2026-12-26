@@ -9,7 +9,8 @@
 //   - within a tolerance against libm, for the approximate functions themselves and for the ops built on a
 //     reduction (the grouped RMSNorm, the GDN delta rule and gated norm, attention prep and attention); each line
 //     prints the largest error found.
-// The kernels that do the work of others (the grouped experts, qwen4exp_fused.cuh) are compared with those, bitwise.
+// The kernels that do the work of others (the grouped experts, qwen4exp_fused.cuh, and k_router_post and k_hand_finish
+// in qwen4exp_hybrid.cuh) are compared with those, bitwise.
 // Exit code 1 on any failure. Build with --use_fast_math (the header refuses otherwise) and run from the repository
 // root: see CONTRIBUTING.md ("Kernel bit-equality checks").
 #include "qwen4exp_fused.cuh"
@@ -798,7 +799,7 @@ static void check_expert_group(const char* name, std::mt19937& rng) {
     CK(cudaFree(dpool));
 }
 
-// ---- The fused kernels (qwen4exp_fused.cuh) against the kernels they replace, bitwise.
+// ---- The fused kernels (qwen4exp_fused.cuh, qwen4exp_hybrid.cuh) against the kernels they replace, bitwise.
 
 // Device buffers of one check, freed together.
 struct Pool {

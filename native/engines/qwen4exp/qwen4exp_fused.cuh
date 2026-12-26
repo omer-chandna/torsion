@@ -1,6 +1,7 @@
 #pragma once
 
-// Kernels that do the work of several launches at once, for passes of one column (decode). A launch costs the GPU 2 to
+// Kernels that do the work of several launches at once, for passes of one column (decode). Two more, k_router_post and
+// k_hand_finish, are in qwen4exp_hybrid.cuh, because they also exchange data with the host. A launch costs the GPU 2 to
 // 5 us beside its work and the host about 6 us, and a layer had more than 30 of them.
 //
 // Each computes what the kernels named at it compute, bit for bit (native/tools/qwen4exp_check compares them): the

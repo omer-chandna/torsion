@@ -350,27 +350,36 @@ void stage_ram(ExpertManager& ex, size_t key, uint64_t bytes, int fi) {
     std::memcpy(ex.h_fstage[fi], ex.ram.find(key), bytes);
 }
 
-// Fills the first slots of an empty cache with the experts whose tier is VRAM, as far as they fit.
+// Fills the first slots of an empty cache with the experts whose tier is VRAM, as far as they fit. If it fails, the
+// slots filled so far hold what they say: their copies have ended.
 ak_status preload_slots(ExpertManager& ex, const Model& m, const torsion_host_io& io, cudaStream_t copy_stream) {
     int next_slot = 0;
-    for (int l = 0; l < m.cfg.n_layers && next_slot < ex.n_slots; ++l) {
-        const Layer& L = m.layers[l];
-        const uint64_t eb = layer_expert_bytes(L);
-        for (int x = 0; x < kNExp && next_slot < ex.n_slots; ++x) {
-            if (ex.home_tier[ExpertManager::key(l, x)] != TORSION_TIER_VRAM) continue;
-            const int fi = ex.fstage_next;
-            ex.fstage_next = (ex.fstage_next + 1) % kFileStage;
-            TRY(ck(cudaEventSynchronize(ex.ev_fstage_done[fi])));
-            TRY(read_expert(io, L, x, ex.h_fstage[fi]));
-            uint8_t* dst = ex.vram_blob + static_cast<uint64_t>(next_slot) * ex.slot_stride;
-            TRY(ck(cudaMemcpyAsync(dst, ex.h_fstage[fi], eb, cudaMemcpyHostToDevice, copy_stream)));
-            TRY(ck(cudaEventRecord(ex.ev_fstage_done[fi], copy_stream)));
-            ex.fill_slot(next_slot, l, x);
-            ex.freq[ExpertManager::key(l, x)] = 1;
-            ++next_slot;
+    auto fill = [&]() -> ak_status {
+        for (int l = 0; l < m.cfg.n_layers && next_slot < ex.n_slots; ++l) {
+            const Layer& L = m.layers[l];
+            const uint64_t eb = layer_expert_bytes(L);
+            for (int x = 0; x < kNExp && next_slot < ex.n_slots; ++x) {
+                if (ex.home_tier[ExpertManager::key(l, x)] != TORSION_TIER_VRAM) continue;
+                const int fi = ex.fstage_next;
+                ex.fstage_next = (ex.fstage_next + 1) % kFileStage;
+                TRY(ck(cudaEventSynchronize(ex.ev_fstage_done[fi])));
+                TRY(read_expert(io, L, x, ex.h_fstage[fi]));
+                uint8_t* dst = ex.vram_blob + static_cast<uint64_t>(next_slot) * ex.slot_stride;
+                TRY(ck(cudaMemcpyAsync(dst, ex.h_fstage[fi], eb, cudaMemcpyHostToDevice, copy_stream)));
+                TRY(ck(cudaEventRecord(ex.ev_fstage_done[fi], copy_stream)));
+                ex.fill_slot(next_slot, l, x);
+                ex.freq[ExpertManager::key(l, x)] = 1;
+                ++next_slot;
+            }
         }
+        return AK_OK;
+    };
+    const ak_status st = fill();
+    const cudaError_t copied = cudaStreamSynchronize(copy_stream);
+    if (copied != cudaSuccess) {
+        for (int sl = 0; sl < next_slot; ++sl) ex.empty_slot(sl);
     }
-    return ck(cudaStreamSynchronize(copy_stream));
+    return st != AK_OK ? st : ck(copied);
 }
 
 // Initializes the VRAM slot cache (or full VRAM preload) and the staging ring. The RAM tier is left to load_ram_tier:

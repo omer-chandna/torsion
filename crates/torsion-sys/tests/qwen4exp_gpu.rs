@@ -31,7 +31,9 @@ use sha2::{Digest, Sha256};
 #[cfg(feature = "cuda")]
 use torsion_sys::engine::{Engine, EngineDesc, EngineError, NativeEngine, Status};
 #[cfg(feature = "cuda")]
-use torsion_sys::io::{Completion, HostIo, Placement, Request, ShardIo, TIER_FILE, TIER_RAM};
+use torsion_sys::io::{
+    Completion, HostIo, Placement, Request, ShardIo, TIER_FILE, TIER_RAM, TIER_VRAM,
+};
 #[cfg(feature = "cuda")]
 use torsion_sys::plugin::CudaPlugin;
 
@@ -2000,8 +2002,8 @@ fn qwen4exp_set_tunables_forgets_what_ran_before() {
     assert_eq!(traffic(&mut eng, "implement"), first);
 }
 
-/// If the RAM tier cannot be read again, `set_tunables` fails with no read left under way and none counted,
-/// and the engine still computes the same.
+/// If the experts of the RAM or the VRAM tier cannot be read again, `set_tunables` fails with no read left
+/// under way and none counted, and the engine still computes the same.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
@@ -2012,7 +2014,10 @@ fn qwen4exp_failed_set_tunables_leaves_nothing_under_way() {
         .into_iter()
         .find(|t| t.name == "implement")
         .expect("implement");
-    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    for layer in pl.expert_tier.chunks_mut(256) {
+        layer[..5].fill(TIER_VRAM);
+    }
     let io = FailingIo::open(&pl.files);
     let set = tunables(&desc, &[("promote_max", 0), ("lookahead", 0)]);
     let mut eng = desc
@@ -2029,6 +2034,12 @@ fn qwen4exp_failed_set_tunables_leaves_nothing_under_way() {
     let e = eng.forward(&[1], 1).expect_err("no sequence is left");
     assert_eq!(e.status, Status::Invalid, "{e}");
     assert!(decode_trace(&mut eng, &task) == want, "after the failure");
+    // Some experts are in VRAM again, the next one cannot be read.
+    io.arm(150);
+    let e = eng.set_tunables(&set).expect_err("a read fails");
+    io.disarm();
+    assert_eq!(e.status, Status::Io, "{e}");
+    assert!(decode_trace(&mut eng, &task) == want, "after a failed read");
     eng.set_tunables(&set).expect("nothing fails this time");
     assert!(decode_trace(&mut eng, &task) == want, "after a reset");
 }

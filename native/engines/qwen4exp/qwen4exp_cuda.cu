@@ -97,7 +97,8 @@ enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads
 
 // pf_cols 1 runs a prefill one column per pass, as token-by-token forward does (tests compare the two bitwise).
 // pin_limit_mib is a test hook: the RAM tier behaves as if the driver refused pinned memory past that many MiB
-// (0 = no limit), so that a refusal can be tested on any machine.
+// (0 = no limit), so that a refusal can be tested on any machine. What is called a test hook here can be set like the
+// others (`torsion bench --set`), but is no stable interface: it may change or go at any time.
 // ram_margin_mib is the RAM the RAM tier leaves available when it is allocated, whatever the placement allows. The host
 // sets it to the margin it planned with. ram_available_mib is a test hook: that many MiB were available before the RAM
 // tier was allocated (0 = ask the system). refuse_vram is one too: after the n-th VRAM allocation of create (1 the

@@ -93,6 +93,9 @@ struct State {
     /// The next so many direct reads are refused, as some file systems do.
     #[cfg(test)]
     refuse_direct: usize,
+    /// The backend gets so many requests more, the others wait. `None`: no limit.
+    #[cfg(test)]
+    start_at_most: Option<usize>,
 }
 
 impl State {
@@ -101,7 +104,15 @@ impl State {
         if self.cancelling > 0 {
             return None;
         }
+        #[cfg(test)]
+        if self.start_at_most == Some(0) {
+            return None;
+        }
         let r = self.waiting.pop_front()?;
+        #[cfg(test)]
+        if let Some(n) = &mut self.start_at_most {
+            *n -= 1;
+        }
         self.running += 1;
         Some(r)
     }

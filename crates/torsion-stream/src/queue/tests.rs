@@ -419,40 +419,43 @@ fn drop_waits_for_the_reads_in_flight() {
     }
 }
 
+/// The backend is given `STARTED` of the requests and no more, so the rest are still waiting when `cancel`
+/// comes, however fast the drive is. Those given to it may end either way.
 #[test]
 fn cancel_ends_every_request_once() {
+    const STARTED: usize = 20;
     let dir = tempfile::tempdir().unwrap();
     let (path, data) = file(dir.path(), "f.bin", 8 << 20);
     for (name, start) in STARTS {
         let q = start(std::slice::from_ref(&path), 8).unwrap();
+        q.shared.lock().start_at_most = Some(STARTED);
         let dsts: Vec<_> = (0..100).map(|_| Dst::new(PIECE + 4321)).collect();
         for (i, dst) in dsts.iter().enumerate() {
             submit(&q, dst.request(0, i * 4567, i as u64));
         }
         let mut out = Vec::new();
-        q.poll(&mut out, 1, LONG);
+        assert_eq!(q.poll(&mut out, 1, LONG), 1, "{name}");
         q.cancel();
         assert_quiet(&dsts, name);
         // All of them have ended: none is waited for.
         q.poll(&mut out, usize::MAX, Duration::ZERO);
         assert_eq!(q.poll(&mut Vec::new(), 1, LONG), 0, "{name}");
         let mut seen = vec![false; dsts.len()];
-        let mut cancelled = 0;
         for c in out {
             let i = c.tag as usize;
             assert!(!std::mem::replace(&mut seen[i], true), "{name}: {i} twice");
             match c.result {
-                Ok(()) => dsts[i].check(&data[i * 4567..][..PIECE + 4321], name),
-                Err(e) => {
-                    assert_eq!(e.kind(), io::ErrorKind::Interrupted, "{name}: {e}");
-                    cancelled += 1;
+                Ok(()) => {
+                    assert!(i < STARTED, "{name}: {i} was never started");
+                    dsts[i].check(&data[i * 4567..][..PIECE + 4321], name);
                 }
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::Interrupted, "{name}: {e}"),
             }
         }
         assert!(seen.iter().all(|s| *s), "{name}: one never ended");
-        assert!(cancelled > 0, "{name}: nothing was left to cancel");
 
         // The queue goes on.
+        q.shared.lock().start_at_most = None;
         submit(&q, dsts[0].request(0, 99, 7));
         assert!(collect(&q, 1)[&7].is_ok(), "{name}");
         dsts[0].check(&data[99..][..PIECE + 4321], name);

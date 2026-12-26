@@ -270,20 +270,25 @@ fn a_result_that_cannot_be_right_is_ignored() {
     assert!(get(dir.path(), &key()).is_err());
 }
 
-/// A sweep that is stopped writes nothing, and a write that is stopped leaves the old file: only a rename
-/// puts a new one there.
+/// Saving never writes into the old result: a finished new file takes its name. So a write that is
+/// interrupted leaves the old one whole. A second name of the old file shows what became of it.
 #[test]
-fn an_interrupted_write_leaves_the_old_result() {
+fn a_new_result_replaces_the_old_one_whole() {
     let dir = tempfile::tempdir().unwrap();
     let path = save(dir.path(), &tuned()).unwrap();
-    // What a write that never got to its rename leaves behind.
-    std::fs::write(path.with_extension("json.tmp"), b"{\"key\":").unwrap();
-    std::fs::write(path.with_extension("tmp"), b"{\"key\":").unwrap();
-    assert_eq!(get(dir.path(), &key()), Ok(Some(tuned())));
+    let before = std::fs::read(&path).unwrap();
+    let elsewhere = tempfile::tempdir_in(dir.path()).unwrap();
+    let old = elsewhere.path().join("old");
+    std::fs::hard_link(&path, &old).unwrap();
     let mut better = tuned();
     better.decode_tok_s = 50.0;
-    save(dir.path(), &better).unwrap();
+    assert_eq!(save(dir.path(), &better).unwrap(), path);
     assert_eq!(get(dir.path(), &key()), Ok(Some(better)));
+    assert_eq!(std::fs::read(&old).unwrap(), before);
+    // The file it was written to first is gone.
+    let files = std::fs::read_dir(dir.path()).unwrap();
+    let files = files.filter(|f| f.as_ref().unwrap().path().is_file());
+    assert_eq!(files.count(), 1);
 }
 
 fn model(dir: &Path, name: &str, tensor: &str, change: Option<usize>) -> PathBuf {

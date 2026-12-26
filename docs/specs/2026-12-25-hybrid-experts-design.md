@@ -74,14 +74,16 @@ B. Prompt reading keeps M3's streaming path.
 **Grouped expert kernels.** One launch each for gate + up, activation and down over all of a layer's (expert, column)
 pairs through the pointer table, replacing six launches per expert.
 
-**VRAM cache in decode.** A miss is computed on the CPU at once. It may also be copied to VRAM in the background for later
-tokens while the per-token copy budget lasts (`promote_max`, default 64, spread evenly over the layers). Of a layer's
-misses those of the file tier come first, then the most used. A file-tier expert is copied if its aged frequency beats
-the victim's, a RAM-tier expert only if it beats it by more than 4 uses. Measured on the reference machine (RTX 4060 on
-PCIe 3.0 x4): the kernels beside a copy lose about 0.35 ms, the CPU computes a RAM-tier expert in 0.04 ms, and a file read
-takes 0.9 ms. So a copy nearly always pays for the file tier, and for the RAM tier only if the expert stays in use. With
-the plain "beats the victim's" rule the refactor prompt took 63.5 ms per token in the second half of 128 tokens, with
-this one 34.5 (budget 16). Budget 64 gave 27.3 tok/s in `torsion bench` against 25.2 with 16.
+**VRAM cache in decode.** A miss is computed on the CPU at once. It may also be copied to VRAM in the background for
+later tokens while the per-token copy budget lasts (`promote_max`, default 64, spread evenly over the layers). Of a
+layer's misses those in no other memory come first, then the most used. An expert in RAM, also one just read into it, is
+copied only if its aged frequency beats the victim's by more than 4 uses; one that found no place in RAM (see "File
+tier") if it beats it at all. Measured on the reference machine (RTX 4060 on PCIe 3.0 x4): the kernels beside a copy
+lose about 0.35 ms, the CPU computes a RAM-tier expert in 0.04 ms, and a file read takes 0.9 ms. So a copy nearly always
+pays for an expert that would be read again, and for one in RAM only if it stays in use. (A margin of 2 instead of 4 was
+as fast on average once read experts stayed in RAM.) Before they did, with the plain "beats the victim's" rule the
+refactor prompt took 63.5 ms per token in the second half of 128 tokens, with this one 34.5 (budget 16). Budget 64 gave
+27.3 tok/s in `torsion bench` against 25.2 with 16.
 
 The compute stream never waits on the copy stream: a slot counts as a hit only once the host has seen its copy finish,
 and a slot may be overwritten when the current layer does not use it (the layer's flag proves every earlier layer has
@@ -106,11 +108,58 @@ it would not leave 512 MiB that the process can still get: the CUDA driver crash
 That bounds what the engine takes while it loads; if other programs need more RAM later, Windows may page ordinary
 memory out, which costs time and no correctness. Ordinary memory is not locked.
 
-**File tier (M4).** Asynchronous direct reads. Reads for a layer's file-tier experts start when they are predicted, one or
-two layers ahead; a miss that was not predicted is read at once and computed on the CPU. The predictor applies the
-routers of layers L+1 and L+2 to layer L's MoE input, plus the experts the previous token used. A per-layer fitted
-correction is evaluated and kept only if it raises the measured hit rate. Read experts stay in a RAM cache that replaces
-the least used. The n-gram rows of a token are read while the layers before their use run.
+**File tier (M4).** An expert that is neither in VRAM nor in RAM is read from the files into the RAM tier and computed
+from there. The RAM tier is a cache: its memory is cut into places of an expert's size when it is loaded, and in a
+decode pass an expert read from the files replaces the least used one of its size (lowest aged count, then least
+recently used). A place is reused only when nothing reads or writes it: no read under way into it, no background copy to
+VRAM from it, no use by the layer being served. The new expert counts as resident once all of it is there; a read that
+fails or is cancelled leaves the place empty. Prompt passes use the tier and do not change it.
+
+All experts a layer lacks are asked for at once through the host's read queue, before the CPU starts on those it has,
+and are computed as they arrive. One that cannot be read that way is read again directly, and only if that fails too
+does the call fail. The n-gram rows of a token are read while the layers before their use run.
+
+**Lookahead.** In a pass of one column every layer L also predicts the experts of the next `lookahead` layers (0 to 2,
+default 1), and the host reads the first `8 + lookahead_extra` of each (default 8) that are only in the files, at most 4
+at a time and never while layer L itself waits for a read. One kernel makes the prediction while the GPU waits for the
+CPU: the four residual streams as they are before layer L's MoE, normalized with the target layer's `hc_ffn_norm` gains
+and averaged, through the target layer's router. A prediction never changes what is computed. An engine that has every
+expert in RAM, or no RAM tier to read into, predicts nothing.
+
+Measured on `UD-Q6_K` before it was built (six prompts, 127 tokens each, 16 GB RAM tier, 2.8 GB VRAM cache): the share of
+a layer's 8 experts among the first 8 / 12 / 16 predicted, and the share of the experts missing from VRAM and RAM.
+
+| predictor | all experts | experts only in the files |
+|---|---|---|
+| L+1, its router on layer L's MoE input | 60 / 71 / 77 % | 31 / 43 / 49 % |
+| L+1, streams normalized and averaged (built) | 67 / 78 / 84 % | 41 / 54 / 61 % |
+| L+1, its whole `hc_ffn` mix | 76 / 87 / 91 % | 49 / 64 / 70 % |
+| L+1, whole mix and a fitted rank 16 correction | 81 / 92 / 95 % | 53 / 68 / 74 % |
+| L+2, its router on layer L's MoE input | 49 / 59 / 65 % | 22 / 29 / 34 % |
+| L+2, streams normalized and averaged (built) | 61 / 72 / 77 % | 33 / 42 % / - |
+| L+2, its whole `hc_ffn` mix | 62 / 73 / 79 % | 34 / 44 / 50 % |
+| L+2, whole mix and a fitted rank 16 correction | 74 / 85 / 89 % | 39 / 52 / 57 % |
+
+- The whole mix takes five launches per layer and distance instead of one and was no faster in decode.
+- The previous token's experts add nothing: the RAM tier has kept them.
+- The fitted correction finds 4 to 9 points more at equal reads. It is not built: its weights must be fitted per model
+  file and stored, which needs the tuner, and all that prediction can still save is small (below).
+
+What each step brought, decode in ms per token, tokens 1 to 64 / 65 to 128, mean of three prompts and three interleaved
+runs (RTX 4060, 32 GB RAM, NVMe):
+
+| step | `UD-Q6_K` | `UD-Q4_K_M` |
+|---|---|---|
+| before | 53.9 / 37.1 | 33.1 / 24.7 |
+| read experts stay in RAM | 39.0 / 28.8 | 29.3 / 24.6 |
+| a layer's reads all at once | 32.5 / 26.8 | 26.8 / 23.8 |
+| lookahead 1, 8 experts | 31.8 / 26.6 | 26.3 / 23.6 |
+| lookahead 2, 8 experts | 31.8 / 26.8 | 26.2 / 23.6 |
+
+Prediction gains little because the first two steps leave little to hide: 4.5 / 2.0 ms per token of waiting on `UD-Q6_K`,
+of which it hides 1.3 / 0.7 ms and costs about half of that again. A read takes 0.7 ms (0.45 ms more for each other one
+beside it), about as long as a layer, so a prediction one layer ahead is often still being read when it is needed; two
+layers ahead more are in time, but more are wrong, and every expert read in vain costs about 0.08 ms.
 
 **Tuner** (`torsion-tune`). `torsion tune` measures decode over compute location, CPU threads, the copy budget and the
 lookahead width, records which experts are used, checks that logits are bitwise unchanged, and stores the result per

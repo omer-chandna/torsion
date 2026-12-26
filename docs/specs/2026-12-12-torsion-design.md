@@ -317,6 +317,11 @@ layer's experts as 3-D tensors (`ffn_gate_exps`, `ffn_up_exps`, `ffn_down_exps`)
 contiguous slices; reads are expanded to 4 KiB alignment. No repacking in v1 (my call; a repacked expert-contiguous
 cache file is a later tunable if measurements show three reads per expert cost too much).
 
+**As built and measured** (`docs/specs/2026-12-25-hybrid-experts-design.md`, "File tier" and "Lookahead"): what helps most
+is keeping read experts in a RAM cache and reading all experts a layer lacks at once; prediction adds 1 to 2 % on the
+reference machine. By default it looks one layer ahead and reads the top 8; the previous token's experts are left out,
+because the cache still has them, and the fitted correction is not built. The paragraphs below are the original plan.
+
 **Lookahead predictor (training-free).** At MoE layer L, once the layer's input hidden state h_L is known, the
 predictor applies the routers of layers L+1 and L+2 (with their pre-norms) to h_L and takes their top-k. Rationale:
 the residual stream changes slowly between adjacent layers, so a later layer's router applied to an earlier hidden

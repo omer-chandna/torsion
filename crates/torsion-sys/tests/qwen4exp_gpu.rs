@@ -14,11 +14,13 @@ use std::process::{Command, Stdio};
 #[cfg(all(windows, feature = "cuda"))]
 use std::io::Read;
 #[cfg(feature = "cuda")]
+use std::io::{BufRead, BufReader};
+#[cfg(feature = "cuda")]
 use std::path::PathBuf;
 #[cfg(all(windows, feature = "cuda"))]
 use std::process::ExitStatus;
 #[cfg(feature = "cuda")]
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "cuda")]
 use std::sync::{Arc, Mutex, MutexGuard};
 #[cfg(all(windows, feature = "cuda"))]
@@ -1786,17 +1788,24 @@ fn qwen4exp_expert_compute_does_not_change_bits() {
 
 #[cfg(feature = "cuda")]
 const TAKE_VRAM: &str = "TORSION_TEST_TAKE_VRAM_MIB";
+/// What the other program prints each time it has taken memory.
+#[cfg(feature = "cuda")]
+const TOOK_VRAM: &str = "took VRAM";
 
 /// Another program that takes and returns video memory again and again. On Windows the driver then locks
 /// every launch out until the GPU has done all it was given, and that includes waits for experts from the
 /// thread that is launching. If much is taken, the GPU also stops for longer than a wait may last, in the
 /// middle of one. Decoding must get over both, and compute the same.
+///
+/// How long a decode takes depends on the machine, so it is repeated until the other program has had its
+/// turn often enough.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
 fn qwen4exp_decodes_while_another_program_takes_vram() {
     const STEPS: usize = 400;
-    const ROUNDS: usize = 2;
+    const TIMES: usize = 5;
+    const LIMIT: Duration = Duration::from_secs(120);
     let _g = gpu();
     let desc = qwen4exp();
     let rf = load_reference_file();
@@ -1830,23 +1839,35 @@ fn qwen4exp_decodes_while_another_program_takes_vram() {
             .stdout(Stdio::piped())
             .spawn()
             .expect("run the child");
+        let times = Arc::new(AtomicUsize::new(0));
+        let seen = times.clone();
+        let out = BufReader::new(other.stdout.take().unwrap());
+        let reader = std::thread::spawn(move || {
+            for line in out.lines().map_while(Result::ok) {
+                seen.fetch_add(usize::from(line.contains(TOOK_VRAM)), Ordering::Relaxed);
+            }
+        });
         let mut longest = Duration::ZERO;
-        for round in 0..ROUNDS {
+        let mut rounds = 0;
+        let t0 = Instant::now();
+        while rounds == 0 || (times.load(Ordering::Relaxed) < TIMES && t0.elapsed() < LIMIT) {
             let (got, l) = decode(&mut eng);
-            assert!(want == got, "{mib} MiB, round {round}: the tokens differ");
+            assert!(want == got, "{mib} MiB, round {rounds}: the tokens differ");
             longest = longest.max(l);
+            rounds += 1;
         }
+        let times = times.load(Ordering::Relaxed);
         drop(other.stdin.take());
-        let out = other.wait_with_output().expect("wait for the child");
-        let text = String::from_utf8_lossy(&out.stdout);
-        let times: usize = text
-            .lines()
-            .find_map(|l| l.split_once("took VRAM ")?.1.parse().ok())
-            .unwrap_or_else(|| panic!("{}: {text}", out.status));
-        eprintln!("{mib} MiB taken {times} times; longest step {longest:?}, alone {alone:?}");
+        let status = other.wait().expect("wait for the child");
+        reader.join().unwrap();
+        assert!(status.success(), "the other program: {status}");
+        eprintln!(
+            "{mib} MiB taken {times} times in {rounds} rounds; longest step {longest:?}, alone {alone:?}"
+        );
         assert!(
-            times >= 5 || !cfg!(windows),
-            "the other program took VRAM {times} times"
+            times >= TIMES || !cfg!(windows),
+            "the other program took VRAM {times} times in {:?}",
+            t0.elapsed()
         );
     }
 }
@@ -1868,7 +1889,6 @@ fn vram_taking_child() {
         seen.store(true, Ordering::Relaxed);
     });
     let ok = |status: c_int| assert_eq!(status, 0, "CUDA error");
-    let mut times = 0;
     // SAFETY: the signatures are those of the driver API (cuda.h), `cuInit` and a context come first, and
     // only memory that was allocated is set and freed.
     unsafe {
@@ -1900,14 +1920,13 @@ fn vram_taking_child() {
             if alloc(&mut at, bytes) == 0 {
                 ok(set(at, 1, bytes));
                 ok(sync());
+                println!("{TOOK_VRAM}");
                 std::thread::sleep(Duration::from_millis(300));
                 ok(free(at));
-                times += 1;
             }
             std::thread::sleep(Duration::from_millis(1500));
         }
     }
-    println!("\ntook VRAM {times}");
 }
 
 /// A live engine computes the same bits with every setting `torsion tune` may choose, and takes each

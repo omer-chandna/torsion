@@ -358,6 +358,8 @@ struct QueueFaults {
     refuse_parts: bool,
     /// From the next request for a part of an expert on, no completion comes for so long.
     delay_expert: Option<Duration>,
+    /// The poll after so many others fails, once.
+    fail_poll_after: Option<usize>,
     experts: usize,
     accepted: usize,
     reported: usize,
@@ -414,6 +416,11 @@ impl FailingIo {
     /// The next request for a part of an expert, and all completions from then on, come `delay` late.
     fn delay_experts(&self, delay: Duration) {
         self.queue.lock().unwrap().delay_expert = Some(delay);
+    }
+
+    /// The queue's `nth` poll from now on fails, and no other.
+    fn fail_poll(&self, nth: usize) {
+        self.queue.lock().unwrap().fail_poll_after = Some(nth - 1);
     }
 
     /// Requests for parts of an expert since `fail_experts` or `refuse_parts`.
@@ -480,7 +487,14 @@ impl HostIo for FailingIo {
     }
 
     fn poll(&self, out: &mut Vec<Completion>, max: usize, wait: Duration) -> usize {
-        let quiet = self.queue.lock().unwrap().quiet_until;
+        let (quiet, fail) = {
+            let mut q = self.queue.lock().unwrap();
+            let fail = q.fail_poll_after == Some(0);
+            q.fail_poll_after = q.fail_poll_after.and_then(|n| n.checked_sub(1));
+            (q.quiet_until, fail)
+        };
+        // The one way for a poll to fail: the engine gets TORSION_ERR_IO.
+        assert!(!fail, "injected poll failure");
         if let Some(left) = quiet.and_then(|t| t.checked_duration_since(Instant::now())) {
             std::thread::sleep(wait.min(left));
             return 0;
@@ -1748,6 +1762,39 @@ fn qwen4exp_set_tunables_forgets_what_ran_before() {
     let e = eng.forward(&[1], 1).expect_err("no sequence is left");
     assert_eq!(e.status, Status::Invalid, "{e}");
     assert_eq!(traffic(&mut eng, "implement"), first);
+}
+
+/// If the RAM tier cannot be read again, `set_tunables` fails with no read left under way and none counted,
+/// and the engine still computes the same.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_failed_set_tunables_leaves_nothing_under_way() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let task = load_reference()
+        .into_iter()
+        .find(|t| t.name == "implement")
+        .expect("implement");
+    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let io = FailingIo::open(&pl.files);
+    let set = tunables(&desc, &[("promote_max", 0), ("lookahead", 0)]);
+    let mut eng = desc
+        .create_with(&pl.files[0], MAX_SEQ, &set, Some(&pl), Some(io.clone()))
+        .expect("create");
+    let want = decode_trace(&mut eng, &task);
+    let before = eng.expert_stats().unwrap().bytes_in;
+    // By the third poll some reads have ended, and others have not.
+    io.fail_poll(3);
+    let e = eng.set_tunables(&set).expect_err("a poll fails");
+    assert_eq!(e.status, Status::Io, "{e}");
+    assert_eq!(io.outstanding(), 0);
+    assert_eq!(eng.expert_stats().unwrap().bytes_in, before);
+    let e = eng.forward(&[1], 1).expect_err("no sequence is left");
+    assert_eq!(e.status, Status::Invalid, "{e}");
+    assert!(decode_trace(&mut eng, &task) == want, "after the failure");
+    eng.set_tunables(&set).expect("nothing fails this time");
+    assert!(decode_trace(&mut eng, &task) == want, "after a reset");
 }
 
 /// A pass counts an expert once, whether one column chose it or many did, and wide passes count like

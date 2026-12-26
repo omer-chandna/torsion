@@ -174,7 +174,8 @@ ak_status take_reads(Q4Engine& e, int wait_ms) {
 }
 
 // Puts the experts where they were when the engine was created, and forgets how often they were used. Between calls,
-// once every background copy has ended.
+// once every background copy has ended. If it fails, no read is under way, and an expert that could not be read is in no
+// memory: a layer that needs it reads it.
 ak_status reset_experts(Q4Engine& e) {
     ExpertManager& ex = e.ex;
     if (ex.full_preload) return AK_OK;
@@ -188,14 +189,24 @@ ak_status reset_experts(Q4Engine& e) {
     const int places = static_cast<int>(ex.ram_home.size());
     const uint64_t read = e.bytes_in[TORSION_TIER_FILE];  // the statistics count what passes read
     auto away = [&](int p) { return ex.ram.places[p].key != ex.ram_home[p]; };
-    auto home = [&](int p) { return std::pair(static_cast<int>(ex.ram_home[p] / kNExp), static_cast<int>(ex.ram_home[p] % kNExp)); };
+    auto home = [&](int p) {
+        const size_t key = ex.ram_home[p];
+        return std::pair(static_cast<int>(key / kNExp), static_cast<int>(key % kNExp));
+    };
     for (int p = 0; p < places; ++p) {
         if (away(p)) ex.ram.empty(p);
     }
     for (int p = 0; p < places; ++p) {
         if (away(p)) (void)submit_expert(e, home(p).first, home(p).second, p);
     }
-    while (e.reads.under_way()) TRY(take_reads(e, 100));
+    ak_status st = AK_OK;
+    while (e.reads.under_way() && st == AK_OK) st = take_reads(e, 100);
+    e.bytes_in[TORSION_TIER_FILE] = read;
+    if (st != AK_OK) {
+        e.reads.cancel();
+        ex.ram.drop_reads();
+        return st;
+    }
     for (int p = 0; p < places; ++p) {
         if (away(p)) {  // the queue could not read it
             const auto [layer, x] = home(p);
@@ -203,7 +214,6 @@ ak_status reset_experts(Q4Engine& e) {
         }
         ex.ram.fill(p, ex.ram_home[p], 0);
     }
-    e.bytes_in[TORSION_TIER_FILE] = read;
     return AK_OK;
 }
 

@@ -448,7 +448,8 @@ pub trait Engine {
     /// Makes of this engine what `create` would have made with these tunables (one value per tunable, or
     /// none for the defaults), without loading the model again: it holds no sequence and its expert
     /// caches are as they were after `create`. `Status::Unsupported`, with nothing changed, if only
-    /// `create` can set one of those that differ.
+    /// `create` can set one of those that differ. After any other error it holds no sequence, runs with the
+    /// old tunables or the new ones, and may lack experts in its caches: slower, but not wrong.
     fn set_tunables(&mut self, _values: &[i32]) -> Result<(), EngineError> {
         Err(EngineError::host(
             Status::Unsupported,

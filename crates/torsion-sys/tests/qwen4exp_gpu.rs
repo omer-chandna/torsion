@@ -1441,7 +1441,7 @@ fn qwen4exp_failed_predicted_reads_are_harmless() {
     }
     io.fail_experts(0..0);
 
-    // An n-gram row fails while predicted reads are under way.
+    // Decodes until predicted reads are left under way after a step. Returns the next position.
     let decode_until = |eng: &mut NativeEngine, stop: &dyn Fn() -> bool| {
         eng.prefill(&task.prompt_tokens, 0, &[], false)
             .expect("prefill");
@@ -1453,6 +1453,11 @@ fn qwen4exp_failed_predicted_reads_are_harmless() {
         }
         panic!("no read was left under way after a step");
     };
+    // A prompt is read while predicted reads are under way: a wide pass, which uses the RAM tier too.
+    decode_until(&mut eng, &|| io.outstanding() > 0);
+    assert_eq!(prefill_sha(&mut eng, &task.prompt_tokens), pinned);
+
+    // An n-gram row fails while predicted reads are under way.
     let pos = decode_until(&mut eng, &|| io.outstanding() > 0);
     eprintln!("{} reads left under way", io.outstanding());
     io.arm_queue(Some(1), Duration::ZERO);

@@ -31,6 +31,8 @@ enum Command {
     Serve(commands::serve::Args),
     /// Measure decode speed on a model.
     Bench(commands::bench::Args),
+    /// Find the fastest settings for a model on this machine, and keep them for serve and bench.
+    Tune(commands::tune::Args),
     /// Connect a coding agent to torsion serve, e.g. `torsion connect opencode`.
     Connect(commands::connect::Args),
     /// Show tokens generated locally and sent to frontier models, e.g. `torsion usage --since 7d`.
@@ -62,6 +64,7 @@ fn main() {
         Command::Config(a) => commands::config::run(a),
         Command::Serve(a) => commands::serve::run(a),
         Command::Bench(a) => commands::bench::run(a),
+        Command::Tune(a) => commands::tune::run(a),
         Command::Connect(a) => commands::connect::run(a),
         Command::Usage(a) => commands::usage::run(a),
     };

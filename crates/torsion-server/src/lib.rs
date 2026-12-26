@@ -53,6 +53,7 @@ pub mod placement;
 mod proxy;
 mod render;
 mod responses;
+pub mod settings;
 mod usage;
 
 pub use app::{AppState, bind, is_loopback_host, router, serve, serve_listener, serve_until};

@@ -4,6 +4,7 @@
 //! template and the prefix cache. Requests reach it through a queue and run one at a time. The
 //! thread waits on the queue with the idle timeout, so unloading can never overlap a request.
 
+use std::cell::OnceCell;
 use std::fmt;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -23,7 +24,8 @@ use torsion_tokenizer::{ChatTemplate, Tokenizer};
 
 use crate::openai::{ApiError, ChatRequest, Completion, new_id, now};
 use crate::parse::{Delta, OutputParser, extract_tool_calls, split_cut_off_call};
-use crate::placement::{self, PlaceError};
+use crate::placement::{self, PlaceError, PlaceRequest};
+use crate::settings::settings;
 use crate::usage::{Record, Served, UsageLog};
 
 // --------------------------------------------------------------------------------- public types
@@ -97,6 +99,8 @@ pub struct ServerConfig {
     /// RAM kept free of model data (`memory.ram_safety_gb`). An explicit `ram_budget` is planned
     /// without it, but the engine takes no more than leaves this much free.
     pub ram_safety: u64,
+    /// Where `torsion tune` keeps its results. `None` = engines run with their default settings.
+    pub tune_dir: Option<PathBuf>,
     /// The engine is dropped after this long without a request.
     pub idle_unload: Duration,
     /// A streaming Messages response sends a `ping` event when nothing else was sent for this long.
@@ -126,6 +130,7 @@ impl Default for ServerConfig {
             kv: KvMode::Fp16,
             ram_budget: None,
             ram_safety: torsion_plan::RAM_SAFETY_BYTES,
+            tune_dir: None,
             idle_unload: Duration::from_secs(3600),
             ping_every: Duration::from_secs(10),
             models_timeout: Duration::from_secs(5),
@@ -257,11 +262,7 @@ pub(crate) fn spawn(
     let (tx, rx) = channel();
     let worker = Worker {
         rx,
-        ctx: cfg.ctx,
-        kv: cfg.kv,
-        ram_budget: cfg.ram_budget,
-        ram_safety: cfg.ram_safety,
-        idle: cfg.idle_unload,
+        cfg: cfg.clone(),
         source,
         hook,
         stopping,
@@ -298,11 +299,7 @@ struct Loaded {
 
 struct Worker {
     rx: Receiver<Job>,
-    ctx: usize,
-    kv: KvMode,
-    ram_budget: Option<u64>,
-    ram_safety: u64,
-    idle: Duration,
+    cfg: ServerConfig,
     source: Arc<dyn ModelSource>,
     hook: Hook,
     stopping: Arc<AtomicBool>,
@@ -336,7 +333,7 @@ impl Worker {
     fn run(mut self) {
         loop {
             let job = if self.loaded.is_some() {
-                match self.rx.recv_timeout(self.idle) {
+                match self.rx.recv_timeout(self.cfg.idle_unload) {
                     Ok(j) => j,
                     Err(RecvTimeoutError::Timeout) => {
                         self.unload();
@@ -411,14 +408,7 @@ impl Worker {
             return Ok(());
         }
         self.unload();
-        let l = load(
-            spec,
-            key,
-            self.ctx,
-            self.kv,
-            self.ram_budget,
-            self.ram_safety,
-        )?;
+        let l = load(spec, key, &self.cfg)?;
         self.loaded = Some(l);
         (self.hook)(Event::Loaded);
         Ok(())
@@ -441,7 +431,7 @@ impl Worker {
         let t = self.text_for(&spec)?;
         let hook = self.hook.clone();
         let stopping = self.stopping.clone();
-        let ctx = self.ctx;
+        let ctx = self.cfg.ctx;
 
         let tools = req.active_tools();
         let text = t
@@ -646,32 +636,12 @@ impl Worker {
 
 // --------------------------------------------------------------------------------- loading
 
-/// The tunable values for `kv`: the engine's defaults, with `kv8` set. `Fp16` needs nothing on
-/// an engine that has no `kv8` knob; `Kv8` on one is an error.
-fn tunable_values(desc: &EngineDesc, kv: KvMode) -> Result<Vec<i32>, String> {
-    let ts = desc.tunables();
-    let want = i32::from(kv == KvMode::Kv8);
-    let Some(i) = ts.iter().position(|t| t.name == "kv8") else {
-        return if kv == KvMode::Kv8 {
-            Err(format!(
-                "engine `{}` has no 8-bit KV cache (kv8)",
-                desc.name()
-            ))
-        } else {
-            Ok(Vec::new())
-        };
-    };
-    if want < ts[i].min || want > ts[i].max {
-        return Err(format!(
-            "engine `{}` takes kv8 in {}..={}, not {want}",
-            desc.name(),
-            ts[i].min,
-            ts[i].max
-        ));
+/// What `kv` sets on an engine. `Fp16` needs nothing on one that has no `kv8` knob; `Kv8` is then refused.
+fn kv_setting(desc: &EngineDesc, kv: KvMode) -> Vec<(String, i32)> {
+    if kv == KvMode::Fp16 && !desc.tunables().iter().any(|t| t.name == "kv8") {
+        return Vec::new();
     }
-    let mut v: Vec<i32> = ts.iter().map(|t| t.default).collect();
-    v[i] = want;
-    Ok(v)
+    vec![("kv8".into(), i32::from(kv == KvMode::Kv8))]
 }
 
 /// A 400 for a model that cannot run here: `code` says what is wrong, `param` is `model`.
@@ -772,24 +742,33 @@ fn load_failed(message: String) -> ApiError {
 
 /// Creates the engine. A file the engine refuses as unsupported is a 400; out of memory and
 /// other engine failures are 500s.
-fn load(
-    spec: &ModelSpec,
-    key: (PathBuf, String),
-    ctx: usize,
-    kv: KvMode,
-    ram_budget: Option<u64>,
-    ram_safety: u64,
-) -> Result<Loaded, ApiError> {
-    let tunables = tunable_values(&spec.engine, kv).map_err(load_failed)?;
+fn load(spec: &ModelSpec, key: (PathBuf, String), cfg: &ServerConfig) -> Result<Loaded, ApiError> {
+    let detected = OnceCell::new();
+    let hw = || detected.get_or_init(torsion_hw::detect).clone();
+    let set = settings(
+        &spec.engine,
+        &spec.name,
+        &spec.gguf,
+        &hw,
+        cfg.tune_dir.as_deref(),
+        &kv_setting(&spec.engine, cfg.kv),
+    )
+    .map_err(load_failed)?;
+    for n in &set.notes {
+        eprintln!("[serve] {n}");
+    }
     // An engine with routed experts gets a placement; the planner may lower the context.
     let placed = placement::place(
         &spec.engine,
         &spec.gguf,
-        &torsion_hw::detect,
-        ctx,
-        &tunables,
-        ram_budget,
-        ram_safety,
+        &hw,
+        &PlaceRequest {
+            ctx: cfg.ctx,
+            tunables: &set.values,
+            ram_budget: cfg.ram_budget,
+            ram_safety: cfg.ram_safety,
+            expert_uses: set.expert_uses.as_deref(),
+        },
     )
     .map_err(|e| match e {
         PlaceError::DoesNotFit(m) => unusable(
@@ -799,7 +778,7 @@ fn load(
         PlaceError::Failed(m) => load_failed(format!("cannot load `{}`: {m}", spec.name)),
     })?;
     let created = match &placed {
-        None => spec.engine.create(&spec.gguf, ctx, &tunables),
+        None => spec.engine.create(&spec.gguf, cfg.ctx, &set.values),
         Some(p) => {
             eprintln!("[serve] placement: {}", p.plan);
             for n in &p.plan.notes {

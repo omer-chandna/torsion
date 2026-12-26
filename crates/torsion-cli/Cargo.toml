@@ -19,6 +19,7 @@ torsion-hw = { path = "../torsion-hw" }
 torsion-fetch = { path = "../torsion-fetch" }
 torsion-catalog = { path = "../torsion-catalog" }
 torsion-gguf = { path = "../torsion-gguf" }
+torsion-tune = { path = "../torsion-tune" }
 torsion-server = { path = "../torsion-server" }
 torsion-runtime = { path = "../torsion-runtime" }
 torsion-tokenizer = { path = "../torsion-tokenizer" }

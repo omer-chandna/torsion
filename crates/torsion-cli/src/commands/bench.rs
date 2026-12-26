@@ -1,17 +1,16 @@
-use crate::commands;
 use crate::model_source::CliModelSource;
+use crate::{commands, paths};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use std::cell::OnceCell;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
-use torsion_gguf::GgufFile;
 use torsion_runtime::{GenOutput, GenRequest, generate};
-use torsion_server::placement::place;
-use torsion_server::{ModelSource, ServeError};
-use torsion_sys::engine::Engine;
-use torsion_tokenizer::{ChatTemplate, Tokenizer};
+use torsion_server::placement::{PlaceRequest, place};
+use torsion_server::settings::settings;
+use torsion_sys::engine::{Engine, Tunable};
 
 /// The six coding prompts, as `bench/llama_baseline.py` and qwen-coder-kernel's
 /// `decode_bench.py` use them.
@@ -46,6 +45,29 @@ pub struct Args {
     /// Context length in tokens (default: 32768).
     #[arg(long, default_value_t = CTX)]
     ctx: usize,
+    /// Run with the engine's default settings, whatever `torsion tune` has found.
+    #[arg(long)]
+    untuned: bool,
+    /// Set one of the engine's settings, over what `torsion tune` has found (repeatable), e.g.
+    /// `--set cpu_threads=4`.
+    #[arg(long, value_name = "NAME=VALUE", value_parser = parse_setting)]
+    set: Vec<(String, i32)>,
+}
+
+fn parse_setting(s: &str) -> Result<(String, i32), String> {
+    s.split_once('=')
+        .and_then(|(name, value)| Some((name.trim().to_string(), value.trim().parse().ok()?)))
+        .ok_or_else(|| format!("invalid setting '{s}' (expected NAME=NUMBER)"))
+}
+
+/// The settings that differ from the engine's defaults, by name.
+fn changed(tunables: &[Tunable], values: &[i32]) -> Map<String, Value> {
+    tunables
+        .iter()
+        .zip(values)
+        .filter(|(t, v)| t.default != **v)
+        .map(|(t, v)| (t.name.clone(), json!(v)))
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -79,42 +101,51 @@ pub fn run(args: Args) -> Result<()> {
     let ram_safety = cfg.ram_safety_bytes();
     let catalog = commands::load_catalog()?;
     let source = CliModelSource::from_config(cfg, catalog);
-    let spec = source.resolve(&args.model).map_err(|e| match e {
-        ServeError::Load(m) | ServeError::Unusable(_, m) => anyhow::anyhow!(m),
-        other => anyhow::anyhow!(other),
-    })?;
+    let spec = commands::resolve(&source, &args.model)?;
     // Only the `coding` suite exists; clap has already refused anything else.
     let suite: Suite = serde_json::from_str(CODING_PROMPTS).context("the embedded prompt suite")?;
 
-    let gguf = GgufFile::open(&spec.gguf).with_context(|| spec.gguf.display().to_string())?;
-    let tok = Tokenizer::from_gguf(&gguf).context("tokenizer")?;
-    let template = ChatTemplate::from_gguf(&gguf).context("chat template")?;
-    drop(gguf);
-    let prompts: Vec<Vec<i32>> = suite
-        .tasks
-        .iter()
-        .map(|t| {
-            let text = template
-                .render(&t.messages, None, &serde_json::json!({}))
-                .with_context(|| format!("rendering task `{}`", t.name))?;
-            Ok(tok.encode(&text))
-        })
-        .collect::<Result<_>>()?;
+    let prompts = commands::encode(
+        &spec.gguf,
+        suite
+            .tasks
+            .iter()
+            .map(|t| (t.name.as_str(), t.messages.as_slice())),
+    )?;
+
+    let detected = OnceCell::new();
+    let hw = || detected.get_or_init(torsion_hw::detect).clone();
+    let tune_dir = paths::tune_dir();
+    let set = settings(
+        &spec.engine,
+        &spec.name,
+        &spec.gguf,
+        &hw,
+        (!args.untuned).then_some(tune_dir.as_path()),
+        &args.set,
+    )
+    .map_err(anyhow::Error::msg)?;
+    for n in &set.notes {
+        eprintln!("{n}");
+    }
 
     // A model with routed experts gets a placement (VRAM cache, RAM tier, file tier); the others
     // are created as before.
     let placed = place(
         &spec.engine,
         &spec.gguf,
-        &torsion_hw::detect,
-        args.ctx,
-        &[],
-        args.ram_budget,
-        ram_safety,
+        &hw,
+        &PlaceRequest {
+            ctx: args.ctx,
+            tunables: &set.values,
+            ram_budget: args.ram_budget,
+            ram_safety,
+            expert_uses: set.expert_uses.as_deref(),
+        },
     )
     .map_err(|e| anyhow::anyhow!("cannot load `{}`: {e}", spec.name))?;
     let mut engine = match &placed {
-        None => spec.engine.create(&spec.gguf, args.ctx, &[]),
+        None => spec.engine.create(&spec.gguf, args.ctx, &set.values),
         Some(p) => {
             eprintln!("placement: {}", p.plan);
             for n in &p.plan.notes {
@@ -133,6 +164,23 @@ pub fn run(args: Args) -> Result<()> {
     if let Ok(st) = engine.expert_stats() {
         eprintln!("{}", st.ram_tier());
     }
+    let settings = changed(
+        &spec.engine.tunables(),
+        placed.as_ref().map_or(&set.values, |p| &p.tunables),
+    );
+    println!(
+        "settings: {}; experts placed by {}",
+        if settings.is_empty() {
+            "the defaults".to_string()
+        } else {
+            Value::from(settings.clone()).to_string()
+        },
+        if set.expert_uses.is_some() {
+            "measured use"
+        } else {
+            "number"
+        }
+    );
     let go = |e: &mut _, prompt: &[i32], max_new: usize| -> Result<GenOutput> {
         let req = GenRequest {
             prompt,
@@ -234,6 +282,8 @@ pub fn run(args: Args) -> Result<()> {
             "engine": spec.engine.name(),
             "suite": args.suite,
             "ctx": engine.info().max_seq,
+            "settings": settings,
+            "placed_by_use": set.expert_uses.is_some(),
             "n_gen": suite.n_gen,
             "reps": args.reps,
             "tasks": rows,

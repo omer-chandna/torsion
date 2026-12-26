@@ -15,6 +15,7 @@ torsion-sys = { path = "../torsion-sys" }
 torsion-gguf = { path = "../torsion-gguf" }
 torsion-hw = { path = "../torsion-hw" }
 torsion-plan = { path = "../torsion-plan" }
+torsion-tune = { path = "../torsion-tune" }
 torsion-tokenizer = { path = "../torsion-tokenizer" }
 torsion-runtime = { path = "../torsion-runtime" }
 axum = "0.8"

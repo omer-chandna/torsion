@@ -1,0 +1,163 @@
+//! The settings an engine is created with: its defaults, over them what `torsion tune` has stored, and over
+//! that what the user asked for.
+//!
+//! Shared by `torsion serve` and `torsion bench`.
+
+use std::path::Path;
+
+use torsion_hw::HardwareProfile;
+use torsion_sys::engine::{EngineDesc, Tunable};
+use torsion_tune::cache::{Tuned, find};
+use torsion_tune::sweep::has_settings;
+
+/// What to create an engine with.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Settings {
+    /// One value per tunable; empty = the defaults.
+    pub values: Vec<i32>,
+    /// For the placement: how often the tuning run used each expert.
+    pub expert_uses: Option<Vec<u64>>,
+    /// What the user should know: which stored result is used, or how to get one.
+    pub notes: Vec<String>,
+}
+
+/// The settings of `engine` for the model at `gguf`, called `name`. `tune_dir` is where tuning results are;
+/// `None` leaves them out. `given` is what the user has set, by name, and an error if the engine does not
+/// take it. A stored result that cannot be used is a note, never an error.
+pub fn settings(
+    engine: &EngineDesc,
+    name: &str,
+    gguf: &Path,
+    hw: &dyn Fn() -> HardwareProfile,
+    tune_dir: Option<&Path>,
+    given: &[(String, i32)],
+) -> Result<Settings, String> {
+    let tunables = engine.tunables();
+    let mut notes = Vec::new();
+    let mut stored = None;
+    if let Some(dir) = tune_dir.filter(|_| has_settings(&tunables)) {
+        stored = find(dir, gguf, engine, hw).unwrap_or_else(|why| {
+            notes.push(format!("warning: {why}"));
+            None
+        });
+        notes.push(match &stored {
+            Some(t) => format!(
+                "settings from `torsion tune`: {} ({:.1} tok/s measured)",
+                t.settings(),
+                t.decode_tok_s
+            ),
+            None => format!(
+                "using the default settings; `torsion tune {name}` measures which are fastest on this machine"
+            ),
+        });
+    }
+    let values = values(&tunables, stored.as_ref(), given)
+        .map_err(|e| format!("engine `{}` {e}", engine.name()))?;
+    Ok(Settings {
+        values,
+        expert_uses: stored.map(|t| t.flat_uses()).filter(|u| !u.is_empty()),
+        notes,
+    })
+}
+
+fn values(
+    tunables: &[Tunable],
+    stored: Option<&Tuned>,
+    given: &[(String, i32)],
+) -> Result<Vec<i32>, String> {
+    let stored = stored.into_iter().flat_map(|t| &t.tunables);
+    let set: Vec<(&String, i32)> = stored
+        .map(|(n, v)| (n, *v))
+        .chain(given.iter().map(|(n, v)| (n, *v)))
+        .collect();
+    if set.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut values: Vec<i32> = tunables.iter().map(|t| t.default).collect();
+    for (name, value) in set {
+        let i = tunables
+            .iter()
+            .position(|t| t.name == *name)
+            .ok_or_else(|| format!("has no setting `{name}`"))?;
+        let (min, max) = (tunables[i].min, tunables[i].max);
+        if !(min..=max).contains(&value) {
+            return Err(format!("takes {name} in {min}..={max}, not {value}"));
+        }
+        values[i] = value;
+    }
+    Ok(values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use torsion_sys::engine::TunableKind;
+    use torsion_tune::cache::Key;
+
+    fn tunables() -> Vec<Tunable> {
+        ["kv8", "cpu_threads", "lookahead"]
+            .map(|name| Tunable {
+                name: name.into(),
+                kind: TunableKind::Int,
+                min: 0,
+                max: 8,
+                default: 1,
+            })
+            .to_vec()
+    }
+
+    fn stored() -> Tuned {
+        Tuned {
+            key: Key {
+                model: String::new(),
+                engine: String::new(),
+                tunables: String::new(),
+                gpu: String::new(),
+                driver: String::new(),
+                cpu: String::new(),
+                ram_gib: 0,
+                torsion: String::new(),
+            },
+            tunables: BTreeMap::from([("cpu_threads".into(), 6), ("lookahead".into(), 0)]),
+            expert_uses: Vec::new(),
+            decode_tok_s: 1.0,
+            created: 0,
+        }
+    }
+
+    #[test]
+    fn what_the_user_sets_wins_over_a_stored_result() {
+        let ts = tunables();
+        assert_eq!(values(&ts, None, &[]), Ok(vec![]));
+        assert_eq!(values(&ts, Some(&stored()), &[]), Ok(vec![1, 6, 0]));
+        let given = [("cpu_threads".to_string(), 3), ("kv8".to_string(), 0)];
+        assert_eq!(values(&ts, Some(&stored()), &given), Ok(vec![0, 3, 0]));
+        assert_eq!(values(&ts, None, &given), Ok(vec![0, 3, 1]));
+    }
+
+    #[test]
+    fn a_setting_the_engine_does_not_take_is_an_error() {
+        let ts = tunables();
+        let e = values(&ts, None, &[("speed".into(), 1)]).unwrap_err();
+        assert!(e.contains("`speed`"), "{e}");
+        let e = values(&ts, None, &[("kv8".into(), 9)]).unwrap_err();
+        assert!(e.contains("0..=8"), "{e}");
+    }
+
+    /// An engine without settings to tune is created as always, with nothing said about tuning.
+    #[test]
+    fn an_engine_with_nothing_to_tune_gets_no_note() {
+        let toy = torsion_sys::engine::builtin_engines().remove(0);
+        let dir = tempfile::tempdir().unwrap();
+        let s = settings(
+            &toy,
+            "m",
+            Path::new("none.gguf"),
+            &|| panic!("the hardware does not matter"),
+            Some(dir.path()),
+            &[],
+        );
+        assert_eq!(s, Ok(Settings::default()));
+    }
+}

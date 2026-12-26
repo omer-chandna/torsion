@@ -831,7 +831,47 @@ fn bench_help_lists_flags() {
         .success()
         .stdout(predicate::str::contains("--suite"))
         .stdout(predicate::str::contains("--reps"))
-        .stdout(predicate::str::contains("--output"));
+        .stdout(predicate::str::contains("--output"))
+        .stdout(predicate::str::contains("--untuned"))
+        .stdout(predicate::str::contains("--set"));
+}
+
+#[test]
+fn bench_refuses_a_setting_that_is_not_a_number() {
+    let e = Env::new();
+    e.cmd()
+        .args(["bench", "m", "--set", "cpu_threads"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("expected NAME=NUMBER"));
+}
+
+/// An engine that has nothing to tune: the command says so, succeeds, and stores nothing.
+#[test]
+fn tune_says_when_there_is_nothing_to_tune() {
+    let e = Env::new();
+    e.isolate_model_roots("");
+    let gguf = e.empty_dir("toy").join("toy.gguf");
+    let toy = GgufBuilder::new().kv("general.architecture", Value::String("toy".into()));
+    fs::write(&gguf, toy.build()).unwrap();
+    e.cmd()
+        .arg("tune")
+        .arg(&gguf)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Nothing to tune"));
+    assert!(!e.home.join("tune").exists());
+}
+
+#[test]
+fn tune_unknown_model_errors_with_hint() {
+    let e = Env::new();
+    e.isolate_model_roots("");
+    e.cmd()
+        .args(["tune", "no-such-model"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unknown model `no-such-model`"));
 }
 
 // ------------------------------------------------------------------------------- torsion connect

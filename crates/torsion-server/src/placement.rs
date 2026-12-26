@@ -22,6 +22,18 @@ pub struct Placed {
     pub plan: Plan,
 }
 
+/// What a placement is asked for.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlaceRequest<'a> {
+    pub ctx: usize,
+    /// The tunables the engine will be created with; empty = the defaults.
+    pub tunables: &'a [i32],
+    /// See [`PlanRequest`].
+    pub ram_budget: Option<u64>,
+    pub ram_safety: u64,
+    pub expert_uses: Option<&'a [u64]>,
+}
+
 /// Why no placement could be made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaceError {
@@ -45,9 +57,7 @@ impl std::fmt::Display for PlaceError {
 pub fn plan_placement(
     model: &GgufModel,
     hw: &dyn Fn() -> HardwareProfile,
-    ctx: usize,
-    ram_budget: Option<u64>,
-    ram_safety: u64,
+    want: &PlaceRequest<'_>,
     engine_vram: &mut dyn FnMut(&Placement) -> Result<u64, String>,
 ) -> Result<Option<(Placement, Plan)>, PlaceError> {
     let layout = match ModelLayout::from_gguf(model) {
@@ -59,10 +69,12 @@ pub fn plan_placement(
     placement.n_moe_layers = layout.n_moe_layers as usize;
     placement.n_experts = layout.n_experts as usize;
     let need = engine_vram(&placement).map_err(PlaceError::Failed)?;
-    let ctx32 = u32::try_from(ctx).map_err(|_| PlaceError::Failed(format!("context {ctx}")))?;
-    let mut req = PlanRequest::new(ctx32);
-    req.ram_budget = ram_budget;
-    req.ram_safety = ram_safety;
+    let ctx =
+        u32::try_from(want.ctx).map_err(|_| PlaceError::Failed(format!("context {}", want.ctx)))?;
+    let mut req = PlanRequest::new(ctx);
+    req.ram_budget = want.ram_budget;
+    req.ram_safety = want.ram_safety;
+    req.expert_uses = want.expert_uses.map(<[u64]>::to_vec);
     let plan = torsion_plan::plan(&hw(), &layout, need, &req).map_err(|e| match e {
         PlanError::BadLayout(_) | PlanError::BadRequest(_) => PlaceError::Failed(e.to_string()),
         e => PlaceError::DoesNotFit(e.to_string()),
@@ -84,10 +96,7 @@ pub fn place(
     engine: &EngineDesc,
     gguf: &Path,
     hw: &dyn Fn() -> HardwareProfile,
-    ctx: usize,
-    tunables: &[i32],
-    ram_budget: Option<u64>,
-    ram_safety: u64,
+    want: &PlaceRequest<'_>,
 ) -> Result<Option<Placed>, PlaceError> {
     let model = match GgufModel::open(gguf) {
         Ok(m) => m,
@@ -101,19 +110,17 @@ pub fn place(
     };
     let mut need = |p: &Placement| {
         engine
-            .vram_bytes_with(gguf, ctx, tunables, Some(p))
+            .vram_bytes_with(gguf, want.ctx, want.tunables, Some(p))
             .map_err(|e| format!("cannot size the engine for `{}`: {e}", gguf.display()))
     };
-    let Some((placement, plan)) =
-        plan_placement(&model, hw, ctx, ram_budget, ram_safety, &mut need)?
-    else {
+    let Some((placement, plan)) = plan_placement(&model, hw, want, &mut need)? else {
         return Ok(None);
     };
     let io = ShardIo::open(&placement.files)
         .map_err(|e| PlaceError::Failed(format!("cannot open the model files: {e}")))?;
     Ok(Some(Placed {
         placement,
-        tunables: with_ram_margin(&engine.tunables(), tunables, ram_safety),
+        tunables: with_ram_margin(&engine.tunables(), want.tunables, want.ram_safety),
         io: Arc::new(io),
         plan,
     }))
@@ -234,9 +241,7 @@ mod tests {
         let (p, plan) = plan_placement(
             &m,
             &|| hw(vram, 1 << 30),
-            32768,
-            Some(10_000),
-            2_000_000_000,
+            &want(Some(10_000), 2_000_000_000),
             &mut need,
         )
         .unwrap()
@@ -261,9 +266,7 @@ mod tests {
         let (p, plan) = plan_placement(
             &m,
             &|| hw(vram, 30_000),
-            32768,
-            Some(26_112),
-            0,
+            &want(Some(26_112), 0),
             &mut |_: &Placement| Ok(1000),
         )
         .unwrap()
@@ -298,9 +301,7 @@ mod tests {
         let e = plan_placement(
             &m,
             &|| hw(1_000_000_000, 1 << 30),
-            32768,
-            None,
-            2_000_000_000,
+            &want(None, 2_000_000_000),
             &mut need,
         )
         .expect_err("does not fit");
@@ -311,6 +312,35 @@ mod tests {
             msg.contains("5000000000") && msg.contains("1000000000"),
             "{msg}"
         );
+    }
+
+    fn want(ram_budget: Option<u64>, ram_safety: u64) -> PlaceRequest<'static> {
+        PlaceRequest {
+            ctx: 32768,
+            ram_budget,
+            ram_safety,
+            ..PlaceRequest::default()
+        }
+    }
+
+    /// What a tuning run counted decides which experts start in RAM.
+    #[test]
+    fn the_use_counts_reach_the_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = moe(dir.path());
+        let vram = 1000 + torsion_plan::DEFAULT_VRAM_RESERVE + 8 * 3 * 544;
+        let mut uses = vec![0; 16];
+        uses[5] = 9;
+        uses[8 + 7] = 9;
+        let mut w = want(Some(2 * 3 * 544), 0);
+        w.expert_uses = Some(&uses);
+        let (p, _) = plan_placement(&m, &|| hw(vram, 1 << 30), &w, &mut |_| Ok(1000))
+            .unwrap()
+            .expect("placement");
+        let ram: Vec<usize> = (0..16)
+            .filter(|i| p.expert_tier[*i] == torsion_plan::TIER_RAM)
+            .collect();
+        assert_eq!(ram, [5, 8 + 7]);
     }
 
     fn toy() -> EngineDesc {
@@ -333,10 +363,7 @@ mod tests {
             &toy(),
             &p,
             &|| panic!("no hardware detection for a model that cannot be opened"),
-            32768,
-            &[],
-            None,
-            2_000_000_000,
+            &want(None, 2_000_000_000),
         )
         .err()
         .expect("the missing shard is an error");
@@ -355,10 +382,7 @@ mod tests {
             &toy(),
             &p,
             &|| panic!("not detected"),
-            32768,
-            &[],
-            None,
-            2_000_000_000,
+            &want(None, 2_000_000_000),
         );
         assert!(matches!(got, Ok(None)));
     }
@@ -377,9 +401,7 @@ mod tests {
             plan_placement(
                 &m,
                 &|| hw(1 << 33, 1 << 33),
-                32768,
-                None,
-                2_000_000_000,
+                &want(None, 2_000_000_000),
                 &mut need
             )
             .unwrap()

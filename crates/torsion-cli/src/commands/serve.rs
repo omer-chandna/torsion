@@ -135,6 +135,7 @@ pub fn run(args: Args) -> Result<()> {
         upstream,
         codex_upstream,
         usage_log: Some(paths::usage_path()),
+        tune_dir: Some(paths::tune_dir()),
         ..ServerConfig::default()
     };
     tokio::runtime::Builder::new_multi_thread()

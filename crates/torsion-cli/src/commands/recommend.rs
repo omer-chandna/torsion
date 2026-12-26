@@ -1,8 +1,13 @@
+use crate::commands::models;
 use crate::config::{check_quant, parse_ctx, parse_fit, parse_speed};
-use crate::{commands, table};
+use crate::model_source::Engines;
+use crate::{commands, config::Config, paths, table};
 use anyhow::Result;
 use clap::Parser;
-use torsion_catalog::{Budget, Filters, recommend};
+use std::collections::HashMap;
+use torsion_catalog::{Budget, Catalog, Filters, Recommendation, recommend};
+use torsion_hw::HardwareProfile;
+use torsion_tune::cache;
 
 #[derive(Parser)]
 pub struct Args {
@@ -36,7 +41,7 @@ pub struct Args {
     json: bool,
 }
 
-fn filters(args: &Args, cfg: &crate::config::Config) -> Result<Filters> {
+fn filters(args: &Args, cfg: &Config) -> Result<Filters> {
     let quant = args.quant.as_deref().unwrap_or(&cfg.recommend.quant);
     let min_quant = args.min_quant.as_ref().or(cfg.recommend.min_quant.as_ref());
     let max_quant = args.max_quant.as_ref().or(cfg.recommend.max_quant.as_ref());
@@ -69,6 +74,46 @@ fn filters(args: &Args, cfg: &crate::config::Config) -> Result<Filters> {
     })
 }
 
+/// Decode speeds `torsion tune` has measured on this machine, by catalog model and quant.
+fn measured(
+    cfg: &Config,
+    catalog: &Catalog,
+    profile: &HardwareProfile,
+) -> HashMap<(String, String), f64> {
+    let dir = paths::tune_dir();
+    // Looking for models takes about a second, so only if anything has been tuned.
+    if !std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some()) {
+        return HashMap::new();
+    }
+    let engines = Engines::load();
+    let mut speeds = HashMap::new();
+    for m in models::discover_local(cfg) {
+        let Some((model, quant)) = models::catalog_match(&m, catalog) else {
+            continue;
+        };
+        let Ok(engine) = engines.for_architecture(&m.architecture) else {
+            continue;
+        };
+        match cache::find(&dir, &m.path, &engine, &|| profile.clone()) {
+            Ok(Some(t)) => {
+                speeds.insert((model.id.clone(), quant.name.clone()), t.decode_tok_s);
+            }
+            Ok(None) => {}
+            Err(why) => eprintln!("warning: {why}"),
+        }
+    }
+    speeds
+}
+
+/// A measured speed as it is, an estimate marked as one.
+fn speed(measured: Option<f64>, estimated: Option<f64>) -> String {
+    match (measured, estimated) {
+        (Some(s), _) => format!("{s:.1} tok/s"),
+        (None, Some(s)) => format!("~{s:.0} tok/s*"),
+        (None, None) => "-".to_string(),
+    }
+}
+
 pub fn run(args: Args) -> Result<()> {
     let cfg = commands::load_config()?;
     let filters = filters(&args, &cfg)?;
@@ -86,7 +131,20 @@ pub fn run(args: Args) -> Result<()> {
             println!("{NO_GPU}");
         }
     }
+    let speeds = measured(&cfg, &catalog, &profile);
+    let measured = |r: &Recommendation| {
+        let key = (r.model_id.clone(), r.quant_name.clone());
+        speeds.get(&key).copied()
+    };
     if args.json {
+        let rows = rows
+            .iter()
+            .map(|r| {
+                let mut v = serde_json::to_value(r)?;
+                v["measured_tok_s"] = measured(r).into();
+                Ok(v)
+            })
+            .collect::<Result<Vec<_>>>()?;
         println!("{}", serde_json::to_string_pretty(&rows)?);
         return Ok(());
     }
@@ -102,8 +160,7 @@ pub fn run(args: Args) -> Result<()> {
                 r.quant_name.clone(),
                 table::size_g(r.size_bytes),
                 r.fit.to_string(),
-                r.est_tok_s
-                    .map_or("-".to_string(), |s| format!("~{s:.0} tok/s*")),
+                speed(measured(r), r.est_tok_s),
                 table::context(r.context),
                 match profile.gpus.first() {
                     Some(g) => format!("{}/{}", r.engine, g.backend.as_str()),
@@ -129,4 +186,16 @@ pub fn run(args: Args) -> Result<()> {
     );
     println!("* estimate; replaced by measured numbers after `torsion tune`");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::speed;
+
+    #[test]
+    fn a_measured_speed_replaces_the_estimate() {
+        assert_eq!(speed(Some(43.42), Some(31.0)), "43.4 tok/s");
+        assert_eq!(speed(None, Some(31.4)), "~31 tok/s*");
+        assert_eq!(speed(None, None), "-");
+    }
 }

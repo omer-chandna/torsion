@@ -8,14 +8,19 @@ pub mod models;
 pub mod pull;
 pub mod recommend;
 pub mod serve;
+pub mod tune;
 pub mod usage;
 
+use crate::model_source::CliModelSource;
 use crate::{config::Config, paths};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use torsion_catalog::Catalog;
 use torsion_fetch::env_path;
+use torsion_gguf::GgufFile;
 use torsion_hw::HardwareProfile;
+use torsion_server::{ModelSource, ModelSpec, ServeError};
+use torsion_tokenizer::{ChatTemplate, Tokenizer};
 
 /// Loads the config, warning on stderr about each key the file has that Torsion does not know.
 /// Every command calls this once, so each warning prints once.
@@ -54,6 +59,32 @@ pub fn load_catalog() -> Result<Catalog> {
         Some(p) => Catalog::load(&p).with_context(|| format!("loading catalog {}", p.display())),
         None => Ok(Catalog::builtin()),
     }
+}
+
+/// The model `name` stands for, for a command that runs it itself.
+pub fn resolve(source: &CliModelSource, name: &str) -> Result<ModelSpec> {
+    source.resolve(name).map_err(|e| match e {
+        ServeError::Load(m) | ServeError::Unusable(_, m) => anyhow::anyhow!(m),
+        other => anyhow::anyhow!(other),
+    })
+}
+
+/// The token ids of conversations, each with a name for the error, as the model at `gguf` reads them.
+pub fn encode<'a>(
+    gguf: &Path,
+    conversations: impl Iterator<Item = (&'a str, &'a [serde_json::Value])>,
+) -> Result<Vec<Vec<i32>>> {
+    let gguf = GgufFile::open(gguf).with_context(|| gguf.display().to_string())?;
+    let tok = Tokenizer::from_gguf(&gguf).context("tokenizer")?;
+    let template = ChatTemplate::from_gguf(&gguf).context("chat template")?;
+    conversations
+        .map(|(name, messages)| {
+            let text = template
+                .render(messages, None, &serde_json::json!({}))
+                .with_context(|| format!("rendering `{name}`"))?;
+            Ok(tok.encode(&text))
+        })
+        .collect()
 }
 
 /// Parses `--ram-budget`: decimal gigabytes (`18`, `18.5`), as `memory.ram_safety_gb` is given.

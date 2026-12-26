@@ -15,6 +15,7 @@ struct Layout {
     models: PathBuf,
     connect: PathBuf,
     usage: PathBuf,
+    tune: PathBuf,
 }
 
 struct Inputs {
@@ -32,6 +33,7 @@ fn under(base: &Path) -> Layout {
         models: base.join("models"),
         connect: base.join("connect"),
         usage: base.join("usage.jsonl"),
+        tune: base.join("tune"),
     }
 }
 
@@ -82,6 +84,11 @@ pub fn default_models_dir() -> PathBuf {
 /// Where `torsion connect` keeps its backups: on the data side, never in a roaming profile.
 pub fn connect_dir() -> PathBuf {
     current().connect
+}
+
+/// Where `torsion tune` keeps its results.
+pub fn tune_dir() -> PathBuf {
+    current().tune
 }
 
 /// Where `torsion serve` appends per-request token counts: on the data side, beside `connect/`.

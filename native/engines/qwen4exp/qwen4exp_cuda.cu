@@ -1265,20 +1265,14 @@ ak_status load_kernels(const Q4Engine& e, const std::set<int>& codes) {
 }
 
 // Turns the lookahead on if it can save anything: some expert must be read from the files when it is needed, and the RAM
-// tier must have places to read it to before. After load_ram_tier.
-ak_status init_lookahead(Q4Engine& e, int layers, int experts) {
+// tier must have places to read it to before. After load_ram_tier, which may have left no host memory: allocates none.
+void start_lookahead(Q4Engine& e, int layers, int experts) {
     const size_t places = e.ex.ram.places.size();
     const bool f32 = std::all_of(e.m.layers.begin(), e.m.layers.end(),
                                  [](const Layer& L) { return L.router.code == akd::kQtF32; });
-    if (layers == 0 || !e.hy.pool || !f32 || places == 0 || places == e.ex.ram.place_of.size()) return AK_OK;
-    void* q = nullptr;
-    TRY(pin(sizeof(Prediction) * kMaxLookahead, "the lookahead's predictions", &q));
-    std::memset(q, 0, sizeof(Prediction) * kMaxLookahead);
-    e.look.h = static_cast<Prediction*>(q);
-    TRY(ck(cudaMemsetAsync(e.b.predicted, 0, sizeof(int) * kMaxLookahead, e.stream)));
+    if (!e.look.h || !f32 || places == 0 || places == e.ex.ram.place_of.size()) return;
     e.look.layers = layers;
     e.look.experts = experts;
-    return AK_OK;
 }
 
 // After the last pass of a call: waits for the GPU and checks that it waited for nothing in vain. Background copies may
@@ -1469,6 +1463,12 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
         std::memset(q, 0, sizeof(Handoff));
         e->hy.h = static_cast<Handoff*>(q);
         TRY(ck(cudaMemsetAsync(e->b.hand_idle, 0, sizeof(unsigned long long) * 2, e->stream)));
+        if (t[kTLookahead] > 0) {
+            TRY(pin(sizeof(Prediction) * kMaxLookahead, "the lookahead's predictions", &q));
+            std::memset(q, 0, sizeof(Prediction) * kMaxLookahead);
+            e->look.h = static_cast<Prediction*>(q);
+            TRY(ck(cudaMemsetAsync(e->b.predicted, 0, sizeof(int) * kMaxLookahead, e->stream)));
+        }
         e->hy.scatter = t[kTExpertCompute] == 2;
         e->hy.promote_max = t[kTPromoteMax];
         const int threads = t[kTCpuThreads] > 0 ? t[kTCpuThreads]
@@ -1480,7 +1480,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     // Last, so that it takes what is left and not what the others need.
     auto mib = [&](int tunable) { return static_cast<uint64_t>(t[tunable]) << 20; };
     TRY(load_ram_tier(e->ex, e->m, e->io, *placement, {mib(kTRamMargin), mib(kTRamAvailable), mib(kTPinLimit)}));
-    TRY(init_lookahead(*e, t[kTLookahead], kNUsed + t[kTLookaheadExtra]));
+    start_lookahead(*e, t[kTLookahead], kNUsed + t[kTLookaheadExtra]);
     info->vocab = e->m.cfg.vocab;
     info->n_layers = e->m.cfg.n_layers;
     info->d_model = kD;

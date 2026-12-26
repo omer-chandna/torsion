@@ -436,7 +436,6 @@ impl Sweep {
             let values = self.values([(c.name.as_str(), c.value)]);
             if lost {
                 rig.engine(&self.defaults)?;
-                lost = false;
             }
             let change = rig.change(&values);
             let new = change != Change::Made;

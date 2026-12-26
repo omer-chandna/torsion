@@ -1278,6 +1278,103 @@ fn assert_slow_drive(err: &EngineError) {
     assert!(err.message.contains("drive"), "{}", err.message);
 }
 
+/// A prompt whose narrow pass, all of it or the end of a long one, needs experts that come later than
+/// the GPU waits is read again as a whole, without that limit. Its logits are those of any other, and it
+/// is counted once. Nothing else that fails is tried again, nor is a prompt that continues a sequence.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_a_prompt_survives_slow_reads() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let long = &task.prompt_tokens;
+    let short = &long[..12];
+    let late = Duration::from_millis(1500);
+    // A wide pass, then one of 5 columns.
+    let set = tunables(&desc, &[("pf_cols", long.len() as i32 - 5)]);
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    pl.vram_expert_bytes = 256 * LARGEST_EXPERT;
+    let io = FailingIo::open(&pl.files);
+    let mut eng = desc
+        .create_with(&pl.files[0], MAX_SEQ, &set, Some(&pl), Some(io.clone()))
+        .expect("create");
+    // The logits after a prompt read with cold caches, and what it added to the statistics: uses by expert
+    // and uses computed on the CPU.
+    let read = |eng: &mut NativeEngine, prompt: &[i32], slow: bool| {
+        eng.set_tunables(&set).expect("cold caches");
+        if slow {
+            io.delay_experts(late);
+        }
+        let a = eng.expert_stats().unwrap();
+        let sha = prefill_sha(eng, prompt);
+        let b = eng.expert_stats().unwrap();
+        let uses: Vec<u64> = b
+            .expert_uses
+            .iter()
+            .zip(&a.expert_uses)
+            .map(|(b, a)| b - a)
+            .collect();
+        let hits: u64 = b.hits.iter().sum::<u64>() - a.hits.iter().sum::<u64>();
+        let by_layer: Vec<u64> = b
+            .layer_hits
+            .iter()
+            .zip(&a.layer_hits)
+            .map(|(b, a)| b.iter().sum::<u64>() - a.iter().sum::<u64>())
+            .collect();
+        assert_eq!(hits, (8 * 40 * prompt.len()) as u64);
+        assert_eq!(by_layer, vec![8 * prompt.len() as u64; 40]);
+        (sha, uses, b.cpu_uses - a.cpu_uses)
+    };
+
+    for (what, prompt) in [("short", short), ("long", &long[..])] {
+        let (want, uses, on_cpu) = read(&mut eng, prompt, false);
+        assert!(on_cpu > 0, "{what}: no narrow pass");
+        if what == "long" {
+            assert_eq!(want, pinned_sha("implement"));
+        }
+        let t0 = Instant::now();
+        let (got, again, on_cpu) = read(&mut eng, prompt, true);
+        eprintln!("{what} prompt with slow reads: {:?}", t0.elapsed());
+        assert_eq!(on_cpu, 0, "{what}: no wait was given up");
+        assert_eq!(got, want, "{what}");
+        assert!(again == uses, "{what}: other experts were counted");
+        assert_eq!(io.outstanding(), 0, "{what}");
+        // The sequence goes on as if nothing had been.
+        if what == "long" {
+            let next = eng
+                .forward(&task.greedy_tokens[..1], long.len())
+                .expect("forward");
+            assert_eq!(next[0], task.greedy_tokens[1]);
+        }
+    }
+
+    // A prompt that continues a sequence cannot start over: the state it began with is gone.
+    eng.set_tunables(&set).expect("cold caches");
+    eng.prefill(&long[..long.len() - 5], 0, &[], false)
+        .expect("prefill");
+    io.delay_experts(late);
+    let err = eng
+        .prefill(long, long.len() - 5, &[], false)
+        .expect_err("the GPU gives up waiting");
+    assert_slow_drive(&err);
+    assert_eq!(prefill_sha(&mut eng, long), pinned_sha("implement"));
+
+    // A read that fails is not hidden by a second try, which would find the file well again.
+    eng.set_tunables(&set).expect("cold caches");
+    io.fail_experts(1..usize::MAX);
+    io.arm(1);
+    let err = eng
+        .prefill(short, 0, &[], false)
+        .expect_err("the failed read fails the prefill");
+    io.disarm();
+    io.fail_experts(0..0);
+    assert_eq!(err.status, Status::Io, "{err:?}");
+    assert!(err.message.contains("bytes at"), "{}", err.message);
+    assert_eq!(prefill_sha(&mut eng, long), pinned_sha("implement"));
+}
+
 /// Experts missing in VRAM and RAM are read through the host's queue, into the RAM tier. One that
 /// cannot be read there is read directly, and only if that fails too the call does.
 #[cfg(feature = "cuda")]

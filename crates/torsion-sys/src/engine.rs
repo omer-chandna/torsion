@@ -330,6 +330,10 @@ pub enum TunableKind {
 
 /// Expert traffic since create (`torsion_expert_stats`); index `i` of an array is tier `i`
 /// (`TIER_VRAM`, `TIER_RAM`, `TIER_FILE`).
+///
+/// A prefill may read its prompt a second time if experts took too long to come. The counts of uses
+/// (`hits`, `layer_hits`, `cpu_uses`, `expert_uses`) are then those of the second time alone; all
+/// others are of what was really done.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ExpertStats {
     /// Uses (one per column and chosen expert) by the tier the expert was found in, wherever it was

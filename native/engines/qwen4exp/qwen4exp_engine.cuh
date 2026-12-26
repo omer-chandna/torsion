@@ -87,6 +87,7 @@ struct Hybrid {
     // Why a wait of the running call was given up, if one was: true from when the CPU has nothing left to compute for a
     // layer but experts the files have yet to give, until that layer's outputs are there in time.
     bool awaits_files = false;
+    bool timed_out = false;  // the running call failed because a wait was given up, and not for another reason
     uint64_t cpu_uses = 0;
     uint64_t promoted = 0;
     double cpu_ms = 0;

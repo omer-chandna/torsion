@@ -108,7 +108,8 @@ bool gave_up(const Q4Engine& e) { return e.hy.h && hand_load(e.hy.h->aborted) >=
 
 // The error of a call one of whose waits was given up. A drive that is too slow is no fault of the device: a server
 // throws the model away after one, and would load it again from the same drive.
-ak_status fail_gave_up(const Q4Engine& e) {
+ak_status fail_gave_up(Q4Engine& e) {
+    e.hy.timed_out = true;
     constexpr double kSeconds = static_cast<double>(kHandWaitNs) * 1e-9;
     if (e.hy.awaits_files) {
         return torsion_fail(TORSION_ERR_IO,
@@ -524,7 +525,8 @@ void serve_instead(Q4Engine& e) {
         }
         return TORSION_OK;
     });
-    if (st == TORSION_OK) return;
+    // A wait that was given up is for the caller's thread to find: it stays given up.
+    if (st == TORSION_OK || std::exchange(hy.timed_out, false)) return;
     hy.failed = st;
     hy.failure = torsion_last_error();
     hand_store(hy.h->aborted, hy.pass);  // or the driver, and with it the caller's thread, would wait for the GPU
@@ -561,10 +563,7 @@ ak_status serve(Q4Engine& e, HybridPass& hp, int lead) {
 // unused.
 class Call {
 public:
-    explicit Call(Q4Engine& engine) : e(engine) {
-        e.hy.call = e.hy.last_layer + 1;
-        e.hy.awaits_files = false;
-    }
+    explicit Call(Q4Engine& engine) : e(engine) { begin(); }
     ~Call() {
         if (!ok) {
             abandon();
@@ -576,14 +575,30 @@ public:
     Call& operator=(const Call&) = delete;
     bool ok = false;
 
+    // After a failure: true if the call may be begun again, because all that went wrong is that the GPU gave up a wait.
+    // Nothing of the first try is under way then. Leaves the error message as it is.
+    bool start_over() {
+        if (!e.hy.timed_out || cudaPeekAtLastError() != cudaSuccess || !abandon()) return false;
+        if (cudaStreamQuery(e.stream) != cudaSuccess || cudaStreamQuery(e.copy_stream) != cudaSuccess) return false;
+        begin();
+        return true;
+    }
+
 private:
-    // Sets no error message: the caller has the one that matters.
-    void abandon() {
+    void begin() {
+        e.hy.call = e.hy.last_layer + 1;
+        e.hy.awaits_files = false;
+        e.hy.timed_out = false;
+    }
+
+    // Sets no error message: the caller has the one that matters. False if the GPU does not finish.
+    bool abandon() {
+        if (e.stuck) return false;
         if (e.hy.h) hand_store(e.hy.h->aborted, e.hy.pass);
         stop_reads(e);
         if (!wait_idle(e.stream) || !wait_idle(e.copy_stream)) {
             e.stuck = true;
-            return;
+            return false;
         }
         ExpertManager& ex = e.ex;
         for (const ExpertManager::Promotion& c : ex.promotions) {
@@ -592,6 +607,7 @@ private:
             ex.end_promotion(c);
         }
         ex.promotions.clear();
+        return true;
     }
 
     Q4Engine& e;

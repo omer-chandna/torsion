@@ -164,7 +164,9 @@ typedef struct {
 /* Expert traffic since create. Per-layer detail: the caller sets `n_layers` to the capacity (in
  * layers) of `layer_hits` and `expert_uses` (NULL = no detail) and `n_experts` to the experts per layer
  * of `expert_uses`. The engine always sets both to its real counts and fills min(capacity, count) layers
- * of the arrays that are not NULL; expert_uses only if `n_experts` was its real count. */
+ * of the arrays that are not NULL; expert_uses only if `n_experts` was its real count.
+ * A prefill may read its prompt a second time if experts took too long to come. The counts of uses (hits, layer_hits,
+ * cpu_uses, expert_uses) are then those of the second time alone; all others are of what was really done. */
 typedef struct {
     /* By the tier the expert was found in (TORSION_TIER_*), wherever it was then computed. hits counts uses, one per
      * column and chosen expert. bytes_in[RAM] was copied to VRAM, bytes_in[FILE] was read from the files. */

@@ -111,8 +111,8 @@ enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads
 // expert has a place in RAM, or if there is no RAM tier to read into. Neither changes a bit of the output.
 //
 // With expert_compute 1 or 2 the GPU waits at most 1 s (kHandWaitNs) for a layer's missing experts, file reads
-// included: up to 128 of them at 16 columns. On a drive too slow for that such a pass fails with TORSION_ERR_IO.
-// expert_compute 0 has no such limit.
+// included: up to 128 of them at 16 columns. On a drive too slow for that a prefill from position 0 runs again as with
+// expert_compute 0, which has no such limit; any other call fails with TORSION_ERR_IO.
 const torsion_tunable kTunables[kTCount] = {
     {"pf_cols", 0, 1, 4096, kPfColsDefault, nullptr},
     {"gemv_cols", 0, 1, kMaxCols, kGemvColsDefault, nullptr},
@@ -1152,16 +1152,17 @@ ak_status ple_block(const Q4Engine& e, int T) {
 }
 
 // T columns at positions pos0.. through the trunk; the output head on the last `n_out` columns (logits[0..n_out)).
-ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out) {
+// may_wait: a narrow pass may be a hybrid one, whose waits for the host have a limit.
+ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, bool may_wait = true) {
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
-    const bool hybrid = e.hy.on && T <= kMaxCols;
+    const bool hybrid = may_wait && e.hy.on && T <= kMaxCols;
     if (hybrid) {
         e.hy.pool->begin();
     } else {
         // moe_block orders its copies after earlier reads of a slot by ev_slot_used, which hybrid passes do not record.
-        // It need not know of theirs: within a call only the last pass can be narrow (or all are), and a call ends
-        // with the compute stream empty.
+        // It need not know of theirs: within a call only the last pass can be narrow (or all are), and both a call and
+        // a prompt's first try (q_prefill) end with the compute stream empty.
         TRY(finish_promotions(e, true));
     }
     // §3.1: token_embd rows (pinned host) -> four streams.
@@ -1296,6 +1297,25 @@ ak_status finish_passes(Q4Engine& e) {
     if (gave_up(e)) return fail_gave_up(e);
     return flush_stall(e);
 }
+
+// How often the experts were used, which must not depend on whether a prompt took a second try.
+struct UseCounts {
+    explicit UseCounts(const Q4Engine& e) : layer_hits(e.layer_hits), uses(e.ex.uses), cpu_uses(e.hy.cpu_uses) {
+        std::copy(std::begin(e.hits), std::end(e.hits), hits);
+    }
+    // Allocates nothing.
+    void put_back(Q4Engine& e) const {
+        std::copy(std::begin(hits), std::end(hits), e.hits);
+        std::copy(layer_hits.begin(), layer_hits.end(), e.layer_hits.begin());
+        std::copy(uses.begin(), uses.end(), e.ex.uses.begin());
+        e.hy.cpu_uses = cpu_uses;
+    }
+
+private:
+    uint64_t hits[3];
+    std::vector<uint64_t> layer_hits, uses;
+    uint64_t cpu_uses;
+};
 
 ak_status reset_state(Q4Engine& e) {
     for (const Layer& L : e.m.layers) {
@@ -1587,26 +1607,37 @@ torsion_status q_prefill(torsion_engine* eng, const int32_t* tokens, int32_t n, 
         }
         TRY(use_device(e));
         e.ready = false;
-        Call call(e);
-        ak_status st = AK_OK;
-        if (start == 0) {
-            e.p = 0;
-            st = reset_state(e);
-        } else {
-            e.seq_tokens.resize(static_cast<size_t>(start));
-        }
-        for (int c0 = start; c0 < n && st == AK_OK; c0 += e.pf_cols) {
-            const int T = std::min(e.pf_cols, n - c0);
-            st = pass(e, tokens + c0, T, c0, c0 + T == n ? 1 : 0);
-            if (st == AK_OK) e.seq_tokens.insert(e.seq_tokens.end(), tokens + c0, tokens + c0 + T);
-        }
         int32_t f0 = 0;
-        if (st == AK_OK) st = ck(cudaMemcpyAsync(&f0, e.b.arg, sizeof(int32_t), cudaMemcpyDeviceToHost, e.stream));
-        if (st == AK_OK && last_logits) {
-            st = ck(cudaMemcpyAsync(last_logits, e.b.logits, sizeof(float) * e.m.cfg.vocab, cudaMemcpyDeviceToHost,
-                                    e.stream));
+        const UseCounts before(e);
+        Call call(e);
+        auto read = [&](bool may_wait) -> ak_status {
+            if (start == 0) {
+                e.p = 0;
+                TRY(reset_state(e));
+            } else {
+                e.seq_tokens.resize(static_cast<size_t>(start));
+            }
+            for (int c0 = start; c0 < n; c0 += e.pf_cols) {
+                const int T = std::min(e.pf_cols, n - c0);
+                TRY(pass(e, tokens + c0, T, c0, c0 + T == n ? 1 : 0, may_wait));
+                e.seq_tokens.insert(e.seq_tokens.end(), tokens + c0, tokens + c0 + T);
+            }
+            TRY(ck(cudaMemcpyAsync(&f0, e.b.arg, sizeof(int32_t), cudaMemcpyDeviceToHost, e.stream)));
+            if (last_logits) {
+                TRY(ck(cudaMemcpyAsync(last_logits, e.b.logits, sizeof(float) * e.m.cfg.vocab, cudaMemcpyDeviceToHost,
+                                       e.stream)));
+            }
+            return finish_passes(e);
+        };
+        ak_status st = read(true);
+        // The narrow pass that reads a short prompt, or the end of a long one, gave up: most likely the drive needs more
+        // than 1 s for the experts of a layer. It would need that every time, so read the whole prompt once more by
+        // copying the experts to VRAM, where no wait has a limit. How long the caller waits is then up to the drive. Only
+        // from position 0: a prompt that goes on has overwritten the state it began with.
+        if (st != AK_OK && start == 0 && call.start_over()) {
+            before.put_back(e);
+            st = read(false);
         }
-        if (st == AK_OK) st = finish_passes(e);
         if (st != AK_OK) return st;
         call.ok = true;
         e.p = n;

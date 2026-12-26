@@ -92,7 +92,9 @@ finished). Copies from the staging buffers leave at least 8 of the 16 free for r
 **Failures.** A failed read sets an abort word. Every queued wait returns at once, the token drains, the call returns the
 error and the next prefill starts clean. A wait gives up after 1 s (Windows resets a GPU that hangs for 2 s) and the
 call then fails: with `TORSION_ERR_IO` if the layer still lacked experts from the files, which says that the drive is
-too slow and leaves the engine as good as it was, else with `TORSION_ERR_DEVICE`.
+too slow and leaves the engine as good as it was, else with `TORSION_ERR_DEVICE`. On such a drive a short prompt would
+fail every time. So a prefill from position 0 whose wait was given up runs once more, as a whole and the wide way: that
+way has no limit, and gives the same bits. No other failure is tried again.
 
 **Stand-in.** The thread that serves the layers also launches them, and a call of the CUDA driver can block for as long
 as another program changes the use of video memory. On the reference machine (Windows 11) a thread of the driver then

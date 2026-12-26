@@ -169,9 +169,16 @@ experts of each layer start in RAM; the planner starts none in VRAM, because rea
 On the reference machine no setting beats the defaults (`UD-Q4_K_M`, cold caches before every run, noise 0.3 %): 5 or 6
 threads and a lookahead of 2 gain 0.6 %, below the 1 % the tuner asks for; 3 threads lose 2.5 %, 2 threads 13 %, no
 lookahead 1.6 %. Copy margins other than 4 lose too (2: 2.0 %, 8: 3.7 %), so the margin is not a setting. The profile
-is worth more than any of them: on the six `torsion bench` prompts, none of which it was recorded on, the first 64 tokens
-after a load take 25.7 instead of 27.0 ms each, tokens 65 to 256 take 23.3 instead of 23.5. The time to read the prompts
-stays the same.
+is worth more than any of them. On the six `torsion bench` prompts, none of which it was recorded on, in ms per token
+from the caches as they are after a load, tokens 1 to 64 / 65 to 256:
+
+| | `UD-Q6_K` | `UD-Q4_K_M` |
+|---|---|---|
+| first experts of each layer in RAM | 34.6 / 27.4 | 27.0 / 23.5 |
+| most used ones in RAM | 30.5 / 27.2 | 25.7 / 23.4 |
+
+Reading a prompt takes 3 % less time on `UD-Q6_K` and the same on `UD-Q4_K_M`. `torsion bench` shows no difference: it
+keeps the best of several runs of a prompt, and by then its experts are in RAM either way.
 
 ## Acceptance
 

@@ -257,6 +257,7 @@ ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
         cudaEvent_t done;
     };
     std::vector<Copy> copies;  // the last ones of ex.promotions
+    copies.reserve(missed.size());
     int victim = ex.coldest_slot(of.tick);
     for (const Missed& m : missed) {
         if (victim < 0 || hp.promoted >= budget) break;
@@ -275,14 +276,15 @@ ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
         // files into: the CPU is done with those, and their own copies, if any, came first and marked them busy.
         const int stage = !staged ? -1 : ram ? free_stage() : m.stage;
         if (staged && ram) stage_ram(ex, key, eb, stage);
-        ex.empty_slot(victim);
         uint8_t* dst = ex.vram_blob + static_cast<uint64_t>(victim) * ex.slot_stride;
+        const int place = staged ? -1 : ex.ram.place_of[key];
+        // First what may throw: whatever is marked below is in `promotions`, where Call::abandon finds it.
         copies.push_back({dst, staged ? ex.h_fstage[stage] : ram, ex.ev_slot_ready[victim]});
+        ex.promotions.push_back({victim, stage, place, false});
+        ex.empty_slot(victim);
         ex.fill_slot(victim, layer, m.x);
         ex.slot_copying[victim] = 1;
-        const int place = staged ? -1 : ex.ram.place_of[key];
         if (place >= 0) ex.ram.places[place].copying = true;
-        ex.promotions.push_back({victim, stage, place});
         if (ram) e.bytes_in[TORSION_TIER_RAM] += eb;
         if (staged) {
             ex.stage_busy[stage] = true;
@@ -305,14 +307,10 @@ ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
             ++started;
         }
     }
-    if (st == AK_OK) return flush(e, e.copy_stream);
-    // The call fails and waits for the stream. No event tells of these copies.
-    for (; started < copies.size(); ++started) {
-        ex.empty_slot(ex.promotions.back().slot);
-        ex.end_promotion(ex.promotions.back());
-        ex.promotions.pop_back();
-    }
-    return st;
+    const auto first = ex.promotions.end() - static_cast<std::ptrdiff_t>(copies.size());
+    std::for_each(first, first + static_cast<std::ptrdiff_t>(started),
+                  [](ExpertManager::Promotion& c) { c.started = true; });
+    return st == AK_OK ? flush(e, e.copy_stream) : st;  // if it fails, so does the call, which empties the other slots
 }
 
 // A pseudo-random bit: splitmix64 of n.
@@ -573,7 +571,8 @@ private:
         }
         ExpertManager& ex = e.ex;
         for (const ExpertManager::Promotion& c : ex.promotions) {
-            if (cudaEventQuery(ex.ev_slot_ready[c.slot]) != cudaSuccess) ex.empty_slot(c.slot);
+            // The event of a copy that was never started may tell of an older one that is done.
+            if (!c.started || cudaEventQuery(ex.ev_slot_ready[c.slot]) != cudaSuccess) ex.empty_slot(c.slot);
             ex.end_promotion(c);
         }
         ex.promotions.clear();

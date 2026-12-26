@@ -117,6 +117,9 @@ struct ExpertManager {
         int slot;
         int stage;  // the staging slot it copies from, or -1
         int place;  // the place in the RAM tier it copies from, or -1
+        // The copy is queued, and ev_slot_ready of the slot tells of its end. Until then that event tells of an older
+        // copy, or of none.
+        bool started;
     };
     std::deque<Promotion> promotions;
 

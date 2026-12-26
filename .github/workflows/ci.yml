@@ -52,3 +52,10 @@ jobs:
         run: cargo clippy --workspace --all-targets --features cuda -- -D warnings
       - name: Compile CUDA-gated tests
         run: cargo test --workspace --features cuda --no-run
+      # The command of CONTRIBUTING.md, for one architecture.
+      - name: Compile the qwen4exp op checks
+        run: |
+          "$CUDA_PATH/bin/nvcc" -O3 -std=c++17 --use_fast_math -arch=sm_80 -Xcompiler -ffp-contract=off \
+            -I native -I native/include -I native/core -I native/cuda -I native/core/ref -I native/engines/qwen4exp \
+            -o "$RUNNER_TEMP/check_ops" native/tools/qwen4exp_check/check_ops.cu native/core/ref/qwen4exp_ref.cpp \
+            native/core/ref/quant_ref.cpp native/cpu/expert_act.cpp

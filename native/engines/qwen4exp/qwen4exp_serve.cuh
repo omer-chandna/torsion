@@ -78,12 +78,12 @@ class Running {
 public:
     Running(Q4Engine& engine, HybridPass& hp) : e(engine) {
         e.hy.stand_in->begin();
-        e.hy.failed = TORSION_OK;
         e.hy.running = &hp;
     }
     ~Running() {
         e.hy.running = nullptr;
         e.hy.stand_in->end();
+        e.hy.failed = TORSION_OK;  // or the next pass would fail as well, if it is a wide one
     }
     Running(const Running&) = delete;
     Running& operator=(const Running&) = delete;

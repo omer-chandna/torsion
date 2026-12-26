@@ -224,6 +224,9 @@ pub fn run(args: Args) -> Result<()> {
             st.cpu_ms,
             st.promoted,
         );
+        if st.predicted + st.direct_reads > 0 {
+            println!("{}", st.file_reads());
+        }
     }
     if let Some(path) = &args.output {
         let mut doc = json!({
@@ -244,6 +247,12 @@ pub fn run(args: Args) -> Result<()> {
                 "cpu_ms": round(st.cpu_ms, 2),
                 "cpu_uses": st.cpu_uses,
                 "promoted": st.promoted,
+                "lookahead_runs": st.lookahead_runs,
+                "predicted": st.predicted,
+                "predicted_used": st.predicted_used,
+                "direct_reads": st.direct_reads,
+                "file_waits": st.file_waits,
+                "file_wait_ms": round(st.file_wait_ms, 2),
                 "ram_pinned_bytes": st.ram_pinned_bytes,
                 "ram_pageable_bytes": st.ram_pageable_bytes,
                 "layer_hits": st.layer_hits,

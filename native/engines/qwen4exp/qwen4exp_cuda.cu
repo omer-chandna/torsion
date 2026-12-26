@@ -423,7 +423,9 @@ void destroy_engine(Q4Engine* e) {
     if (!e) return;
     e->reads.cancel();
     cudaSetDevice(e->dev);
-    if (e->stuck || (e->stream && !wait_idle(e->stream)) || (e->copy_stream && !wait_idle(e->copy_stream))) {
+    // Also after a call that found the GPU stuck (e->stuck): it may have finished since. If it never does, wait_idle
+    // gives up after kHostWait, so this ends either way.
+    if ((e->stream && !wait_idle(e->stream)) || (e->copy_stream && !wait_idle(e->copy_stream))) {
         std::fprintf(stderr, "qwen4exp: the GPU does not finish its work; its memory is not freed\n");
         e->hy.stand_in.reset();
         e->hy.pool.reset();

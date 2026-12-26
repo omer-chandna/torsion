@@ -5,6 +5,7 @@
 
 #include "host_ram.h"
 #include "qwen4exp_model.cuh"
+#include "qwen4exp_ram_cache.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -80,13 +81,12 @@ struct FreeOrdinary {
 struct ExpertManager {
     // Starting backing tier per expert [n_layers * kNExp]: VRAM (preloaded), RAM, or FILE.
     std::vector<uint8_t> home_tier;
-    // RAM tier: chunks of pinned and of ordinary memory + per-expert contiguous [gate | up | down] pointer (or
-    // nullptr). The CPU computes from either kind. The GPU copies from pinned memory only: an expert in ordinary
-    // memory is copied to a staging slot first, like one from the files (stage_ram).
+    // RAM tier: chunks of pinned and of ordinary memory, and the experts in them (qwen4exp_ram_cache.cuh). The CPU
+    // computes from either kind. The GPU copies from pinned memory only: an expert in ordinary memory is copied to a
+    // staging slot first, like one from the files (stage_ram).
     std::vector<uint8_t*> pinned_chunks;
     std::vector<std::unique_ptr<uint8_t, FreeOrdinary>> ordinary_chunks;
-    std::vector<uint8_t*> ram_ptr;      // [n_layers * kNExp]
-    std::vector<uint8_t> ram_ordinary;  // [n_layers * kNExp], ram_ptr is ordinary memory
+    RamCache ram;
     uint64_t pinned_bytes = 0;
     uint64_t ordinary_bytes = 0;
 
@@ -113,7 +113,8 @@ struct ExpertManager {
     // the slot and only then uses the slot. A pass that copies its misses begins when they are all done.
     struct Promotion {
         int slot;
-        int stage;  // the staging slot it copies from, -1 if it copies from pinned memory of the RAM tier
+        int stage;  // the staging slot it copies from, or -1
+        int place;  // the place in the RAM tier it copies from, or -1
     };
     std::deque<Promotion> promotions;
 
@@ -178,6 +179,13 @@ struct ExpertManager {
         slot_last[sl] = lfu_tick;
     }
 
+    // Forgets a background copy that has ended: what it read from may be written to again.
+    void end_promotion(const Promotion& c) {
+        slot_copying[c.slot] = 0;
+        if (c.stage >= 0) stage_busy[c.stage] = false;
+        if (c.place >= 0) ram.places[c.place].copying = false;
+    }
+
     void release() {
         for (cudaEvent_t& ev : ev_slot_ready) {
             if (ev) cudaEventDestroy(ev);
@@ -211,7 +219,7 @@ struct ExpertManager {
         for (uint8_t* c : pinned_chunks) cudaFreeHost(c);
         pinned_chunks.clear();
         ordinary_chunks.clear();
-        ram_ptr.clear();
+        ram = {};
     }
 };
 
@@ -241,9 +249,9 @@ struct RamLimits {
 //
 // A refused chunk is tried again at half the size. A chunk that would not leave kHostReserve counts as refused, before
 // the driver is asked. When not even one expert can be pinned, the tier goes on in ordinary memory, up to
-// placement.ram_pageable_bytes. The experts that find no place start in the file tier: they keep a null
-// ram_ptr, which reads as a miss there (every expert is readable from the files, so this changes no bit). The
-// allocations that are required (token_embd, staging, host buffers) were made before and fail with TORSION_ERR_OOM.
+// placement.ram_pageable_bytes. The experts that find no place start in the file tier (every expert is readable from
+// the files, so this changes no bit). The allocations that are required (token_embd, staging, host buffers) were made
+// before and fail with TORSION_ERR_OOM.
 ak_status load_ram_tier(ExpertManager& ex, const Model& m, const torsion_host_io& io, const torsion_placement& pl,
                         const RamLimits& limits) {
     struct Item {
@@ -262,6 +270,7 @@ ak_status load_ram_tier(ExpertManager& ex, const Model& m, const torsion_host_io
     // Filled below without growing: that could throw and lose a chunk.
     ex.pinned_chunks.reserve(items.size());
     ex.ordinary_chunks.reserve(items.size());
+    ex.ram.places.reserve(items.size());
     // Bytes that may be taken now.
     auto room = [&]() -> uint64_t {
         const uint64_t used = ex.pinned_bytes + ex.ordinary_bytes;
@@ -306,8 +315,12 @@ ak_status load_ram_tier(ExpertManager& ex, const Model& m, const torsion_host_io
             for (; idx < end; ++idx) {
                 const Item& it = items[idx];
                 TRY(read_expert(io, m.layers[it.l], it.x, at));
-                ex.ram_ptr[ExpertManager::key(it.l, it.x)] = at;
-                ex.ram_ordinary[ExpertManager::key(it.l, it.x)] = ordinary ? 1 : 0;
+                RamPlace place;
+                place.at = at;
+                place.bytes = it.bytes;
+                place.ordinary = ordinary;
+                ex.ram.places.push_back(place);
+                ex.ram.fill(static_cast<int>(ex.ram.places.size()) - 1, ExpertManager::key(it.l, it.x), 0);
                 at += it.bytes;
             }
         }
@@ -326,7 +339,7 @@ ak_status load_ram_tier(ExpertManager& ex, const Model& m, const torsion_host_io
 
 // Copies an expert that lies in ordinary memory to staging slot `fi`, which no copy may be reading.
 void stage_ram(ExpertManager& ex, size_t key, uint64_t bytes, int fi) {
-    std::memcpy(ex.h_fstage[fi], ex.ram_ptr[key], bytes);
+    std::memcpy(ex.h_fstage[fi], ex.ram.find(key), bytes);
 }
 
 // Initializes the VRAM slot cache (or full VRAM preload) and the staging ring. The RAM tier is left to load_ram_tier:
@@ -336,8 +349,7 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
     const int NL = m.cfg.n_layers;
     const size_t total_ex = static_cast<size_t>(NL) * kNExp;
     ex.home_tier.assign(total_ex, TORSION_TIER_FILE);
-    ex.ram_ptr.assign(total_ex, nullptr);
-    ex.ram_ordinary.assign(total_ex, 0);
+    ex.ram.place_of.assign(total_ex, -1);
     ex.slot_of.assign(total_ex, -1);
     ex.freq.assign(total_ex, 0);
 

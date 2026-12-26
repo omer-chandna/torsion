@@ -27,7 +27,8 @@
 // placement->files names, a pass's n-gram rows through its queue and the rest with read_at; the model is never mapped.
 //
 // This file and the headers of its folder are one translation unit: qwen4exp_model.cuh (GGUF headers, model
-// description), qwen4exp_experts.cuh (the experts' memory), qwen4exp_engine.cuh (the engine's state),
+// description), qwen4exp_experts.cuh (the experts' memory), qwen4exp_ram_cache.cuh (which experts are in RAM),
+// qwen4exp_engine.cuh (the engine's state),
 // qwen4exp_hybrid.cuh and qwen4exp_serve.cuh (GPU and host side of the hybrid pass), qwen4exp_ops.cuh (kernels),
 // qwen4exp_fused.cuh (kernels that do several of those kernels' work, for decode).
 
@@ -933,14 +934,15 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
             h_ptrs[w0 + k] = dst;
             // Do not overwrite this VRAM slot until the compute stream finishes any earlier read from it.
             TRY(ck(cudaStreamWaitEvent(cs, ex.ev_slot_used[sl], 0)));
-            const int tier = ex.ram_ptr[key] ? TORSION_TIER_RAM : TORSION_TIER_FILE;
-            if (tier == TORSION_TIER_RAM && !ex.ram_ordinary[key]) {
-                TRY(ck(cudaMemcpyAsync(dst, ex.ram_ptr[key], eb, cudaMemcpyHostToDevice, cs)));
+            const uint8_t* ram = ex.ram.find(key);
+            const int tier = ram ? TORSION_TIER_RAM : TORSION_TIER_FILE;
+            if (ram && !ex.ram.ordinary(key)) {
+                TRY(ck(cudaMemcpyAsync(dst, ram, eb, cudaMemcpyHostToDevice, cs)));
             } else {
                 const int fi = ex.fstage_next;
                 ex.fstage_next = (ex.fstage_next + 1) % kFileStage;
                 TRY(ck(cudaEventSynchronize(ex.ev_fstage_done[fi])));
-                if (tier == TORSION_TIER_RAM) {
+                if (ram) {
                     stage_ram(ex, key, eb, fi);
                 } else {
                     TRY(read_expert(e.io, L, x, ex.h_fstage[fi]));

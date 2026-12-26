@@ -92,8 +92,7 @@ ak_status finish_promotions(ExpertManager& ex, bool wait) {
         const cudaError_t q = wait ? cudaEventSynchronize(done) : cudaEventQuery(done);
         if (q == cudaErrorNotReady) return AK_OK;
         TRY(ck(q));
-        ex.slot_copying[c.slot] = 0;
-        if (c.stage >= 0) ex.stage_busy[c.stage] = false;
+        ex.end_promotion(c);
         ex.promotions.pop_front();
     }
     return AK_OK;
@@ -117,7 +116,7 @@ ak_status promote(Q4Engine& e, HybridPass& hp, int layer, uint64_t layer_tick, s
     const int budget = (e.hy.promote_max * (layer + 1) + NL - 1) / NL;
     if (hp.promoted >= budget || missed.empty()) return AK_OK;
     auto uses = [&](const Missed& m) { return ex.freq[ExpertManager::key(layer, m.x)]; };
-    auto in_ram = [&](const Missed& m) { return ex.ram_ptr[ExpertManager::key(layer, m.x)] != nullptr; };
+    auto in_ram = [&](const Missed& m) { return ex.ram.find(ExpertManager::key(layer, m.x)) != nullptr; };
     auto free_stage = [&] {
         return static_cast<int>(std::find(ex.stage_busy, ex.stage_busy + kFileStage, false) - ex.stage_busy);
     };
@@ -135,8 +134,8 @@ ak_status promote(Q4Engine& e, HybridPass& hp, int layer, uint64_t layer_tick, s
         if (ex.promotions.size() >= static_cast<size_t>(e.hy.promote_max)) break;
         const size_t key = ExpertManager::key(layer, m.x);
         if (ex.slot_of[key] >= 0) continue;  // its copy is still under way
-        const bool ram = ex.ram_ptr[key] != nullptr;
-        const bool staged = !ram || ex.ram_ordinary[key];
+        const uint8_t* ram = ex.ram.find(key);
+        const bool staged = !ram || ex.ram.ordinary(key);
         if (staged && stages <= 0) continue;
         if (!ram && m.stage < 0) continue;
         if (ex.owner_layer[victim] >= 0) {
@@ -149,12 +148,14 @@ ak_status promote(Q4Engine& e, HybridPass& hp, int layer, uint64_t layer_tick, s
         if (staged && ram) stage_ram(ex, key, eb, stage);
         ex.empty_slot(victim);
         uint8_t* dst = ex.vram_blob + static_cast<uint64_t>(victim) * ex.slot_stride;
-        TRY(ck(cudaMemcpyAsync(dst, staged ? ex.h_fstage[stage] : ex.ram_ptr[key], eb, cudaMemcpyHostToDevice,
+        TRY(ck(cudaMemcpyAsync(dst, staged ? ex.h_fstage[stage] : ram, eb, cudaMemcpyHostToDevice,
                                e.copy_stream)));
         TRY(ck(cudaEventRecord(ex.ev_slot_ready[victim], e.copy_stream)));
         ex.fill_slot(victim, layer, m.x);
         ex.slot_copying[victim] = 1;
-        ex.promotions.push_back({victim, stage});
+        const int place = staged ? -1 : ex.ram.place_of[key];
+        if (place >= 0) ex.ram.places[place].copying = true;
+        ex.promotions.push_back({victim, stage, place});
         if (ram) e.bytes_in[TORSION_TIER_RAM] += eb;
         if (staged) {
             ex.stage_busy[stage] = true;
@@ -198,8 +199,6 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp) {
     constexpr int kUnseen = -2;
     std::array<int, kNExp> slot;      // of each expert used here, -1 = not in VRAM
     slot.fill(kUnseen);
-    std::array<int, kNExp> stage;     // its staging slot, -1 = none
-    stage.fill(-1);
     std::array<int, kMaxPairs> ids;
     std::array<int, kMaxPairs> reads;  // experts to read from the files
     int n_reads = 0;
@@ -233,7 +232,7 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp) {
                 missed.push_back({x, -1});
             }
         }
-        const uint8_t* ram = ex.ram_ptr[key];
+        const uint8_t* ram = ex.ram.find(key);
         count_uses(e, layer, slot[x] >= 0 ? TORSION_TIER_VRAM : ram ? TORSION_TIER_RAM : TORSION_TIER_FILE, 1);
         const bool scattered = hy.scatter && coin(hy.draws++);
         if (slot[x] >= 0 && !scattered) {
@@ -243,6 +242,7 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp) {
         h.ptrs[p] = nullptr;
         ++hy.cpu_uses;
         if (ram) {
+            ex.ram.places[ex.ram.place_of[key]].last = ex.lfu_tick;
             add_job(p, ram);
             continue;
         }
@@ -252,27 +252,40 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp) {
     hand_store(h.table, number);
 
     run_jobs(hy);
-    // Experts from the files, as many at a time as there is staging: at least kNUsed (promote leaves them).
-    for (int done = 0; done < n_reads;) {
-        stage.fill(-1);
-        const int first = done;
-        for (int fi = 0; fi < kFileStage && done < n_reads; ++fi) {
-            if (ex.stage_busy[fi]) continue;
-            const int x = reads[done++];
+    // Experts from the files, one at a time: into the RAM tier, where they stay, or into staging if it has no place.
+    int fi = -1;
+    for (int r = 0; r < n_reads; ++r) {
+        const int x = reads[r];
+        const size_t key = ExpertManager::key(layer, x);
+        const int place = ex.ram.coldest_place(layer_expert_bytes(L), layer_tick, ex.freq);
+        const uint8_t* w = nullptr;
+        if (place >= 0) {
+            ex.ram.empty(place);
+            TRY(read_expert(e.io, L, x, ex.ram.places[place].at));
+            ex.ram.fill(place, key, ex.lfu_tick);
+            w = ex.ram.places[place].at;
+        } else {
+            // The next free staging slot. If more experts are read than there are, the first ones lose theirs.
+            for (int i = 0; i < kFileStage; ++i) {
+                fi = (fi + 1) % kFileStage;
+                if (!ex.stage_busy[fi]) break;
+            }
+            if (ex.stage_busy[fi]) return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: no free staging");
+            for (Missed& m : missed) {
+                if (m.stage == fi) m.stage = -1;
+                if (m.x == x) m.stage = fi;
+            }
             TRY(read_expert(e.io, L, x, ex.h_fstage[fi]));
-            e.bytes_in[TORSION_TIER_FILE] += layer_expert_bytes(L);
-            stage[x] = fi;
+            w = ex.h_fstage[fi];
         }
-        if (done == first) return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: no free staging for file-tier experts");
+        e.bytes_in[TORSION_TIER_FILE] += layer_expert_bytes(L);
         for (int i = 0; i < n_waiting; ++i) {
-            const int fi = stage[ids[waiting[i]]];
-            if (fi >= 0) add_job(waiting[i], ex.h_fstage[fi]);
+            if (ids[waiting[i]] == x) add_job(waiting[i], w);
         }
         run_jobs(hy);
     }
     hand_store(h.outputs, number);
 
-    for (Missed& m : missed) m.stage = stage[m.x];
     return promote(e, hp, layer, layer_tick, missed);
 }
 
@@ -324,8 +337,7 @@ private:
         ExpertManager& ex = e.ex;
         for (const ExpertManager::Promotion& c : ex.promotions) {
             if (cudaEventQuery(ex.ev_slot_ready[c.slot]) != cudaSuccess) ex.empty_slot(c.slot);
-            ex.slot_copying[c.slot] = 0;
-            if (c.stage >= 0) ex.stage_busy[c.stage] = false;
+            ex.end_promotion(c);
         }
         ex.promotions.clear();
     }

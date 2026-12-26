@@ -1435,6 +1435,45 @@ fn qwen4exp_columns_share_experts_and_slots() {
     }
 }
 
+/// An expert that a decode step reads from the files stays in RAM, in pinned as in ordinary memory: the
+/// same step again finds it there. Nothing is copied to VRAM here, so no other cache can help.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_experts_read_while_decoding_stay_in_ram() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let n = task.prompt_tokens.len();
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    pl.vram_expert_bytes = 16 * LARGEST_EXPERT;
+    for pl in [with_pinned(&pl, u64::MAX), with_pinned(&pl, 0)] {
+        let set = [("promote_max", 0)];
+        let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
+        let created = eng.expert_stats().expect("expert_stats");
+        let mut step = || {
+            eng.prefill(&task.prompt_tokens, 0, &[], false)
+                .expect("prefill");
+            let before = eng.expert_stats().expect("expert_stats");
+            let next = eng.forward(&task.greedy_tokens[..1], n).expect("forward");
+            assert_eq!(next[0], task.greedy_tokens[1]);
+            let after = eng.expert_stats().expect("expert_stats");
+            (after.hits[2] - before.hits[2], after)
+        };
+        let (first, _) = step();
+        let (second, st) = step();
+        eprintln!("uses found in the files: {first}, then {second}");
+        assert!(first > 80, "{first} uses");
+        assert!(second * 4 <= first, "{first}, then {second}");
+        assert_eq!(
+            (st.ram_pinned_bytes, st.ram_pageable_bytes),
+            (created.ram_pinned_bytes, created.ram_pageable_bytes),
+            "the tier does not grow"
+        );
+    }
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]

@@ -1693,7 +1693,7 @@ fn qwen4exp_decodes_while_another_program_takes_vram() {
     let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
     // The tokens of a greedy decode, and how long the longest step took.
     let decode = |eng: &mut NativeEngine| {
-        let mut end = task.prompt_tokens.len();
+        let end = task.prompt_tokens.len();
         eng.prefill(&task.prompt_tokens, 0, &[], false)
             .expect("prefill");
         let mut tokens = vec![task.greedy_tokens[0]];
@@ -1701,11 +1701,10 @@ fn qwen4exp_decodes_while_another_program_takes_vram() {
         for step in 0..STEPS {
             let t0 = Instant::now();
             let next = eng
-                .forward(&tokens[step..], end)
+                .forward(&tokens[step..], end + step)
                 .unwrap_or_else(|e| panic!("step {step}, after {:?}: {e}", t0.elapsed()));
             longest = longest.max(t0.elapsed());
             tokens.push(next[0]);
-            end += 1;
         }
         (tokens, longest)
     };

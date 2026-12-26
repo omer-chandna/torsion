@@ -100,8 +100,11 @@ fn values(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use torsion_gguf::testutil::GgufBuilder;
+    use torsion_gguf::{GgmlType, Value};
+    use torsion_hw::{CpuInfo, RamInfo};
     use torsion_sys::engine::TunableKind;
-    use torsion_tune::cache::Key;
+    use torsion_tune::cache::{Key, ModelId, save};
 
     fn tunables() -> Vec<Tunable> {
         ["kv8", "cpu_threads", "lookahead"]
@@ -151,6 +154,56 @@ mod tests {
         assert!(e.contains("`speed`"), "{e}");
         let e = values(&ts, None, &[("kv8".into(), 9)]).unwrap_err();
         assert!(e.contains("0..=8"), "{e}");
+    }
+
+    /// What `serve` and `bench` do with a stored result: they create the engine with it, on the machine it was
+    /// measured on and on no other.
+    #[test]
+    fn a_stored_result_reaches_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("m.gguf");
+        let model = GgufBuilder::new()
+            .kv("general.architecture", Value::String("toy-greedy".into()))
+            .tensor("t", &[32, 32], GgmlType::F32);
+        std::fs::write(&gguf, model.build()).unwrap();
+        let mut engines = torsion_sys::engine::builtin_engines().into_iter();
+        let toy = engines.find(|d| d.name() == "toy_greedy").unwrap();
+        let hw = |cores| HardwareProfile {
+            os: "x".into(),
+            arch: "x".into(),
+            cpu: CpuInfo {
+                vendor: "x".into(),
+                brand: "x".into(),
+                physical_cores: cores,
+                logical_cores: cores,
+                features: vec![],
+            },
+            ram: RamInfo {
+                total_bytes: 1 << 35,
+                available_bytes: 1 << 34,
+            },
+            gpus: vec![],
+            notes: vec![],
+            measured: None,
+        };
+        let mut t = stored();
+        t.key = Key::new(&ModelId::read(&gguf).unwrap(), &toy, &hw(6));
+        t.tunables = BTreeMap::from([("cpu_threads".into(), 6)]);
+        let results = dir.path().join("tune");
+        save(&results, &t).unwrap();
+        let get = |cores, dir, given: &[(String, i32)]| {
+            settings(&toy, "m", &gguf, &|| hw(cores), dir, given).unwrap()
+        };
+        let results = Some(results.as_path());
+
+        let s = get(6, results, &[]);
+        assert_eq!(s.values, [6]);
+        assert!(s.notes[0].contains("cpu_threads 6"), "{:?}", s.notes);
+        assert_eq!(get(6, results, &[("cpu_threads".into(), 3)]).values, [3]);
+        assert_eq!(get(6, None, &[]), Settings::default());
+        let s = get(8, results, &[]);
+        assert!(s.values.is_empty());
+        assert!(s.notes[0].contains("torsion tune m"), "{:?}", s.notes);
     }
 
     /// A RAM margin the user sets is the one the RAM tier is planned with, also if it is the default.

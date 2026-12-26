@@ -174,8 +174,9 @@ typedef struct {
     double cpu_ms;     /* time the CPU spent computing experts, file reads excluded */
     uint64_t cpu_uses; /* uses computed on the CPU, a part of the sum of hits */
     uint64_t promoted; /* experts copied to VRAM in the background, for later tokens */
-    /* The experts such passes (those that compute on the CPU) read from the files, each counted once per read. An expert
-     * under way when its layer is served was found in the files, as hits counts it, although its read had begun. */
+    /* The experts such passes (those that compute on the CPU) read from the files, counted when their read starts. A
+     * read that fails while its layer waits for it is repeated, which is not counted again. An expert under way when its
+     * layer is served was found in the files, as hits counts it, although its read had begun. */
     uint64_t lookahead_runs; /* layers in which the GPU predicted the experts of later ones */
     uint64_t predicted;      /* experts read because they were predicted for a layer */
     uint64_t predicted_used; /* of those, chosen by that layer. predicted_used / predicted is how often a predicted

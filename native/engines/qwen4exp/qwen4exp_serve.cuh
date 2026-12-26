@@ -352,6 +352,7 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp) {
             const int x = reads[r];
             const size_t key = ExpertManager::key(layer, x);
             if (const uint8_t* w = ex.ram.find(key)) {
+                if (wait) ++e.file_waits;
                 add_jobs(x, w);
             } else if (ex.ram.reading(key)) {
                 reads[left++] = x;
@@ -360,7 +361,6 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp) {
             }
         }
         n_queued = left;
-        if (!wait) e.file_waits += static_cast<uint64_t>(left);
         run_jobs(hy);
     }
     e.file_waits += static_cast<uint64_t>(n_direct);

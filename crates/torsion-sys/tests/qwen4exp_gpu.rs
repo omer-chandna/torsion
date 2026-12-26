@@ -1274,8 +1274,19 @@ fn qwen4exp_failed_queued_expert_reads_are_read_directly() {
     // The first part of an expert, a later one, many in a row, all.
     for which in [1..2, 50..51, 100..160, 1..usize::MAX] {
         io.fail_experts(which.clone());
+        let before = eng.expert_stats().unwrap();
         let got = decode_trace(&mut eng, task);
+        let after = eng.expert_stats().unwrap();
         assert!(io.experts() >= which.start, "{which:?}: never asked for");
+        // An expert is waited for once, although its read failed and was repeated.
+        let needed =
+            after.direct_reads + after.predicted_used - before.direct_reads - before.predicted_used;
+        let waits = after.file_waits - before.file_waits;
+        eprintln!("{which:?}: {needed} experts needed, {waits} waited for");
+        assert!(
+            waits <= needed,
+            "{which:?}: {waits} waits for {needed} experts"
+        );
         assert!(want.logits == got.logits, "{which:?}: the logits differ");
         assert_eq!(want.argmax, got.argmax, "{which:?}");
     }

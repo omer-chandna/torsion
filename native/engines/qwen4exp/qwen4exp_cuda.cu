@@ -1069,10 +1069,14 @@ ak_status submit_ple_rows(Q4Engine& e, const int32_t* tokens, int T, int pos0) {
 // waits for the host give up after 1 s, and a read may take longer. That is also why nothing that needs the rows is
 // launched before they are here.
 ak_status upload_ple_rows(Q4Engine& e, HybridPass& hp, int T) {
-    while (e.reads.under_way()) {
+    ak_status failed = AK_OK;
+    while (e.reads.under_way() && failed == AK_OK) {
         TRY(serve(e, hp, kMaxLead));
-        TRY(e.reads.poll(hp.served < hp.launched ? 0 : 100));
+        TRY(e.reads.poll(hp.served < hp.launched ? 0 : 100, [&](uint64_t row, torsion_status st) {
+            if (st != TORSION_OK) failed = torsion::HostReads::fail(row, st);
+        }));
     }
+    TRY(failed);
     const uint64_t rb = e.m.ple_row_bytes;
     for (const auto& [to, from] : e.ple_repeats) std::memcpy(e.h_ple_raw + to * rb, e.h_ple_raw + from * rb, rb);
     return ck(cudaMemcpyAsync(e.b.ple_raw, e.h_ple_raw, static_cast<size_t>(T) * kPleHeads * rb, cudaMemcpyHostToDevice,

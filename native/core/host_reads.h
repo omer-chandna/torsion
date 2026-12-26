@@ -39,9 +39,11 @@ public:
         return TORSION_OK;
     }
 
-    // Takes the requests that have ended, waiting up to wait_ms for the first. An error if one of them failed or if
-    // the host is stuck; the caller then cancels.
-    torsion_status poll(int32_t wait_ms) {
+    // Takes requests that have ended, waiting up to wait_ms for the first, and calls ended(tag, status) for each. What
+    // the failure of a request means is for the caller to say. An error if the host is stuck or its queue fails; the
+    // caller then cancels.
+    template <class Ended>
+    torsion_status poll(int32_t wait_ms, Ended &&ended) {
         if (under_way_ == 0) return TORSION_OK;
         torsion_read_done done[kBatch];
         int32_t n = 0;
@@ -49,26 +51,32 @@ public:
         if (torsion_status st = io_.poll(io_.ctx, wait_ms, done, kBatch, &n))
             return torsion_fail(st, "waiting for reads of the model files failed");
         under_way_ -= std::min<uint64_t>(under_way_, static_cast<uint64_t>(n));
-        for (int32_t i = 0; i < n; ++i)
-            if (done[i].status != TORSION_OK)
-                return torsion_fail(done[i].status, "reading the model files failed (request %llu)",
-                                    static_cast<unsigned long long>(done[i].tag));
         if (n > 0) {
             waited_ = {};
-            return TORSION_OK;
+        } else {
+            waited_ += std::chrono::steady_clock::now() - t0;
+            if (waited_ > limit_)
+                return torsion_fail(TORSION_ERR_IO, "no read of the model files has ended for %lld s",
+                                    static_cast<long long>(limit_.count()));
         }
-        waited_ += std::chrono::steady_clock::now() - t0;
-        if (waited_ > limit_)
-            return torsion_fail(TORSION_ERR_IO, "no read of the model files has ended for %lld s",
-                                static_cast<long long>(limit_.count()));
+        for (int32_t i = 0; i < n; ++i) ended(done[i].tag, done[i].status);
         return TORSION_OK;
     }
 
-    // Waits until every request has ended well, or fails as poll does.
+    // Waits until every request has ended. An error if one of them failed, or as poll; the caller then cancels.
     torsion_status finish() {
-        while (under_way_ > 0)
-            if (torsion_status st = poll(100)) return st;
-        return TORSION_OK;
+        torsion_status failed = TORSION_OK;
+        while (under_way_ > 0 && failed == TORSION_OK)
+            if (torsion_status st = poll(100, [&](uint64_t tag, torsion_status end) {
+                    if (end != TORSION_OK) failed = fail(tag, end);
+                }))
+                return st;
+        return failed;
+    }
+
+    // The error of a request that ended with `status`.
+    static torsion_status fail(uint64_t tag, torsion_status status) {
+        return torsion_fail(status, "reading the model files failed (request %llu)", static_cast<unsigned long long>(tag));
     }
 
     // Ends every request and forgets their results. Leaves the last error message alone.

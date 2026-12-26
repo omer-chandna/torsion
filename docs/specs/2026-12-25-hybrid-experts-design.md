@@ -163,8 +163,9 @@ layers ahead more are in time, but more are wrong, and every expert read in vain
 
 **Tuner** (`torsion-tune`). `torsion tune` measures decode over CPU threads, the lookahead width, the copy budget and
 the compute location, records which experts are used, checks that logits are bitwise unchanged, and stores the result per
-model file, GPU, driver, CPU and Torsion version (`2026-12-12-torsion-design.md` 6.10). The usage profile decides which
-experts of each layer start in RAM; the planner starts none in VRAM, because reading a prompt replaces them.
+model file, GPU, driver, CPU, RAM size and Torsion version (`2026-12-12-torsion-design.md` 6.10). The usage profile
+decides which experts of each layer start in RAM; the planner starts none in VRAM, because reading a prompt replaces
+them, unless all of them fit: then none of the settings matters, and only the defaults are measured.
 
 On the reference machine no setting beats the defaults (`UD-Q4_K_M`, cold caches before every run, noise 0.3 %): 5 or 6
 threads and a lookahead of 2 gain 0.6 %, below the 1 % the tuner asks for; 3 threads lose 2.5 %, 2 threads 13 %, no

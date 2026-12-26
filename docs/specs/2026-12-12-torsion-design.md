@@ -6,7 +6,7 @@ Status: approved by the author · 2026-12-13
 
 Torsion is an open source inference engine for running large language models on the hardware people already own.
 You download one binary, it measures your machine, recommends models that will run well on it (Q6 by default,
-with adjustable filters), downloads them, tunes its engines to your exact hardware, and serves an
+with adjustable filters), downloads them, tunes its engines to your exact hardware when asked to, and serves an
 OpenAI-compatible API that coding agents (OpenCode, Continue, Aider, ...) can use.
 
 It exists to take what was done by hand in `qwen-coder-kernel` (one model, one GPU, 46 → 100-350 tok/s,
@@ -25,9 +25,9 @@ the model or datacenter GPUs.
 2. **Hardware-aware recommendations**: detect GPU, VRAM, PCIe link, CPU features, RAM and disk read speed; list
    models and quants with fit class, estimated speed and usable context; default filter Q6_K; all filters adjustable
    and persisted.
-3. **Engines as plugins, autotuned per machine**: an engine implements one model family on one backend; Torsion
-   sweeps its declared tunables on first load and keeps the fastest configuration whose output is bit-identical to
-   the reference.
+3. **Engines as plugins, tuned per machine**: an engine implements one model family on one backend; `torsion tune`
+   sweeps those of its declared tunables that do not change the arithmetic, and keeps the fastest configuration whose
+   output is bit-identical to the reference. Never on load (6.10).
 4. **Tiered weight placement** across VRAM, RAM and SSD, with expert caching for mixture-of-experts (MoE) models.
 5. **2-layer predictive lookahead** that prefetches experts from SSD → RAM → VRAM without co-trained predictors.
 6. **GPU + CPU hybrid expert compute**: experts resident in VRAM run on the GPU, experts resident in RAM can run on
@@ -283,10 +283,11 @@ Rules:
    follow-up turns, which touch nearly every expert.
 2. Non-expert weights (attention / DeltaNet, shared expert, routers, norms, lm_head) go to VRAM. The token embedding
    stays in pinned RAM (one row per token is copied), as in qwen-coder-kernel.
-3. Remaining VRAM becomes the **expert cache**: fixed-size slots, initially filled with the most frequently used
-   experts from the usage profile; managed at runtime (policy is a tunable: LFU with aging by default).
-4. Remaining RAM holds the next most-used experts (pinned up to the OS's limit, so copies are DMA; ordinary memory
-   beyond it). The rest stay on SSD.
+3. Remaining VRAM becomes the **expert cache**: fixed-size slots, empty at first and filled on demand with the experts
+   that are used (LFU with aging). If every expert fits, all are loaded at the start and stay.
+4. Remaining RAM holds experts from the start: the most used ones of each layer by the usage profile (5.), without one
+   those with the lowest numbers (pinned up to the OS's limit, so copies are DMA; ordinary memory beyond it). The rest
+   stay on SSD.
    **Tiers are exclusive** (my call): an expert cached in VRAM does not also occupy RAM. Promoting an expert to VRAM
    swaps the evicted one back into the freed RAM slot (a device→host copy, never an SSD write). On the author's
    machine this keeps all 20.7 GB of Q4 experts in VRAM + RAM once ~18 GB of RAM is free for them (about 15 GB was
@@ -294,7 +295,7 @@ Rules:
    Risk for the builder to measure early: very large pinned allocations on Windows (WDDM); fall back to a pinned
    staging ring + pageable RAM tier if pinning 20 GB fails or slows the system.
 5. Usage profile: recorded by `torsion tune` on its calibration prompts (code and prose, none of them from the
-   benchmark's suite), as the number of passes that used each expert; the most used ones of each layer start in RAM.
+   benchmark's suite), as the number of passes that used each expert. It orders the RAM tier and nothing else.
 6. If nothing fits even with SSD streaming (e.g. VRAM cannot hold non-expert weights + minimum context), the fit
    class is `doesn't fit` and `recommend` hides it.
 7. Dense models (no experts) in v1 must fit their layers in VRAM; only their embedding tables go to RAM. Offloading
@@ -447,25 +448,30 @@ tools off). Loads a model on first request, unloads after 1 h idle. Bound to 127
 Only on `torsion tune`: `serve` and `bench` load a stored result, and without one they use the defaults and print how to
 tune. A first request that takes three minutes would look like a hang.
 
-1. Measure the reference: greedy tokens and logits on the calibration prompts with the default tunables. This also
-   records the expert usage profile (6.4).
+1. Record the reference: greedy tokens and the logits of every step on the calibration prompts with the default
+   tunables. This also records the expert usage profile (6.4). If the plan puts every expert in VRAM, the rest of the
+   sweep is skipped, because the tunables below are about the others: the defaults are timed and stored.
 2. Time the defaults again: how far their runs lie apart is the noise.
 3. Change one tunable at a time (CPU threads, lookahead, copy budget, compute location), the most promising values
    first, timing decode only. Every run starts with the expert caches as they are after a load (`set_tunables` in
    `engine.h` puts them back without loading the model again): once a prompt has been repeated, its experts are all in
    RAM, and reading ahead looks useless.
-4. A candidate counts only if its tokens and logits are bitwise identical to the reference. Tunables that change the
-   arithmetic, KV precision among them, are not tuned.
-5. What was faster on the first prompt, by at least 1 % and by more than the noise, is put together and has to win again
-   by as much, on every prompt, in fresh runs taken in turn with the defaults. Otherwise the defaults stay: a sweep of
-   many candidates always finds a lucky one.
-6. Store the settings that differ from the defaults, the profile and the speed in `tune/<sha256 of the key>.json` in the
-   data directory, by a rename and only at the end; `recommend` shows the speed. The key: a fingerprint of the model
-   files (sizes, tensor list, 64 sampled blocks of each), the engine with its tunables and their defaults, GPU, driver,
-   CPU, RAM size and Torsion version. Not the context or the free memory: they differ at every start, and no result can
-   make the output wrong. A file that is damaged or does not fit the engine or model is ignored with a warning.
+4. A candidate counts only if its tokens, and the logits after the prompt and at the end, are bitwise identical to the
+   reference. Tunables that change the arithmetic, KV precision among them, are not tuned.
+5. What was faster on the first prompt, by at least 1 % and by more than the noise, is put together and has to win
+   again by as much, on every prompt, in fresh runs taken in turn with the defaults. A last pass that is not timed
+   compares the logits of every step: what the last layer's experts compute shows only in those of the same step.
+   Otherwise the defaults stay: a sweep of many candidates always finds a lucky one.
+6. Store the settings that differ from the defaults, the profile and the speed in `tune/<sha256 of the key>.json` in
+   the data directory, by a rename and only at the end; `recommend` shows, filters and sorts by the speed in place of
+   its estimate. The key: a fingerprint of the model files (sizes, tensor list, 64 sampled blocks of each), the engine
+   with its tunables and their defaults, GPU, driver, CPU, RAM size and Torsion version. Not the context, the free
+   memory or the drive the files are on: no result can make the output wrong, only the choice may be out of date, and
+   `--force` measures again. A file that is damaged or does not fit the engine or model is ignored with a warning.
 
-Budget: 3 minutes by default, progress shown; `--quick` for about 30 s, with one prompt and the first candidate or two. What does not fit is not tried.
+Budget: 3 minutes by default, progress shown; `--quick` for about 30 s, with one prompt and the first candidate or two.
+What does not fit is not tried. Time to load the model again is set aside for a candidate that the engine cannot change
+to.
 
 ### 6.11 Engines in v1
 

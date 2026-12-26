@@ -1025,7 +1025,6 @@ void launch_prediction(Q4Engine& e, const HybridPass& hp, int layer) {
     }
     k_predict<<<dim3(kPredictBlocks, n), 256, 0, e.stream>>>(e.b.R, targets, e.look.experts, e.b.rlog, e.b.predicted,
                                                              hp.first + static_cast<uint64_t>(layer));
-    ++e.look.runs;
 }
 
 // The launches of a hybrid MoE layer. Its kernels, like all others of a hybrid pass, are loaded by load_kernels.
@@ -1205,6 +1204,7 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, b
             TRY(serve(e, hp, kMaxLead));  // here too, so that a posted layer does not wait for a whole one's launches
             // Before its launches: the GPU may post the layer, and wait, while one of them blocks.
             hp.launched = l + 1;
+            if (hp.predicts && l + 1 < e.m.cfg.n_layers) ++e.look.runs;
             {
                 const Away away(e);
                 TRY(launch_moe_hybrid(e, L, hp, l));

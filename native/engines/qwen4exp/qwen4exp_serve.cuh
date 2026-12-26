@@ -463,6 +463,8 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
         if (gave_up(e)) return fail_gave_up(e);
         run_jobs(hy);
     }
+    // One after the other, which is slower than through the queue. That is rare with a RAM tier; without one it is how
+    // every expert that is missing in VRAM is read.
     if (n_direct > 0) hy.awaits_files = true;
     e.file_waits += static_cast<uint64_t>(n_direct);
     int fi = -1;

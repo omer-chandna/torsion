@@ -86,31 +86,47 @@ pub fn candidates(tunables: &[Tunable], physical_cores: u32) -> Vec<Candidate> {
 pub trait Rig {
     /// An engine that runs with these values, one per tunable, and whose caches nothing has run on.
     fn engine(&mut self, values: &[i32]) -> Result<&mut dyn Engine, EngineError>;
-    /// The engine has failed: the next one must be new.
+    /// The engine has failed, or computed something wrong: the next one must be new.
     fn discard(&mut self);
 }
 
 /// A [`Rig`] with one engine at a time, which it changes with [`Engine::set_tunables`] if it can and creates
 /// again if not.
-pub struct LiveRig<E, F> {
+pub struct LiveRig<E, F, P> {
     create: F,
+    report: P,
     engine: Option<E>,
 }
 
-impl<E: Engine, F: FnMut(&[i32]) -> Result<E, EngineError>> LiveRig<E, F> {
-    pub fn new(create: F) -> Self {
+impl<E, F, P> LiveRig<E, F, P>
+where
+    E: Engine,
+    F: FnMut(&[i32]) -> Result<E, EngineError>,
+    P: FnMut(&str),
+{
+    /// `report` gets a line when a change goes wrong. That an engine cannot make one is no fault.
+    pub fn new(create: F, report: P) -> Self {
         Self {
             create,
+            report,
             engine: None,
         }
     }
 }
 
-impl<E: Engine, F: FnMut(&[i32]) -> Result<E, EngineError>> Rig for LiveRig<E, F> {
+impl<E, F, P> Rig for LiveRig<E, F, P>
+where
+    E: Engine,
+    F: FnMut(&[i32]) -> Result<E, EngineError>,
+    P: FnMut(&str),
+{
     fn engine(&mut self, values: &[i32]) -> Result<&mut dyn Engine, EngineError> {
         if let Some(e) = &mut self.engine
-            && e.set_tunables(values).is_err()
+            && let Err(e) = e.set_tunables(values)
         {
+            if e.status != Status::Unsupported {
+                (self.report)(&format!("changing the settings failed, loading again: {e}"));
+            }
             // Dropped before the next one is created: two would not fit.
             self.engine = None;
         }
@@ -546,7 +562,11 @@ impl Measure<'_> {
         match rig.engine(values).and_then(|e| self.run(e, p, limit)) {
             Ok(Run::Took(ms)) => Ok(ms),
             Ok(Run::TooSlow) => Err(Verdict::MuchSlower),
-            Ok(Run::Differs(why)) => Err(Verdict::Rejected(why)),
+            Ok(Run::Differs(why)) => {
+                // Perhaps from wrong weights in its RAM, which a change of settings does not read again.
+                rig.discard();
+                Err(Verdict::Rejected(why))
+            }
             Err(e) => {
                 rig.discard();
                 Err(Verdict::Rejected(e.to_string()))

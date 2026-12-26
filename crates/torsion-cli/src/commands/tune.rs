@@ -107,7 +107,8 @@ pub fn run(args: Args) -> Result<()> {
         bail!("`{}` has no experts to place", spec.name);
     };
     eprintln!("placement: {}", placed.plan);
-    let mut rig = LiveRig::new(|values: &[i32]| {
+    let say = |line: &str| eprintln!("[{:3.0} s] {line}", clock.now().as_secs_f64());
+    let create = |values: &[i32]| {
         spec.engine.create_with(
             &spec.gguf,
             placed.plan.ctx as usize,
@@ -115,7 +116,8 @@ pub fn run(args: Args) -> Result<()> {
             Some(&placed.placement),
             Some(placed.io.clone()),
         )
-    });
+    };
+    let mut rig = LiveRig::new(create, say);
     let sweep = Sweep {
         candidates: candidates(&tunables, hw.cpu.physical_cores),
         defaults: placed.tunables.clone(),
@@ -126,9 +128,7 @@ pub fn run(args: Args) -> Result<()> {
         until: effort.until,
     };
     let found = sweep
-        .run(&mut rig, &clock, &mut |line| {
-            eprintln!("[{:3.0} s] {line}", clock.now().as_secs_f64());
-        })
+        .run(&mut rig, &clock, &mut |line| say(line))
         .with_context(|| format!("cannot tune `{}`", spec.name))?;
     drop(rig);
 

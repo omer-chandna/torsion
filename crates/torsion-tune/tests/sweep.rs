@@ -41,7 +41,18 @@ struct Behaviour {
     refuses: Option<(usize, i32)>,
     /// Values with which a decode pass fails.
     breaks: Option<(usize, i32)>,
-    live: bool,
+    /// Values to which a live engine fails to change, with an error of its own.
+    sticks: Option<(usize, i32)>,
+    live: Live,
+}
+
+/// What `set_tunables` takes.
+#[derive(Clone, Copy, PartialEq)]
+enum Live {
+    Any,
+    /// Only the values the engine has: it then only resets.
+    Same,
+    Nothing,
 }
 
 fn error(status: Status, message: &str) -> EngineError {
@@ -137,7 +148,15 @@ impl Engine for Toy {
         })
     }
     fn set_tunables(&mut self, values: &[i32]) -> Result<(), EngineError> {
-        if !self.does.live || has(values, self.does.refuses) {
+        if has(values, self.does.sticks) {
+            return Err(error(Status::Io, "a read failed"));
+        }
+        let takes = match self.does.live {
+            Live::Any => true,
+            Live::Same => values == self.values,
+            Live::Nothing => false,
+        };
+        if !takes || has(values, self.does.refuses) {
             return Err(error(Status::Unsupported, "only at create"));
         }
         self.values = values.to_vec();
@@ -164,7 +183,8 @@ fn does(ms: impl Fn(&[i32], usize) -> f64 + 'static) -> Behaviour {
         refuses: None,
         wrong_at: None,
         breaks: None,
-        live: true,
+        sticks: None,
+        live: Live::Any,
     }
 }
 
@@ -217,7 +237,7 @@ fn try_run(s: &Sweep, does: Behaviour) -> Result<Ran, EngineError> {
             uses: vec![0; 6],
         })
     };
-    let mut rig = LiveRig::new(create);
+    let mut rig = LiveRig::new(create, say);
     let out = s.run(&mut rig, &clock, &mut |l| say(l))?;
     drop(rig);
     Ok(Ran {
@@ -332,6 +352,33 @@ fn a_winner_with_other_logits_at_one_step_is_rejected() {
     assert_eq!(r.out.decode_tok_s, r.out.default_tok_s);
 }
 
+/// An engine that computed something else may hold wrong weights: a reset does not read them again.
+#[test]
+fn an_engine_that_computed_something_else_is_not_used_again() {
+    let mut d = does(|v, _| if v[0] == 6 { 9.0 } else { 10.0 });
+    d.wrong = Some((0, 8));
+    let r = run(&sweep(&[("cpu_threads", 8), ("cpu_threads", 6)]), d);
+    assert!(matches!(r.out.rows[0].verdict, Verdict::Rejected(_)));
+    assert_eq!(r.created, 2);
+    assert_eq!(r.out.tunables, picked(&[("cpu_threads", 6)]));
+}
+
+/// Loading the model again takes its time. If it is because a change went wrong, the user hears why; that an
+/// engine cannot change a setting is no fault.
+#[test]
+fn a_change_that_goes_wrong_is_reported() {
+    let set = [("cpu_threads", 8)];
+    let mut d = does(|v, _| if v[0] == 8 { 8.0 } else { 10.0 });
+    d.sticks = Some((0, 8));
+    let r = run(&sweep(&set), d.clone());
+    assert!(r.lines.iter().any(|l| l.contains("a read failed")));
+    assert_eq!(r.out.tunables, picked(&set), "created again, it runs");
+    d.sticks = None;
+    d.live = Live::Same;
+    let r = run(&sweep(&set), d);
+    assert!(!r.lines.iter().any(|l| l.contains("only at create")));
+}
+
 #[test]
 fn a_candidate_whose_engine_fails_is_rejected_and_the_sweep_goes_on() {
     let set = [("cpu_threads", 8), ("cpu_threads", 6)];
@@ -357,7 +404,7 @@ fn a_candidate_whose_engine_fails_is_rejected_and_the_sweep_goes_on() {
 #[test]
 fn an_engine_that_cannot_change_is_created_again() {
     let mut d = does(|v, _| if v[0] == 8 { 8.0 } else { 10.0 });
-    d.live = false;
+    d.live = Live::Nothing;
     let r = run(&sweep(&[("cpu_threads", 8)]), d);
     assert_eq!(r.out.tunables, picked(&[("cpu_threads", 8)]));
     assert!(r.created > 4);
@@ -384,7 +431,7 @@ fn noise_keeps_the_defaults() {
 /// every engine is a new one.
 #[test]
 fn the_profile_counts_each_prompt_once() {
-    for live in [true, false] {
+    for live in [Live::Any, Live::Nothing] {
         let mut d = does(|_, _| 10.0);
         d.live = live;
         let r = run(&sweep(&[("cpu_threads", 8), ("lookahead", 2)]), d);

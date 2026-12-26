@@ -19,6 +19,7 @@ namespace q4x {
 constexpr int kTrunkCode = akd::kQtQ8_0;
 constexpr int kFusedThreads = 128;  // per block of the kernels made of matrix rows
 constexpr int kTrunkRows = kFusedThreads / 32 * akd::qgemv_ll_rows_per_warp(kTrunkCode);  // of such a block
+static_assert(kFf % kTrunkRows == 0 && kD % kTrunkRows == 0, "whole blocks make up the trunk's matrices");
 
 // Blocks that compute `rows` rows of all kNUsed experts of a column, n_mats matrices each.
 __host__ __device__ constexpr int routed_blocks(int code, int n_mats, int rows) {

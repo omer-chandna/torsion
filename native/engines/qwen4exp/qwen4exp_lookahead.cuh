@@ -15,7 +15,6 @@
 // an abort later layers may overwrite what the host is reading; it checks each id, and the call fails anyway.
 
 #include "qwen4exp_hybrid.cuh"
-#include "qwen4exp_ram_cache.cuh"
 
 #include <algorithm>
 #include <cstdint>

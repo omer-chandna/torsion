@@ -55,7 +55,7 @@ if(TORSION_TARGET_X86_64)
 endif()
 
 add_library(torsion_native STATIC core/version.cpp core/error.cpp core/registry.cpp core/toy_engine.cpp
-  core/ple_hash.cpp core/host_ram.cpp ${TORSION_CPU_SOURCES})
+  core/ple_hash.cpp core/host_ram.cpp core/ram_cache.cpp ${TORSION_CPU_SOURCES})
 target_include_directories(torsion_native PUBLIC include PRIVATE . cuda)
 target_compile_definitions(torsion_native PRIVATE TORSION_VERSION_STRING="${TORSION_VERSION_FULL}")
 # The expert pool starts threads. crates/torsion-sys/build.rs repeats this for the final link.

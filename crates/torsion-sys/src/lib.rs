@@ -4,6 +4,7 @@ pub mod cpu;
 pub mod engine;
 pub mod io;
 pub mod plugin;
+pub mod ram_cache;
 
 pub use io::{Completion, HostIo, Placement, Request, ShardIo};
 

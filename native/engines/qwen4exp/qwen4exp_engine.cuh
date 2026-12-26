@@ -135,22 +135,18 @@ constexpr uint64_t kExpertTag = 1ull << 63;
 bool submit_expert(Q4Engine& e, int layer, int x, int p) {
     const Layer& L = e.m.layers[layer];
     const ExpertLayout at = expert_layout(L);
-    RamCache& ram = e.ex.ram;
-    RamPlace& to = ram.places[p];
+    torsion::RamCache& ram = e.ex.ram;
+    uint8_t* to = ram.places[p].at;
     ram.empty(p);
     ram.fill(p, ExpertManager::key(layer, x), e.ex.lfu_tick);
     const std::pair<const ExpertMat*, uint64_t> parts[] = {{&L.e_gate, 0}, {&L.e_up, at.up}, {&L.e_down, at.down}};
     for (const auto& [m, off] : parts) {
-        if (e.reads.submit(m->file, m->offset + static_cast<uint64_t>(x) * m->slice, m->slice, to.at + off,
+        if (e.reads.submit(m->file, m->offset + static_cast<uint64_t>(x) * m->slice, m->slice, to + off,
                            kExpertTag | static_cast<uint64_t>(p)) == TORSION_OK) {
-            ++to.reading;
+            ram.begin_part(p);
             continue;
         }
-        if (to.reading > 0) {
-            to.failed = true;
-        } else {
-            ram.empty(p);
-        }
+        ram.refuse_part(p);
         return false;
     }
     return true;
@@ -163,7 +159,7 @@ ak_status take_reads(Q4Engine& e, int wait_ms) {
     TRY(e.reads.poll(wait_ms, [&](uint64_t tag, torsion_status st) {
         if (tag & kExpertTag) {
             const int p = static_cast<int>(tag & ~kExpertTag);
-            const RamPlace& place = e.ex.ram.places[p];
+            const torsion::RamPlace& place = e.ex.ram.places[p];
             if (e.ex.ram.end_part(p, st)) e.bytes_in[TORSION_TIER_FILE] += place.bytes;
             if (place.reading == 0 && place.read_for != 0) --e.look.under_way;
             return;

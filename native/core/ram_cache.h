@@ -1,3 +1,4 @@
+// Internal: which experts are in RAM.
 #pragma once
 
 // The RAM tier as a cache. Its memory is cut into places when an engine is created, each the size of the expert it then
@@ -24,7 +25,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace {
+namespace torsion {
 
 struct RamPlace {
     static constexpr size_t kEmpty = SIZE_MAX;
@@ -65,6 +66,19 @@ struct RamCache {
     void empty(int p) {
         if (places[p].key != RamPlace::kEmpty) place_of[places[p].key] = -1;
         places[p].key = RamPlace::kEmpty;
+    }
+
+    // The host reads another part of the expert into place p, which that expert fills.
+    void begin_part(int p) { ++places[p].reading; }
+
+    // The host refused a part of the expert that fills place p: the place is empty now, or once the parts before it
+    // have ended.
+    void refuse_part(int p) {
+        if (places[p].reading > 0) {
+            places[p].failed = true;
+        } else {
+            empty(p);
+        }
     }
 
     // A part of the expert being read into place p has ended. True if the expert is now in RAM.
@@ -109,4 +123,4 @@ struct RamCache {
     }
 };
 
-}  // namespace
+}  // namespace torsion

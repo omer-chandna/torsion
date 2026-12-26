@@ -27,8 +27,8 @@
 // placement->files names, a pass's n-gram rows through its queue and the rest with read_at; the model is never mapped.
 //
 // This file and the headers of its folder are one translation unit: qwen4exp_model.cuh (GGUF headers, model
-// description), qwen4exp_experts.cuh (the experts' memory), qwen4exp_ram_cache.cuh (which experts are in RAM),
-// qwen4exp_lookahead.cuh (predicting experts), qwen4exp_engine.cuh (the engine's state),
+// description), qwen4exp_experts.cuh (the experts' memory), qwen4exp_lookahead.cuh (predicting experts),
+// qwen4exp_engine.cuh (the engine's state),
 // qwen4exp_hybrid.cuh and qwen4exp_serve.cuh (GPU and host side of the hybrid pass), qwen4exp_ops.cuh (kernels),
 // qwen4exp_fused.cuh (kernels that do several of those kernels' work, for decode).
 

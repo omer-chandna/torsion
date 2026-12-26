@@ -5,7 +5,7 @@
 
 #include "host_ram.h"
 #include "qwen4exp_model.cuh"
-#include "qwen4exp_ram_cache.cuh"
+#include "ram_cache.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -81,12 +81,12 @@ struct FreeOrdinary {
 struct ExpertManager {
     // Starting backing tier per expert [n_layers * kNExp]: VRAM (preloaded), RAM, or FILE.
     std::vector<uint8_t> home_tier;
-    // RAM tier: chunks of pinned and of ordinary memory, and the experts in them (qwen4exp_ram_cache.cuh). The CPU
+    // RAM tier: chunks of pinned and of ordinary memory, and the experts in them (native/core/ram_cache.h). The CPU
     // computes from either kind. The GPU copies from pinned memory only: an expert in ordinary memory is copied to a
     // staging slot first, like one from the files (stage_ram).
     std::vector<uint8_t*> pinned_chunks;
     std::vector<std::unique_ptr<uint8_t, FreeOrdinary>> ordinary_chunks;
-    RamCache ram;
+    torsion::RamCache ram;
     uint64_t pinned_bytes = 0;
     uint64_t ordinary_bytes = 0;
 
@@ -315,7 +315,7 @@ ak_status load_ram_tier(ExpertManager& ex, const Model& m, const torsion_host_io
             for (; idx < end; ++idx) {
                 const Item& it = items[idx];
                 TRY(read_expert(io, m.layers[it.l], it.x, at));
-                RamPlace place;
+                torsion::RamPlace place;
                 place.at = at;
                 place.bytes = it.bytes;
                 place.ordinary = ordinary;

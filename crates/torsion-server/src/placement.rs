@@ -289,6 +289,8 @@ mod tests {
         let ts = [t("a", 7), t("ram_margin_mib", 1908)];
         assert_eq!(with_ram_margin(&ts, &[], 4_000_000_000), [7, 3815]);
         assert_eq!(with_ram_margin(&ts, &[5, 1908], 0), [5, 0]);
+        // A margin that the user gave in MiB comes out as it was.
+        assert_eq!(with_ram_margin(&ts, &[5, 3001], 3001 << 20), [5, 3001]);
         // An engine without it is created with what was given.
         assert!(with_ram_margin(&ts[..1], &[], 4_000_000_000).is_empty());
     }

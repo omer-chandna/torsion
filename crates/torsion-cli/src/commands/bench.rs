@@ -9,7 +9,7 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use torsion_runtime::{GenOutput, GenRequest, generate};
 use torsion_server::placement::{PlaceRequest, place};
-use torsion_server::settings::settings;
+use torsion_server::settings::{ram_margin, settings};
 use torsion_sys::engine::{Engine, Tunable};
 
 /// The six coding prompts, as `bench/llama_baseline.py` and qwen-coder-kernel's
@@ -139,7 +139,7 @@ pub fn run(args: Args) -> Result<()> {
             ctx: args.ctx,
             tunables: &set.values,
             ram_budget: args.ram_budget,
-            ram_safety,
+            ram_safety: ram_margin(&args.set).unwrap_or(ram_safety),
             expert_uses: set.expert_uses.as_deref(),
         },
     )

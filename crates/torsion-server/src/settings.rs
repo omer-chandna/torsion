@@ -60,6 +60,14 @@ pub fn settings(
     })
 }
 
+/// The margin of free RAM in `given`, in bytes: what to plan the RAM tier with, in place of the configured one.
+/// The placement hands the engine the margin it was planned with.
+pub fn ram_margin(given: &[(String, i32)]) -> Option<u64> {
+    let mut set = given.iter().rev();
+    let (_, mib) = set.find(|(name, _)| name == "ram_margin_mib")?;
+    u64::try_from(*mib).ok().map(|mib| mib << 20)
+}
+
 fn values(
     tunables: &[Tunable],
     stored: Option<&Tuned>,
@@ -143,6 +151,23 @@ mod tests {
         assert!(e.contains("`speed`"), "{e}");
         let e = values(&ts, None, &[("kv8".into(), 9)]).unwrap_err();
         assert!(e.contains("0..=8"), "{e}");
+    }
+
+    /// A RAM margin the user sets is the one the RAM tier is planned with, also if it is the default.
+    #[test]
+    fn a_given_ram_margin_is_the_placements() {
+        let given = |v: &[(&str, i32)]| -> Option<u64> {
+            let given: Vec<(String, i32)> = v.iter().map(|(n, v)| ((*n).into(), *v)).collect();
+            ram_margin(&given)
+        };
+        assert_eq!(given(&[("cpu_threads", 3)]), None);
+        assert_eq!(given(&[("ram_margin_mib", 1908)]), Some(1908 << 20));
+        let twice = [("ram_margin_mib", 1908), ("ram_margin_mib", 0)];
+        assert_eq!(
+            given(&twice),
+            Some(0),
+            "the last one counts, as for all settings"
+        );
     }
 
     /// An engine without settings to tune is created as always, with nothing said about tuning.

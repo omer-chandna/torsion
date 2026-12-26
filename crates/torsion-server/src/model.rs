@@ -636,12 +636,17 @@ impl Worker {
 
 // --------------------------------------------------------------------------------- loading
 
-/// What `kv` sets on an engine. `Fp16` needs nothing on one that has no `kv8` knob; `Kv8` is then refused.
-fn kv_setting(desc: &EngineDesc, kv: KvMode) -> Vec<(String, i32)> {
-    if kv == KvMode::Fp16 && !desc.tunables().iter().any(|t| t.name == "kv8") {
-        return Vec::new();
+/// What `kv` sets on an engine. `Fp16` needs nothing on one that has no `kv8` knob; `Kv8` on one is an error.
+fn kv_setting(desc: &EngineDesc, kv: KvMode) -> Result<Vec<(String, i32)>, String> {
+    let known = desc.tunables().iter().any(|t| t.name == "kv8");
+    match kv {
+        KvMode::Fp16 if !known => Ok(Vec::new()),
+        KvMode::Kv8 if !known => Err(format!(
+            "engine `{}` has no 8-bit KV cache (kv8)",
+            desc.name()
+        )),
+        _ => Ok(vec![("kv8".into(), i32::from(kv == KvMode::Kv8))]),
     }
-    vec![("kv8".into(), i32::from(kv == KvMode::Kv8))]
 }
 
 /// A 400 for a model that cannot run here: `code` says what is wrong, `param` is `model`.
@@ -745,13 +750,14 @@ fn load_failed(message: String) -> ApiError {
 fn load(spec: &ModelSpec, key: (PathBuf, String), cfg: &ServerConfig) -> Result<Loaded, ApiError> {
     let detected = OnceCell::new();
     let hw = || detected.get_or_init(torsion_hw::detect).clone();
+    let kv = kv_setting(&spec.engine, cfg.kv).map_err(load_failed)?;
     let set = settings(
         &spec.engine,
         &spec.name,
         &spec.gguf,
         &hw,
         cfg.tune_dir.as_deref(),
-        &kv_setting(&spec.engine, cfg.kv),
+        &kv,
     )
     .map_err(load_failed)?;
     for n in &set.notes {
@@ -828,6 +834,23 @@ fn load(spec: &ModelSpec, key: (PathBuf, String), cfg: &ServerConfig) -> Result<
 mod tests {
     use super::*;
     use axum::http::StatusCode;
+
+    /// The user asked for a KV precision, not for a setting called `kv8`.
+    #[test]
+    fn kv8_on_an_engine_without_it_is_refused_in_the_users_words() {
+        let spec = ModelSpec {
+            name: "m".into(),
+            gguf: PathBuf::from("none.gguf"),
+            engine: torsion_sys::engine::builtin_engines().remove(0),
+        };
+        let cfg = ServerConfig {
+            kv: KvMode::Kv8,
+            ..ServerConfig::default()
+        };
+        let e = load(&spec, (spec.gguf.clone(), "m".into()), &cfg);
+        let e = e.err().expect("the toy engine has no kv8");
+        assert_eq!(e.message, "engine `toy` has no 8-bit KV cache (kv8)");
+    }
 
     fn info(has_mtp: bool) -> ModelInfo {
         ModelInfo {

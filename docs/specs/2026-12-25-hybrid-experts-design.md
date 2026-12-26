@@ -113,7 +113,7 @@ from there. The RAM tier is a cache: its memory is cut into places of an expert'
 decode pass an expert read from the files replaces the least used one of its size (lowest aged count, then least
 recently used). A place is reused only when nothing reads or writes it: no read under way into it, no background copy to
 VRAM from it, no use by the layer being served. The new expert counts as resident once all of it is there; a read that
-fails or is cancelled leaves the place empty. Prompt passes use the tier and do not change it.
+fails or is cancelled leaves the place empty. Wide passes (more than 16 columns) use the tier and do not change it.
 
 All experts a layer lacks are asked for at once through the host's read queue, before the CPU starts on those it has,
 and are computed as they arrive. One that cannot be read that way is read again directly, and only if that fails too

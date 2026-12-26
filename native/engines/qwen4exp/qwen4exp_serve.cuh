@@ -13,10 +13,10 @@
 
 namespace {
 
-// By how much more than its victim an expert of the RAM tier must have been used to be copied to VRAM by a hybrid pass.
-// The kernels that run beside a copy lose about 0.35 ms (RTX 4060, PCIe 3.0 x4), and the CPU computes such an expert in
-// 0.04 ms, so only a lasting user pays. An expert of the file tier costs 0.9 ms to read: one more use than its victim
-// is enough.
+// By how much more than its victim an expert in RAM must have been used to be copied to VRAM by a hybrid pass, also one
+// that was just read into RAM. The kernels that run beside a copy lose about 0.35 ms (RTX 4060, PCIe 3.0 x4), and the
+// CPU computes such an expert in 0.04 ms, so only a lasting user pays. One that found no place in RAM would have to be
+// read again, which takes 0.9 ms: one more use than its victim is enough.
 constexpr uint32_t kRamPromoteMargin = 4;
 // Layers whose kernels may be queued beyond the one the host serves. A launch blocks once about 1,020 commands are
 // queued (measured on Windows), and a wait at the head of a full queue would then wait for a host that cannot answer.

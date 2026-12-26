@@ -1673,11 +1673,12 @@ fn qwen4exp_expert_compute_does_not_change_bits() {
 }
 
 #[cfg(feature = "cuda")]
-const TAKE_VRAM: &str = "TORSION_TEST_TAKE_VRAM";
+const TAKE_VRAM: &str = "TORSION_TEST_TAKE_VRAM_MIB";
 
 /// Another program that takes and returns video memory again and again. On Windows the driver then locks
 /// every launch out until the GPU has done all it was given, and that includes waits for experts from the
-/// thread that is launching. Decoding must get over that, and compute the same.
+/// thread that is launching. If much is taken, the GPU also stops for longer than a wait may last, in the
+/// middle of one. Decoding must get over both, and compute the same.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
@@ -1710,31 +1711,33 @@ fn qwen4exp_decodes_while_another_program_takes_vram() {
     };
     let (want, alone) = decode(&mut eng);
 
-    let mut other = Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "--nocapture", "vram_taking_child"])
-        .env(TAKE_VRAM, "1")
-        .stdin(Stdio::piped()) // it ends when this closes, however this test ends
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("run the child");
-    let mut longest = Duration::ZERO;
-    for round in 0..ROUNDS {
-        let (got, l) = decode(&mut eng);
-        assert!(want == got, "round {round}: the tokens differ");
-        longest = longest.max(l);
+    for mib in [256, 1500] {
+        let mut other = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "--nocapture", "vram_taking_child"])
+            .env(TAKE_VRAM, mib.to_string())
+            .stdin(Stdio::piped()) // it ends when this closes, however this test ends
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("run the child");
+        let mut longest = Duration::ZERO;
+        for round in 0..ROUNDS {
+            let (got, l) = decode(&mut eng);
+            assert!(want == got, "{mib} MiB, round {round}: the tokens differ");
+            longest = longest.max(l);
+        }
+        drop(other.stdin.take());
+        let out = other.wait_with_output().expect("wait for the child");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let times: usize = text
+            .lines()
+            .find_map(|l| l.split_once("took VRAM ")?.1.parse().ok())
+            .unwrap_or_else(|| panic!("{}: {text}", out.status));
+        eprintln!("{mib} MiB taken {times} times; longest step {longest:?}, alone {alone:?}");
+        assert!(
+            times >= 5 || !cfg!(windows),
+            "the other program took VRAM {times} times"
+        );
     }
-    drop(other.stdin.take());
-    let out = other.wait_with_output().expect("wait for the child");
-    let text = String::from_utf8_lossy(&out.stdout);
-    let times: usize = text
-        .lines()
-        .find_map(|l| l.split_once("took VRAM ")?.1.parse().ok())
-        .unwrap_or_else(|| panic!("{}: {text}", out.status));
-    eprintln!("VRAM taken {times} times; longest step {longest:?}, alone {alone:?}");
-    assert!(
-        times >= 5 || !cfg!(windows),
-        "the other program took VRAM {times} times"
-    );
 }
 
 /// The other program of `qwen4exp_decodes_while_another_program_takes_vram`; does nothing by itself.
@@ -1743,10 +1746,10 @@ fn qwen4exp_decodes_while_another_program_takes_vram() {
 #[ignore = "run by qwen4exp_decodes_while_another_program_takes_vram"]
 fn vram_taking_child() {
     use std::ffi::{c_int, c_uint, c_void};
-    const BYTES: usize = 256 << 20;
-    if std::env::var_os(TAKE_VRAM).is_none() {
+    let Ok(mib) = std::env::var(TAKE_VRAM) else {
         return;
-    }
+    };
+    let bytes = mib.parse::<usize>().unwrap() << 20;
     let ended = Arc::new(AtomicBool::new(false));
     let seen = ended.clone();
     std::thread::spawn(move || {
@@ -1783,8 +1786,8 @@ fn vram_taking_child() {
         while !ended.load(Ordering::Relaxed) {
             let mut at = 0;
             // On Linux there may be no room beside the engine.
-            if alloc(&mut at, BYTES) == 0 {
-                ok(set(at, 1, BYTES));
+            if alloc(&mut at, bytes) == 0 {
+                ok(set(at, 1, bytes));
                 ok(sync());
                 std::thread::sleep(Duration::from_millis(300));
                 ok(free(at));

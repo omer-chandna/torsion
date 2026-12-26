@@ -99,7 +99,8 @@ locks launches out until the GPU has done all it was given, for 0.6 to 3.3 s. If
 the GPU waited for the host, the host for the driver and the driver for the GPU, until the wait gave up. So the serving
 thread lets go of the layers around every driver call. When it has not come back after 10 ms or so, a second thread
 serves those already launched, without calling the driver: experts from any tier, but no background copies. Decoding then
-pauses for the driver's time and goes on, with the same results.
+pauses for the driver's time and goes on, with the same results. When much video memory is taken, Windows also suspends
+the GPU for seconds in the middle of a wait. So a wait whose time is up looks at its flag once more before it gives up.
 
 **RAM tier.** CPU compute needs no pinned memory, so Windows' pinning limit no longer bounds the tier. Pinned memory is
 used up to the cap (prompt reading copies from it), ordinary memory for the rest of the budget (available RAM less the 2

@@ -107,6 +107,9 @@ __device__ bool hand_wait(const HandFlag& flag, unsigned long long layer, HandFl
             break;
         }
         if (global_ns() - t0 > kHandWaitNs) {
+            // The time may have passed with the GPU suspended: Windows does that for seconds while it moves video
+            // memory for another program. The host went on, so look again.
+            if (*f == layer) break;
             *stop = pass;
             ok = false;
             break;

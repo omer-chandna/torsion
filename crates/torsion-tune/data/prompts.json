@@ -1,0 +1,32 @@
+{
+ "n_gen": 128,
+ "prompts": [
+  {
+   "name": "code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a Rust function that merges overlapping ranges."
+    }
+   ]
+  },
+  {
+   "name": "prose",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Tell a friend in a short letter why tides happen."
+    }
+   ]
+  },
+  {
+   "name": "script",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Plan a Python script that renames photos by date."
+    }
+   ]
+  }
+ ]
+}

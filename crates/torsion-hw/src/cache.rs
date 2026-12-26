@@ -33,7 +33,9 @@ fn read_cache(path: &Path) -> Option<CacheFile> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+/// Writes `path`, creating its folder, through a temporary file beside it that is then renamed: a reader or
+/// an interrupted write never leaves half a file there.
+pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let name = path.file_name().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,

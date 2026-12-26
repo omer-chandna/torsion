@@ -1919,6 +1919,7 @@ dependencies = [
  "torsion-server",
  "torsion-sys",
  "torsion-tokenizer",
+ "torsion-tune",
 ]
 
 [[package]]
@@ -2000,6 +2001,7 @@ dependencies = [
  "torsion-runtime",
  "torsion-sys",
  "torsion-tokenizer",
+ "torsion-tune",
 ]
 
 [[package]]
@@ -2037,6 +2039,21 @@ dependencies = [
  "serde_json",
  "thiserror",
  "torsion-gguf",
+]
+
+[[package]]
+name = "torsion-tune"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "torsion-gguf",
+ "torsion-hw",
+ "torsion-plan",
+ "torsion-sys",
 ]
 
 [[package]]

@@ -7,7 +7,7 @@ mod memory;
 mod nvidia;
 mod profile;
 
-pub use cache::{Measured, fingerprint, load_cached, load_or_measure};
+pub use cache::{Measured, fingerprint, load_cached, load_or_measure, write_atomic};
 pub use measure::{
     DiskMeasurement, GpuMeasurement, MeasureOptions, Measurements, measure_disk, measure_gpu,
     measure_ram,

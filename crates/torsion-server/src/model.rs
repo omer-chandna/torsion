@@ -834,6 +834,12 @@ fn load(spec: &ModelSpec, key: (PathBuf, String), cfg: &ServerConfig) -> Result<
 mod tests {
     use super::*;
     use axum::http::StatusCode;
+    use std::io;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+    use torsion_gguf::Value;
+    use torsion_gguf::testutil::GgufBuilder;
+    use torsion_sys::{Completion, HostIo, Placement, Request};
 
     /// The user asked for a KV precision, not for a setting called `kv8`.
     #[test]
@@ -919,5 +925,166 @@ mod tests {
         }
         let d = parser_for_prompt("<|im_start|>assistant\n").feed("plain");
         assert_eq!((d.reasoning.as_str(), d.content.as_str()), ("", "plain"));
+    }
+
+    /// Every read ends at once: with zeros, or as a failure while `broken`.
+    #[derive(Default)]
+    struct TestIo {
+        broken: AtomicBool,
+        ended: Mutex<Vec<Completion>>,
+    }
+
+    impl TestIo {
+        fn result(&self) -> io::Result<()> {
+            if self.broken.load(Ordering::SeqCst) {
+                Err(io::Error::other("the drive is asleep"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl HostIo for TestIo {
+        fn read_at(&self, _: i32, _: u64, dst: &mut [u8]) -> io::Result<()> {
+            dst.fill(0);
+            self.result()
+        }
+
+        unsafe fn submit(&self, r: Request) -> io::Result<()> {
+            // SAFETY: the caller lets us write `len` bytes to `dst`.
+            unsafe { r.dst.write_bytes(0, r.len) };
+            let ended = Completion {
+                tag: r.tag,
+                result: self.result(),
+            };
+            self.ended.lock().unwrap().push(ended);
+            Ok(())
+        }
+
+        fn poll(&self, out: &mut Vec<Completion>, max: usize, _: Duration) -> usize {
+            let mut ended = self.ended.lock().unwrap();
+            let n = ended.len().min(max);
+            out.extend(ended.drain(..n));
+            n
+        }
+
+        fn cancel(&self) {
+            self.ended.lock().unwrap().clear();
+        }
+    }
+
+    /// A tokenizer with one token per byte, a-z first: the toy engine has 64 ids.
+    fn letters() -> Vec<u8> {
+        let mut others = 256..;
+        let mut chars: Vec<char> = (0..=255u8)
+            .map(|b| match b {
+                b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF => char::from(b),
+                _ => char::from_u32(others.next().unwrap()).unwrap(),
+            })
+            .collect();
+        chars.sort_by_key(|c| !c.is_ascii_lowercase());
+        let tokens: Vec<Value> = chars.into_iter().map(|c| Value::String(c.into())).collect();
+        let types = vec![Value::I32(1); tokens.len()];
+        let template = "{% for m in messages %}{{ m.content }}{% endfor %}";
+        GgufBuilder::new()
+            .kv("general.architecture", Value::String("qwen35".into()))
+            .kv("tokenizer.ggml.model", Value::String("gpt2".into()))
+            .kv("tokenizer.ggml.pre", Value::String("qwen35".into()))
+            .kv("tokenizer.ggml.tokens", Value::Array(tokens))
+            .kv("tokenizer.ggml.token_type", Value::Array(types))
+            .kv("tokenizer.ggml.merges", Value::Array(vec![]))
+            .kv("tokenizer.chat_template", Value::String(template.into()))
+            .build()
+    }
+
+    struct OneModel(ModelSpec);
+
+    impl ModelSource for OneModel {
+        fn resolve(&self, _: &str) -> Result<ModelSpec, ServeError> {
+            Ok(self.0.clone())
+        }
+        fn list(&self) -> Vec<String> {
+            vec![self.0.name.clone()]
+        }
+    }
+
+    /// Loading takes long, and from a slow drive longest: a read that failed or came too late fails its
+    /// request, and the next one finds the model where it was.
+    #[test]
+    fn a_failed_read_does_not_unload_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("m.gguf");
+        std::fs::write(&gguf, letters()).unwrap();
+        let toy = torsion_sys::engine::builtin_engines().remove(0);
+        let drive = Arc::new(TestIo::default());
+        let placement = Placement::new(vec![gguf.clone()]);
+        let engine = toy
+            .create_with(&gguf, 256, &[], Some(&placement), Some(drive.clone()))
+            .unwrap();
+        let spec = ModelSpec {
+            name: "m".into(),
+            gguf: gguf.clone(),
+            engine: toy,
+        };
+        let unloads = Arc::new(AtomicUsize::new(0));
+        let seen = unloads.clone();
+        let mut worker = Worker {
+            rx: channel().1,
+            cfg: ServerConfig {
+                ctx: 256,
+                ..ServerConfig::default()
+            },
+            source: Arc::new(OneModel(spec.clone())),
+            hook: Arc::new(move |e| {
+                if matches!(e, Event::Loaded | Event::Unloaded) {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+            stopping: Arc::new(AtomicBool::new(false)),
+            usage: UsageLog::open(None),
+            loaded: Some(Loaded {
+                key: (gguf, spec.engine.name()),
+                name: "m".into(),
+                cache: PrefixCache::new(engine.info().n_snapshot_slots),
+                engine,
+            }),
+            text: None,
+        };
+        let mut ask = || {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let req = ChatRequest {
+                messages: vec![serde_json::json!({"role": "user", "content": "hello"})],
+                max_tokens: Some(8),
+                ..ChatRequest::default()
+            };
+            worker.handle(Job { req, tx });
+            let mut last = None;
+            while let Ok(m) = rx.try_recv() {
+                last = Some(m);
+            }
+            match last.expect("an answer") {
+                Msg::Done(c) => Ok(c.completion_tokens),
+                Msg::Fail(e) => Err(e),
+                _ => panic!("the request did not end"),
+            }
+        };
+
+        let n = ask().unwrap();
+        assert!(n > 0);
+        drive.broken.store(true, Ordering::SeqCst);
+        let e = ask().unwrap_err();
+        assert_eq!(e.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            e.message.contains("reading the model files"),
+            "{}",
+            e.message
+        );
+        drive.broken.store(false, Ordering::SeqCst);
+        assert_eq!(ask().unwrap(), n);
+        assert_eq!(
+            unloads.load(Ordering::SeqCst),
+            0,
+            "the model was loaded again"
+        );
     }
 }

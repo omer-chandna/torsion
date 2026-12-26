@@ -1,6 +1,6 @@
 //! The sweep with the toy engine and a clock that the engine itself moves.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
@@ -10,7 +10,7 @@ use torsion_sys::engine::{
     Engine, EngineError, ExpertStats, ModelInfo, NativeEngine, Prefill, RoundIn, RoundOut, Snap,
     Status, Tunable, TunableKind, builtin_engines,
 };
-use torsion_tune::sweep::{Candidate, Clock, LiveRig, Outcome, Rig, Sweep, Verdict, candidates};
+use torsion_tune::sweep::{Candidate, Clock, LiveRig, Outcome, Sweep, Verdict, candidates};
 
 #[derive(Clone, Default)]
 struct FakeClock(Rc<Cell<f64>>);
@@ -34,8 +34,9 @@ type Cost = Rc<dyn Fn(&[i32], usize) -> f64>;
 #[derive(Clone)]
 struct Behaviour {
     ms: Cost,
-    /// Values with which logits come out different.
+    /// Values with which logits come out different, and at which position only (`None`: at each).
     wrong: Option<(usize, i32)>,
+    wrong_at: Option<usize>,
     /// Values with which it cannot be created.
     refuses: Option<(usize, i32)>,
     /// Values with which a decode pass fails.
@@ -60,6 +61,16 @@ struct Toy {
     uses: Vec<u64>,
 }
 
+impl Toy {
+    /// A pass at `pos`, with its logits or without.
+    fn step(&mut self, pos: usize) {
+        self.uses[pos % 3] += 1;
+        self.uses[3 + 2] += 1;
+        self.clock
+            .advance_ms((self.does.ms)(&self.values, self.runs.get()));
+    }
+}
+
 fn has(values: &[i32], which: Option<(usize, i32)>) -> bool {
     which.is_some_and(|(i, v)| values[i] == v)
 }
@@ -79,10 +90,13 @@ impl Engine for Toy {
             self.runs.set(self.runs.get() + 1);
             // Reading a prompt takes longer than any decode: it must not count.
             self.clock.advance_ms(500.0);
+        } else {
+            self.step(start);
         }
         let mut p = self.inner.prefill(tokens, start, snaps, want_logits)?;
         if start > 0
             && has(&self.values, self.does.wrong)
+            && self.does.wrong_at.is_none_or(|at| at == start)
             && let Some(l) = &mut p.logits
         {
             // The smallest change there is, which changes no token.
@@ -94,10 +108,7 @@ impl Engine for Toy {
         if has(&self.values, self.does.breaks) {
             return Err(error(Status::Io, "a pass broke"));
         }
-        self.uses[pos % 3] += 1;
-        self.uses[3 + 2] += 1;
-        self.clock
-            .advance_ms((self.does.ms)(&self.values, self.runs.get()));
+        self.step(pos);
         self.inner.forward(tokens, pos)
     }
     fn round(&mut self, r: &RoundIn) -> Result<RoundOut, EngineError> {
@@ -151,6 +162,7 @@ fn does(ms: impl Fn(&[i32], usize) -> f64 + 'static) -> Behaviour {
         ms: Rc::new(ms),
         wrong: None,
         refuses: None,
+        wrong_at: None,
         breaks: None,
         live: true,
     }
@@ -185,8 +197,9 @@ fn try_run(s: &Sweep, does: Behaviour) -> Result<Ran, EngineError> {
     let clock = FakeClock::default();
     let runs = Rc::new(Cell::new(0));
     let mut created = 0;
-    let mut lines = Vec::new();
-    let mut rig = LiveRig::new(|values: &[i32]| {
+    let lines = RefCell::new(Vec::new());
+    let say = |l: &str| lines.borrow_mut().push(l.to_string());
+    let create = |values: &[i32]| {
         created += 1;
         if has(values, does.refuses) {
             return Err(error(Status::Oom, "no room for the threads"));
@@ -203,14 +216,15 @@ fn try_run(s: &Sweep, does: Behaviour) -> Result<Ran, EngineError> {
             runs: runs.clone(),
             uses: vec![0; 6],
         })
-    });
-    let out = s.run(&mut rig, &clock, &mut |l| lines.push(l.into()))?;
-    rig.discard();
+    };
+    let mut rig = LiveRig::new(create);
+    let out = s.run(&mut rig, &clock, &mut |l| say(l))?;
+    drop(rig);
     Ok(Ran {
         out,
         created,
         clock,
-        lines,
+        lines: lines.into_inner(),
     })
 }
 
@@ -302,6 +316,22 @@ fn a_candidate_with_other_logits_is_rejected() {
     assert_eq!(r.out.tunables, picked(&[("cpu_threads", 6)]));
 }
 
+/// What the last layer computes at a step reaches the logits of that step and nothing later: the end of a
+/// run does not show it.
+#[test]
+fn a_winner_with_other_logits_at_one_step_is_rejected() {
+    let mut d = does(|v, _| if v[0] == 8 { 8.0 } else { 10.0 });
+    d.wrong = Some((0, 8));
+    d.wrong_at = Some(10);
+    let r = run(&sweep(&[("cpu_threads", 8)]), d);
+    assert!(r.out.tunables.is_empty(), "{:?}", r.out);
+    let Verdict::Rejected(why) = r.out.confirmation.unwrap().verdict else {
+        panic!("{:?}", r.out.rows);
+    };
+    assert!(why.contains("step"), "{why}");
+    assert_eq!(r.out.decode_tok_s, r.out.default_tok_s);
+}
+
 #[test]
 fn a_candidate_whose_engine_fails_is_rejected_and_the_sweep_goes_on() {
     let set = [("cpu_threads", 8), ("cpu_threads", 6)];
@@ -358,8 +388,8 @@ fn the_profile_counts_each_prompt_once() {
         let mut d = does(|_, _| 10.0);
         d.live = live;
         let r = run(&sweep(&[("cpu_threads", 8), ("lookahead", 2)]), d);
-        // 20 tokens from position 3 on, and 20 from position 4 on.
-        assert_eq!(r.out.expert_uses, [[13, 14, 13], [0, 0, 40]], "{live}");
+        // 21 steps from position 3 on, and 21 from position 4 on.
+        assert_eq!(r.out.expert_uses, [[14, 14, 14], [0, 0, 42]]);
     }
 }
 

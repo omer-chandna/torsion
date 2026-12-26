@@ -1,14 +1,15 @@
 //! The sweep: which of an engine's settings decode fastest on this machine.
 //!
 //! Every candidate is the defaults with one setting changed. It is timed on the first calibration prompt
-//! against the defaults, and only counts if it computes exactly what they compute. What looked faster is then put
+//! against the defaults, and only counts if it computes what they compute. What looked faster is then put
 //! together and has to win again, on every prompt, in fresh runs taken in turn with the defaults: a sweep of many
 //! candidates always finds one that was lucky. "Faster" is by more than the noise, which is how far runs of
-//! the defaults lie apart, and by at least 1 %.
+//! the defaults lie apart, and by at least 1 %. Last, a pass without a clock compares the logits of every step.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
 use torsion_sys::engine::{Engine, EngineError, Status, Tunable};
 
 /// A smaller gain is not worth leaving the defaults for, however quiet the machine is. Six CPU threads instead of
@@ -203,11 +204,16 @@ pub struct Outcome {
     pub expert_uses: Vec<Vec<u64>>,
 }
 
-/// What the defaults compute after a prompt. The last logits depend on every step before them.
+type Hash = [u8; 32];
+
+/// What the defaults compute after a prompt.
 struct Reference {
+    first: Hash,
     tokens: Vec<i32>,
-    first: Vec<u32>,
-    last: Vec<u32>,
+    /// The logits of each step, one more than there are tokens. The last ones depend on every earlier step
+    /// through the KV cache and the recurrent state, but not on what the last layer's experts computed there:
+    /// that reaches the logits of its own step only.
+    steps: Vec<Hash>,
 }
 
 enum Run {
@@ -244,57 +250,68 @@ fn failed(message: String) -> EngineError {
     }
 }
 
-fn bits(logits: Option<Vec<f32>>) -> Result<Vec<u32>, EngineError> {
+/// Equal only for logits that are equal bit by bit. All of them would take 100 MB per prompt.
+fn hash(logits: Option<Vec<f32>>) -> Result<Hash, EngineError> {
     let logits = logits.ok_or_else(|| failed("the engine returned no logits to compare".into()))?;
-    Ok(logits.iter().map(|x| x.to_bits()).collect())
+    let bytes: Vec<u8> = logits.iter().flat_map(|x| x.to_le_bytes()).collect();
+    Ok(Sha256::digest(bytes).into())
 }
 
-/// Decodes `n` tokens after `prompt` and takes the time. With a reference it decodes the reference's tokens and
-/// compares; `limit` ends a run that takes longer.
+/// Decodes `n` tokens after `prompt`, and one more step, with the logits of each. That takes longer than
+/// decoding does, so it is not timed; the passes are the same, of a single column.
+fn record(e: &mut dyn Engine, prompt: &[i32], n: usize) -> Result<Reference, EngineError> {
+    let start = e.prefill(prompt, 0, &[], true)?;
+    let first = hash(start.logits)?;
+    let mut seq = prompt.to_vec();
+    seq.push(start.first);
+    let mut steps = Vec::with_capacity(n + 1);
+    for _ in 0..=n {
+        let step = e.prefill(&seq, seq.len() - 1, &[], true)?;
+        steps.push(hash(step.logits)?);
+        seq.push(step.first);
+    }
+    let tokens = seq[prompt.len() + 1..][..n].to_vec();
+    Ok(Reference {
+        first,
+        tokens,
+        steps,
+    })
+}
+
+/// Decodes the reference's tokens after `prompt` and takes the time; `limit` ends a run that takes longer.
+/// Compares what costs no time: every token, and the logits before the first and after the last.
 fn run(
     e: &mut dyn Engine,
     clock: &dyn Clock,
     prompt: &[i32],
-    n: usize,
-    reference: Option<&Reference>,
+    reference: &Reference,
     limit: f64,
-) -> Result<(Run, Option<Reference>), EngineError> {
+) -> Result<Run, EngineError> {
     let start = e.prefill(prompt, 0, &[], true)?;
-    let first = bits(start.logits)?;
-    if reference.is_some_and(|r| r.first != first) {
-        return Ok((Run::Differs("other logits after the prompt".into()), None));
+    if hash(start.logits)? != reference.first {
+        return Ok(Run::Differs("other logits after the prompt".into()));
     }
     let mut seq = prompt.to_vec();
     seq.push(start.first);
     let t0 = clock.now();
-    let took = |clock: &dyn Clock| (clock.now() - t0).as_secs_f64() * 1e3;
-    for i in 0..n {
+    let took = || (clock.now() - t0).as_secs_f64() * 1e3;
+    for (i, expected) in reference.tokens.iter().enumerate() {
         let pos = seq.len() - 1;
         let next = e.forward(&seq[pos..], pos)?[0];
-        if reference.is_some_and(|r| r.tokens[i] != next) {
-            return Ok((Run::Differs(format!("another token at step {i}")), None));
+        if next != *expected {
+            return Ok(Run::Differs(format!("another token at step {i}")));
         }
         seq.push(next);
-        if took(clock) > limit {
-            return Ok((Run::TooSlow, None));
+        if took() > limit {
+            return Ok(Run::TooSlow);
         }
     }
-    let ms = took(clock);
-    // One more step the way the others went, a single column, but with its logits.
-    let last = bits(e.prefill(&seq, seq.len() - 1, &[], true)?.logits)?;
-    if reference.is_some_and(|r| r.last != last) {
-        let why = "other logits at the end".to_string();
-        return Ok((Run::Differs(why), None));
+    let ms = took();
+    let last = e.prefill(&seq, seq.len() - 1, &[], true)?.logits;
+    if Some(&hash(last)?) != reference.steps.last() {
+        return Ok(Run::Differs("other logits at the end".into()));
     }
-    let tokens = seq[prompt.len() + 1..].to_vec();
-    Ok((
-        Run::Took(ms),
-        Some(Reference {
-            tokens,
-            first,
-            last,
-        }),
-    ))
+    Ok(Run::Took(ms))
 }
 
 impl Sweep {
@@ -306,19 +323,21 @@ impl Sweep {
         progress: &mut dyn FnMut(&str),
     ) -> Result<Outcome, EngineError> {
         progress("recording what the default settings compute");
+        let t0 = clock.now();
         let mut references = Vec::new();
         let mut uses = Vec::new();
         for p in &self.prompts {
             let e = rig.engine(&self.defaults)?;
             let before = e.expert_stats().unwrap_or_default().expert_uses;
-            let (_, r) = run(e, clock, p, self.n_gen, None, f64::INFINITY)?;
-            references.push(r.expect("a run without a limit or a reference ends"));
+            references.push(record(e, p, self.n_gen)?);
             let after = e.expert_stats().unwrap_or_default();
             uses.resize(after.expert_uses.len(), 0);
             for (u, (a, b)) in uses.iter_mut().zip(after.expert_uses.iter().zip(&before)) {
                 *u += a - b;
             }
         }
+        // As long as comparing every step of a winner takes.
+        let check = clock.now() - t0;
         let n_experts = rig
             .engine(&self.defaults)?
             .expert_stats()
@@ -348,7 +367,7 @@ impl Sweep {
                 gain,
                 verdict,
             };
-            if clock.now() + one * 2 + round > self.until {
+            if clock.now() + one * 2 + round + check > self.until {
                 rows.push(row(None, Verdict::NotTried));
                 continue;
             }
@@ -391,11 +410,18 @@ impl Sweep {
                 .collect::<Vec<_>>()
                 .join(", ");
             progress(&format!("confirming {setting}"));
-            let left = self.until.saturating_sub(clock.now());
+            let left = self.until.saturating_sub(clock.now() + check);
             let fit = left.as_secs_f64() / round.as_secs_f64();
             let rounds = (fit as usize).clamp(1, self.confirm_rounds.max(1));
             let values = self.values(tunables.iter().map(|(k, v)| (k.as_str(), *v)));
-            let (gain, verdict) = m.confirm(rig, &values, &all, rounds)?;
+            // If they fail together none is tried alone, although one might win: that would take as long
+            // again for each, and settings that were faster one by one rarely undo each other.
+            let (gain, mut verdict) = m.confirm(rig, &values, &all, rounds)?;
+            if verdict == Verdict::Faster
+                && let Some(why) = m.differs(rig, &values)
+            {
+                verdict = Verdict::Rejected(why);
+            }
             let row = Row {
                 setting,
                 gain,
@@ -474,8 +500,28 @@ impl Measure<'_> {
     }
 
     fn run(&self, e: &mut dyn Engine, p: usize, limit: f64) -> Result<Run, EngineError> {
-        let (prompt, n) = (&self.sweep.prompts[p], self.sweep.n_gen);
-        Ok(run(e, self.clock, prompt, n, Some(&self.references[p]), limit)?.0)
+        let prompt = &self.sweep.prompts[p];
+        run(e, self.clock, prompt, &self.references[p], limit)
+    }
+
+    /// Compares the logits of every step on every prompt with the defaults'. Says what is different, or why
+    /// the engine failed; `None` if nothing is.
+    fn differs(&self, rig: &mut dyn Rig, values: &[i32]) -> Option<String> {
+        for (prompt, expected) in self.sweep.prompts.iter().zip(&self.references) {
+            let n = self.sweep.n_gen;
+            let got = match rig.engine(values).and_then(|e| record(e, prompt, n)) {
+                Ok(got) => got,
+                Err(e) => return Some(e.to_string()),
+            };
+            if got.first != expected.first {
+                return Some("other logits after the prompt".into());
+            }
+            let mut steps = got.steps.iter().zip(&expected.steps);
+            if let Some(i) = steps.position(|(a, b)| a != b) {
+                return Some(format!("other logits at step {i}"));
+            }
+        }
+        None
     }
 
     /// Runs a candidate once on the first prompt, against the mean of the defaults on it.

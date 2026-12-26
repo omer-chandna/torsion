@@ -1,9 +1,12 @@
 //! The tuning cache: one JSON file per [`Key`], named by its hash.
 //!
-//! A result is found again only under the same key, so everything that could make it wrong is in there.
-//! The context length and the VRAM and RAM budgets are not: what is tuned (threads, copies, reads ahead)
-//! follows from the speed of the parts, no setting changes a bit of the output, and free memory differs at
-//! every start, so that a key with it would hardly ever be found again.
+//! A result is found again only under the same key: the model, the engine and the parts of the machine that
+//! decide which settings are fastest. No result can make the output wrong, because no setting changes a bit of
+//! it; one from other conditions is only out of date, and `torsion tune --force` measures again. That is the
+//! risk with what the key leaves out:
+//! - the context length and the free VRAM and RAM, which differ at every start: a key with them would hardly
+//!   ever be found again;
+//! - the drive the model is on, whose speed decides whether reading ahead helps.
 
 use std::collections::BTreeMap;
 use std::fs::File;

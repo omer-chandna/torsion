@@ -20,7 +20,8 @@ public:
     HostReads(const HostReads &) = delete;
     HostReads &operator=(const HostReads &) = delete;
 
-    // limit: how long to wait without any request ending before the host counts as stuck.
+    // limit: how long polls may wait in all, without any request ending, before the host counts as stuck. The time
+    // between polls does not count: requests may stay under way while the engine has nothing to do.
     void open(const torsion_host_io &io, std::chrono::seconds limit) {
         io_ = io;
         limit_ = limit;
@@ -34,7 +35,7 @@ public:
         if (st != TORSION_OK)
             return torsion_fail(st, "the host refused to read %llu bytes at %llu of shard %d",
                                 static_cast<unsigned long long>(len), static_cast<unsigned long long>(offset), file);
-        if (under_way_++ == 0) last_ = std::chrono::steady_clock::now();
+        if (under_way_++ == 0) waited_ = {};
         return TORSION_OK;
     }
 
@@ -44,6 +45,7 @@ public:
         if (under_way_ == 0) return TORSION_OK;
         torsion_read_done done[kBatch];
         int32_t n = 0;
+        const auto t0 = std::chrono::steady_clock::now();
         if (torsion_status st = io_.poll(io_.ctx, wait_ms, done, kBatch, &n))
             return torsion_fail(st, "waiting for reads of the model files failed");
         under_way_ -= std::min<uint64_t>(under_way_, static_cast<uint64_t>(n));
@@ -51,13 +53,14 @@ public:
             if (done[i].status != TORSION_OK)
                 return torsion_fail(done[i].status, "reading the model files failed (request %llu)",
                                     static_cast<unsigned long long>(done[i].tag));
-        const auto now = std::chrono::steady_clock::now();
         if (n > 0) {
-            last_ = now;
-        } else if (now - last_ > limit_) {
+            waited_ = {};
+            return TORSION_OK;
+        }
+        waited_ += std::chrono::steady_clock::now() - t0;
+        if (waited_ > limit_)
             return torsion_fail(TORSION_ERR_IO, "no read of the model files has ended for %lld s",
                                 static_cast<long long>(limit_.count()));
-        }
         return TORSION_OK;
     }
 
@@ -87,7 +90,7 @@ private:
     std::chrono::seconds limit_{0};
     uint64_t under_way_ = 0;
     bool broken_ = false;  // completions may be left in the queue: it is not used again
-    std::chrono::steady_clock::time_point last_;  // when a request last ended, or the first one was submitted
+    std::chrono::steady_clock::duration waited_{};  // in polls since a request last ended
 };
 
 }  // namespace torsion

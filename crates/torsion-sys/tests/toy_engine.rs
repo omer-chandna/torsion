@@ -638,6 +638,8 @@ enum Fault {
     PanicInSubmit,
     /// `poll` panics.
     PanicInPoll,
+    /// The next `poll` waits its time and has nothing to report.
+    LateInPoll,
     /// The completion does not come until `cancel`.
     Stuck,
 }
@@ -698,7 +700,10 @@ impl HostIo for FaultyIo {
 
     unsafe fn submit(&self, mut r: Request) -> io::Result<()> {
         let mut st = self.state();
-        if st.fault != Fault::None && st.fault != Fault::PanicInPoll {
+        if !matches!(
+            st.fault,
+            Fault::None | Fault::PanicInPoll | Fault::LateInPoll
+        ) {
             if st.countdown == 0 {
                 match std::mem::replace(&mut st.fault, Fault::None) {
                     Fault::Read => r.offset = 1 << 40,
@@ -709,7 +714,7 @@ impl HostIo for FaultyIo {
                         st.accepted += 1;
                         return Ok(());
                     }
-                    Fault::None | Fault::PanicInPoll => unreachable!(),
+                    Fault::None | Fault::PanicInPoll | Fault::LateInPoll => unreachable!(),
                 }
             } else {
                 st.countdown -= 1;
@@ -727,6 +732,12 @@ impl HostIo for FaultyIo {
             if st.fault == Fault::PanicInPoll {
                 st.fault = Fault::None;
                 panic!("poll panics");
+            }
+            if st.fault == Fault::LateInPoll {
+                st.fault = Fault::None;
+                drop(st);
+                std::thread::sleep(wait);
+                return 0;
             }
         }
         let n = self.inner.poll(out, max, wait);
@@ -836,6 +847,28 @@ fn a_failed_read_ends_the_call_and_nothing_else() {
             assert_eq!(sum, read_sum(&data, &tokens), "{what}");
         }
     }
+}
+
+/// The engine may leave reads under way for as long as its caller does something else. Only the time it
+/// waits for them counts towards its limit (2 s here).
+#[test]
+fn time_between_calls_does_not_count_as_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, data) = test_file(dir.path(), "m.bin", 20_000);
+    let p = placement(&path);
+    let io = FaultyIo::open(&p);
+    let mut e = toy_desc()
+        .create_with(&path, 256, &[], Some(&p), Some(io.clone()))
+        .unwrap();
+    let mut tokens = prompt();
+    let next = e.prefill(&tokens, 0, &[], false).unwrap().first;
+    assert_eq!(io.outstanding(), 1, "the read for the chosen token");
+    std::thread::sleep(Duration::from_millis(2200));
+    io.arm(Fault::LateInPoll, 0);
+    e.forward(&[next], tokens.len()).expect("a slow read");
+    tokens.push(next);
+    let st = e.expert_stats().unwrap();
+    assert_eq!(st.bytes_in[0], read_sum(&data, &tokens));
 }
 
 /// If `poll` fails right after `cancel`, completions of the cancelled requests may turn up later, so

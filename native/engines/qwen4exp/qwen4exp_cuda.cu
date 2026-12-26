@@ -1638,9 +1638,10 @@ torsion_status q_set_tunables(torsion_engine* eng, const int32_t* tunables) {
         TRY(read_tunables(tunables, &t));
         for (int i = 0; i < kTCount; ++i) {
             if (t[i] == e.tunables[i]) continue;
+            // About layers that miss an expert: with all of them in VRAM these change nothing.
             const bool hybrid = i == kTExpertCompute || i == kTCpuThreads || i == kTPromoteMax ||
                                 i == kTLookahead || i == kTLookaheadExtra;
-            if (i == kTLfuAge || (hybrid && e.hy.h)) continue;
+            if (i == kTLfuAge || (hybrid && (e.hy.h || e.ex.full_preload))) continue;
             return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: this engine cannot change %s after create",
                                 kTunables[i].name);
         }

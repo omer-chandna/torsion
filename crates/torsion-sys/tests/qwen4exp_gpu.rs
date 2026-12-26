@@ -354,6 +354,8 @@ struct QueueFaults {
     quiet_until: Option<Instant>,
     /// The requests for parts of an expert, counted from 1 on since `fail_experts`, that fail.
     fail_experts: std::ops::Range<usize>,
+    /// Every second request for a part of an expert, counted likewise, is refused.
+    refuse_parts: bool,
     /// From the next request for a part of an expert on, no completion comes for so long.
     delay_expert: Option<Duration>,
     experts: usize,
@@ -401,12 +403,20 @@ impl FailingIo {
         q.experts = 0;
     }
 
+    /// From now on, every second request for a part of an expert is refused, or none any more. An engine
+    /// that gives an expert up after a refusal gets the first part of each and not the second.
+    fn refuse_parts(&self, refuse: bool) {
+        let mut q = self.queue.lock().unwrap();
+        q.refuse_parts = refuse;
+        q.experts = 0;
+    }
+
     /// The next request for a part of an expert, and all completions from then on, come `delay` late.
     fn delay_experts(&self, delay: Duration) {
         self.queue.lock().unwrap().delay_expert = Some(delay);
     }
 
-    /// Requests for parts of an expert since `fail_experts`.
+    /// Requests for parts of an expert since `fail_experts` or `refuse_parts`.
     fn experts(&self) -> usize {
         self.queue.lock().unwrap().experts
     }
@@ -458,6 +468,9 @@ impl HostIo for FailingIo {
             }
             if q.fail_experts.contains(&q.experts) {
                 r.offset = 1 << 50;
+            }
+            if q.refuse_parts && q.experts.is_multiple_of(2) {
+                return Err(std::io::Error::other("injected refusal"));
             }
         }
         // SAFETY: the caller keeps the same contract.
@@ -1733,6 +1746,54 @@ fn qwen4exp_experts_read_while_decoding_stay_in_ram() {
             "the tier does not grow"
         );
     }
+}
+
+/// The queue takes the first part of an expert and refuses the second. The expert is read directly,
+/// into another place, and the end of the first part must not hide it there.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_partly_refused_experts_stay_in_ram() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    pl.vram_expert_bytes = 16 * LARGEST_EXPERT;
+    let set = tunables(&desc, &[("promote_max", 0), ("lookahead", 0)]);
+    let io = FailingIo::open(&pl.files);
+    let mut eng = desc
+        .create_with(&pl.files[0], MAX_SEQ, &set, Some(&pl), Some(io.clone()))
+        .expect("create");
+    let mut step = || {
+        eng.prefill(&task.prompt_tokens, 0, &[], false)
+            .expect("prefill");
+        let before = eng.expert_stats().expect("expert_stats").direct_reads;
+        let next = eng
+            .forward(&task.greedy_tokens[..1], task.prompt_tokens.len())
+            .expect("forward");
+        assert_eq!(next[0], task.greedy_tokens[1]);
+        eng.expert_stats().expect("expert_stats").direct_reads - before
+    };
+    io.refuse_parts(true);
+    let first = step();
+    assert_eq!(
+        io.experts() as u64,
+        2 * first,
+        "two parts asked for of each"
+    );
+    io.refuse_parts(false);
+    let second = step();
+    eprintln!("experts read: {first}, then {second}");
+    assert!(first > 80, "{first} experts");
+    assert_eq!(second, 0, "of {first} experts read before");
+
+    io.refuse_parts(true);
+    let refused = decode_trace(&mut eng, task);
+    io.refuse_parts(false);
+    let want = decode_trace(&mut eng, task);
+    assert!(want.logits == refused.logits, "the logits differ");
+    assert_eq!(want.argmax, refused.argmax);
 }
 
 #[cfg(feature = "cuda")]

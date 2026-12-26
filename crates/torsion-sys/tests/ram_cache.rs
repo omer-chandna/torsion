@@ -158,3 +158,28 @@ fn cancelled_reads_leave_their_places_empty_and_the_others_alone() {
     assert!(c.end_part(0, true));
     assert_eq!(c.find(5), Some(0));
 }
+
+/// A part of expert 5 is refused, and it is read directly into another place before the parts under
+/// way have ended.
+#[test]
+fn a_read_that_fails_late_does_not_hide_the_expert_read_elsewhere() {
+    for cancelled in [false, true] {
+        let mut c = full();
+        read(&mut c, 0, 5, 1);
+        c.refuse_part(0);
+        c.empty(1);
+        c.fill(1, 5, 50);
+        assert_eq!(c.find(5), Some(1));
+        if cancelled {
+            c.drop_reads();
+        } else {
+            assert!(!c.end_part(0, true));
+        }
+        assert_eq!(c.find(5), Some(1), "cancelled: {cancelled}");
+        // Place 0 is empty, and what becomes of it does not concern expert 5.
+        assert_eq!(c.coldest_place(SIZE, NOW, 0), Some(0));
+        c.fill(0, 6, 60);
+        c.empty(0);
+        assert_eq!((c.find(5), c.find(6)), (Some(1), None));
+    }
+}

@@ -63,8 +63,10 @@ struct RamCache {
         place_of[key] = p;
     }
 
+    // The expert may be in another place by now: one that the host refused a part of is read directly, and may be there
+    // before the other parts have ended here.
     void empty(int p) {
-        if (places[p].key != RamPlace::kEmpty) place_of[places[p].key] = -1;
+        if (places[p].key != RamPlace::kEmpty && place_of[places[p].key] == p) place_of[places[p].key] = -1;
         places[p].key = RamPlace::kEmpty;
     }
 

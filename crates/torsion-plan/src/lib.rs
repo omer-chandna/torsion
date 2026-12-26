@@ -249,6 +249,9 @@ pub struct PlanRequest {
     pub ram_safety: u64,
     /// VRAM left unused on top of the engine's need.
     pub vram_reserve: u64,
+    /// `[n_moe_layers * n_experts]` how often each expert was used, from a tuning run: the most used ones of
+    /// each layer start in RAM. `None` = nothing is known, and the first ones do.
+    pub expert_uses: Option<Vec<u64>>,
 }
 
 impl PlanRequest {
@@ -258,6 +261,7 @@ impl PlanRequest {
             ram_budget: None,
             ram_safety: RAM_SAFETY_BYTES,
             vram_reserve: DEFAULT_VRAM_RESERVE,
+            expert_uses: None,
         }
     }
 }
@@ -356,6 +360,16 @@ pub fn plan(
             layout.n_moe_layers,
             layout.n_experts,
             layout.expert_bytes.len()
+        )));
+    }
+    if let Some(u) = &req.expert_uses
+        && u.len() != layout.expert_bytes.len() * layout.n_experts as usize
+    {
+        return Err(PlanError::BadRequest(format!(
+            "use counts of {} experts for {} layers of {}",
+            u.len(),
+            layout.n_moe_layers,
+            layout.n_experts
         )));
     }
     let min_cache = layout.expert_bytes.iter().copied().max().unwrap_or(0);
@@ -459,7 +473,13 @@ pub fn plan(
     }
     let mut expert_tier = vec![TIER_FILE; n_layers * n_experts];
     for (l, kl) in k.iter().enumerate() {
-        expert_tier[l * n_experts..l * n_experts + kl].fill(TIER_RAM);
+        let mut order: Vec<usize> = (l * n_experts..(l + 1) * n_experts).collect();
+        if let Some(uses) = &req.expert_uses {
+            order.sort_by_key(|i| std::cmp::Reverse(uses[*i])); // stable: equals stay in their order
+        }
+        for i in &order[..*kl] {
+            expert_tier[*i] = TIER_RAM;
+        }
     }
     // Pinned memory first, in the engine's order: expert 0 of every layer, then expert 1, ... It ends
     // before the first expert that does not fit, so that the two sizes hold the tier exactly.
@@ -467,7 +487,7 @@ pub fn plan(
     let pin_cap = cap.saturating_sub(layout.host_pinned_bytes);
     let mut pinned = 0u64;
     for (x, l) in (0..n_experts).flat_map(|x| (0..n_layers).map(move |l| (x, l))) {
-        if x < k[l] {
+        if expert_tier[l * n_experts + x] == TIER_RAM {
             if pinned + layout.expert_size(l) > pin_cap {
                 break;
             }

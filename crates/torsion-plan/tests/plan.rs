@@ -81,6 +81,7 @@ fn req(ctx: u32) -> PlanRequest {
         ram_budget: None,
         ram_safety: 2 * GB,
         vram_reserve: 256 * MIB,
+        expert_uses: None,
     }
 }
 
@@ -165,23 +166,61 @@ fn the_ram_tier_stays_within_the_free_ram() {
 #[test]
 fn the_pinned_size_ends_between_two_experts_of_the_engines_order() {
     let l = q4_layout();
-    let p = plan(&author_hw(20 * GB), &l, 4 * GB, &req(32768)).unwrap();
-    let mut left = p.ram_expert_bytes;
-    let mut rest = 0;
-    for x in 0..256 {
-        for layer in 0..40 {
-            if p.expert_tier[layer * 256 + x] != TIER_RAM {
-                continue;
-            }
-            let bytes = l.expert_bytes[layer] / 256;
-            if left == 0 {
-                rest += bytes;
-            } else {
-                left = left.checked_sub(bytes).expect("ends between two experts");
+    let mut counted = req(32768);
+    counted.expert_uses = Some((0..40 * 256).map(|i| i * 7919 % 1009).collect());
+    for r in [req(32768), counted] {
+        let p = plan(&author_hw(20 * GB), &l, 4 * GB, &r).unwrap();
+        let mut left = p.ram_expert_bytes;
+        let mut rest = 0;
+        for x in 0..256 {
+            for layer in 0..40 {
+                if p.expert_tier[layer * 256 + x] != TIER_RAM {
+                    continue;
+                }
+                let bytes = l.expert_bytes[layer] / 256;
+                if left == 0 {
+                    rest += bytes;
+                } else {
+                    left = left.checked_sub(bytes).expect("ends between two experts");
+                }
             }
         }
+        assert_eq!((left, rest), (0, p.ram_pageable_bytes));
     }
-    assert_eq!((left, rest), (0, p.ram_pageable_bytes));
+}
+
+/// With use counts, each layer keeps its share of the RAM and gives it to its most used experts; equal
+/// ones go by number. The pinned size still ends between two experts of the engine's order.
+#[test]
+fn the_most_used_experts_of_each_layer_get_ram_first() {
+    let l = q4_layout();
+    let hw = author_hw(12 * GB);
+    let plain = plan(&hw, &l, 4 * GB, &req(32768)).unwrap();
+    let mut r = req(32768);
+    // Layer 0 has no counts; elsewhere the last experts are used most.
+    let uses = |i: usize| if i < 256 { 0 } else { (i % 256) as u64 };
+    r.expert_uses = Some((0..40 * 256).map(uses).collect());
+    let p = plan(&hw, &l, 4 * GB, &r).unwrap();
+    for layer in 0..40 {
+        let tiers = &p.expert_tier[layer * 256..][..256];
+        let n = count(tiers, TIER_RAM);
+        assert_eq!(n, count(&plain.expert_tier[layer * 256..][..256], TIER_RAM));
+        assert!(n > 0 && n < 256);
+        let first = if layer == 0 { 0 } else { 256 - n };
+        let want = |x: usize| (first..first + n).contains(&x);
+        assert!((0..256).all(|x| (tiers[x] == TIER_RAM) == want(x)));
+    }
+    assert_eq!(p.ram_bytes(), plain.ram_bytes());
+    assert_eq!(p.ram_bytes(), ram_bytes_of(&l, &p.expert_tier));
+}
+
+/// Counts of another model are refused, not guessed at.
+#[test]
+fn use_counts_must_have_the_models_shape() {
+    let mut r = req(32768);
+    r.expert_uses = Some(vec![1; 40 * 256 - 1]);
+    let e = plan(&author_hw(12 * GB), &q4_layout(), 4 * GB, &r).unwrap_err();
+    assert!(matches!(e, PlanError::BadRequest(_)), "{e}");
 }
 
 #[test]

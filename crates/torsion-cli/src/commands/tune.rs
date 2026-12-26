@@ -108,6 +108,9 @@ pub fn run(args: Args) -> Result<()> {
         bail!("`{}` has no experts to place", spec.name);
     };
     eprintln!("placement: {}", placed.plan);
+    for n in &placed.plan.notes {
+        eprintln!("note: {n}");
+    }
     let say = |line: &str| eprintln!("[{:3.0} s] {line}", clock.now().as_secs_f64());
     let all_in_vram = placed.plan.all_in_vram();
     if all_in_vram {
@@ -176,7 +179,8 @@ pub fn run(args: Args) -> Result<()> {
         );
     }
     println!(
-        "Took {:.0} s. Stored for `torsion serve` and `torsion bench`: {}",
+        "Took {:.0} s. Stored for `torsion serve` and `torsion bench`: {}\n\
+         A `torsion serve` that is running uses it when it next loads the model.",
         clock.now().as_secs_f64(),
         path.display()
     );

@@ -39,6 +39,8 @@ pub fn run(args: Args) -> Result<()> {
     let clock = WallClock::start();
     let cfg = commands::load_config()?;
     let (ctx, ram_safety) = (cfg.serve_ctx() as usize, cfg.ram_safety_bytes());
+    // `serve` leaves this much out of the experts' RAM, so tuning does too.
+    let keep_ram = cfg.serve_keep_ram()?.0;
     let source = CliModelSource::from_config(cfg, commands::load_catalog()?);
     let spec = commands::resolve(&source, &args.model)?;
     let tunables = spec.engine.tunables();
@@ -103,6 +105,7 @@ pub fn run(args: Args) -> Result<()> {
         &PlaceRequest {
             ctx,
             ram_safety,
+            keep_ram,
             ..PlaceRequest::default()
         },
     )

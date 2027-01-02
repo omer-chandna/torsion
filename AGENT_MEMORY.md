@@ -27,14 +27,16 @@
 
 ---
 
-## 2. Current Status Snapshot (2027-01-01, M6 + Hyperburn Rename + C5 Merged, Engine Speed Round 2 Under Way)
+## 2. Current Status Snapshot (2027-01-02, M6 + Hyperburn Rename + C5 Merged, Engine Speed Round 2 Under Way)
 
 - **Engine speed, round 2** (plan `docs/plans/2026-12-30-engine-speed-round-2.md`, results
   `docs/perf/2026-12-30-engine-speed-round-2.md`): phase A is in `main` (PR #25, `6701e17`, and
   PR #26, `718c4f7`). `coding` 67.5 -> 72.2 tok/s, with sampling 60.5 -> 66.9, at 256K 56.9 -> 68.7, the
-  next turn after a reply 834 -> 391 ms. Phase B (`docs/plans/2026-12-31-engine-speed-round-2-phase-b.md`): the prompt work
-  (Tasks 1-5, 9-11) comes with the pull request of `perf/speed2-decode`: 6,144 tokens 5.95 -> 4.41 s, 750 tokens 1.00 ->
-  0.87 s, 260,000 tokens 356 -> 216 s. Next: Tasks 6 and 7, conversations kept in RAM and, if turned on, on the SSD.
+  next turn after a reply 834 -> 391 ms. Phase B: the prompt work is in
+  `main` (PR #27, `51b25e7`): 6,144 tokens 5.95 -> 4.41 s, 750 tokens 1.00 -> 0.87 s, 260,000 tokens 356 -> 216 s.
+- **Next:** Task 8 (tiered `kv8` at 256K measurement), Phase C (measurement only), final benchmarks (D1), clean-up (D2),
+  and a new speed review + throwaway spike. Tasks 6 and 7 (conversations kept in RAM via `serve.keep_ram` and opt-in SSD
+  persistence via `serve.keep_ssd` + `hyperburn conversations`) are complete on `feat/keep-conversations`.
 - **State:** M6 (PR #15, `b292970`), `perf/v1-targets` (PR #16, `86d1526`), Hyperburn rename (PR #17, `ed21735`),
   docs rename (PR #18, `c3f18ff`), Claude Code Remote Control warning + C5 plan (PR #19, `84fb153`), `hyperburn service`
   background login daemon (PR #20, `8385d82`), `perf/m6-finish` (PR #21, `78b566d`), C5.0 orchestrator spike findings
@@ -338,3 +340,6 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
     and GPU, outputs by the copy engine, an index four times as fast, n-gram rows read by four threads. Dropped reading
     experts ahead of their layer: with the usual RAM the
     GPU hardly waits for the SSD from 750 tokens on.
+- **2027-01-02:** Merged PR #27. Completed Tasks 6 and 7 on `feat/keep-conversations` (RAM conversation cache via
+  `serve.keep_ram`, opt-in SSD persistence via `serve.keep_ssd` + `hyperburn conversations [--clear]`, `kStateVersion`
+  byte-hash GPU test, full GPU suites, and independent reviews).

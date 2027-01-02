@@ -13,6 +13,8 @@ use std::fmt;
 use hyperburn_sys::engine::EngineError;
 
 pub mod generate;
+pub mod kept;
+pub mod kept_files;
 pub mod learned;
 pub mod lookup;
 pub mod policy;
@@ -23,6 +25,8 @@ pub use generate::{
     Finish, GenOutput, GenRequest, Reuse, SpecStats, generate, generate_with, greedy_reference,
 };
 pub use hyperburn_sys::engine::Sampling;
+pub use kept::{Kept, KeptId, Loaded};
+pub use kept_files::{DiskSpace, KeptFiles, ModelStamp, StoredConversation, StoredSummary};
 pub use learned::Costs;
 pub use prefix::{CachedGen, PrefixCache, snap_points};
 

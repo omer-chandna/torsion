@@ -13,7 +13,8 @@ pub struct ModelText {
     pub tok: Tokenizer,
     pub template: ChatTemplate,
     pub im_start: i32,
-    /// The ids of `user` and `user\n<tool_response>`, which `snap_points` matches.
+    /// The ids of `system`, `user` and `user\n<tool_response>`, which `snap_points` matches.
+    pub system: Vec<i32>,
     pub user: Vec<i32>,
     pub tool_user: Vec<i32>,
 }
@@ -28,6 +29,7 @@ impl ModelText {
         let template = ChatTemplate::from_gguf(&gguf).expect("chat template");
         ModelText {
             im_start: tok.id("<|im_start|>").expect("<|im_start|>"),
+            system: tok.encode("system"),
             user: tok.encode("user"),
             tool_user: tok.encode("user\n<tool_response>"),
             tok,
@@ -46,7 +48,13 @@ impl ModelText {
 
     /// The snapshot points of `ids`, matching ids as the runtime does.
     pub fn points(&self, ids: &[i32]) -> Vec<usize> {
-        snap_points(ids, self.im_start, &self.user, &self.tool_user)
+        snap_points(
+            ids,
+            self.im_start,
+            &self.system,
+            &self.user,
+            &self.tool_user,
+        )
     }
 
     /// `ChatFormat.snap_points` of serve.py, which decodes the ids after each `<|im_start|>`.

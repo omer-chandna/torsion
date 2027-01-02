@@ -2,7 +2,7 @@
 
 use super::{decode_tps, geomean, round, speculation};
 use anyhow::{Context, Result, bail};
-use hyperburn_runtime::{GenOutput, GenRequest, PrefixCache};
+use hyperburn_runtime::{CachedGen, GenOutput, GenRequest, Kept, PrefixCache};
 use hyperburn_sys::engine::Engine;
 use serde_json::{Value, json};
 use std::ops::ControlFlow;
@@ -61,8 +61,8 @@ struct Chat {
     snap: usize,
 }
 
-/// One measured turn: what was generated, the prompt's length, and how much of it was cached.
-type Turn = (GenOutput, usize, usize);
+/// One measured turn: what was generated, and the prompt's length.
+type Turn = (CachedGen, usize);
 
 /// Sends a conversation's next message: the prompt is the last one, its reply and `new`. Snapshot points as in
 /// [`run_agent_suite`]: near the end of the last prompt and of this one.
@@ -95,13 +95,13 @@ fn ask<E: Engine>(
             got.out.tokens.len()
         );
     }
-    let turn = (got.out.clone(), prompt.len(), got.cached_tokens);
+    let n_prompt = prompt.len();
     let chat = Chat {
-        reply: got.out.tokens,
+        reply: got.out.tokens.clone(),
         prompt,
         snap,
     };
-    Ok((chat, turn))
+    Ok((chat, (got, n_prompt)))
 }
 
 pub(super) struct SessionReport {
@@ -132,6 +132,8 @@ impl SessionReport {
 /// two conversations A and B in turn (A, B, A, B) that share the start of `first`. [`session_prompts`] says what
 /// `deltas` holds. Each reply is `n_reply` tokens and is part of its conversation's next prompt.
 ///
+/// A conversation that leaves the engine is kept if `keep_ram` bytes have room for it.
+///
 /// The text repeats itself, so drafts are right more often than in real use and the decode speeds come out too high.
 /// Base decisions on the prompt times.
 pub(super) fn run_session_suite<E: Engine>(
@@ -140,6 +142,7 @@ pub(super) fn run_session_suite<E: Engine>(
     deltas: &[Vec<i32>],
     n_reply: usize,
     reps: u32,
+    keep_ram: u64,
 ) -> Result<SessionReport> {
     const NAMES: [&str; 8] = [
         "turn_1", "turn_2", "turn_3", "turn_4", "a_1", "b_1", "a_2", "b_2",
@@ -162,7 +165,7 @@ pub(super) fn run_session_suite<E: Engine>(
     let n_slots = engine.info().n_snapshot_slots;
     let mut per_turn: [Vec<Turn>; 8] = Default::default();
     for _ in 0..reps {
-        let mut cache = PrefixCache::new(n_slots);
+        let mut cache = PrefixCache::new(n_slots).with_kept(Kept::new(keep_ram));
         let mut run =
             |before: Option<&Chat>, new: &[i32]| ask(engine, &mut cache, before, new, n_reply);
         let (one, t1) = run(None, first)?;
@@ -174,8 +177,8 @@ pub(super) fn run_session_suite<E: Engine>(
         let (_, a_2) = run(Some(&a), a2)?;
         let (_, b_2) = run(Some(&b), b2)?;
         for (idx, turn) in [t1, t2, t3, t4, a_1, b_1, a_2, b_2].into_iter().enumerate() {
-            if let Some((first_run, _, _)) = per_turn[idx].first()
-                && first_run.tokens != turn.0.tokens
+            if let Some((first_run, _)) = per_turn[idx].first()
+                && first_run.out.tokens != turn.0.out.tokens
             {
                 bail!(
                     "session turn `{}`: two runs generated different tokens",
@@ -190,10 +193,12 @@ pub(super) fn run_session_suite<E: Engine>(
     let mut best_ms = [0.0f64; 8];
     for (idx, name) in NAMES.iter().enumerate() {
         let runs = &per_turn[idx];
-        let (best, prompt_tokens, cached) = runs
+        let (best, prompt_tokens) = runs
             .iter()
-            .min_by(|a, b| a.0.prompt_ms.total_cmp(&b.0.prompt_ms))
+            .min_by(|a, b| a.0.out.prompt_ms.total_cmp(&b.0.out.prompt_ms))
             .context("a turn needs at least one run")?;
+        let (cached, keep_ms) = (best.cached_tokens, best.keep_ms);
+        let best = &best.out;
         let new_tokens = prompt_tokens - cached;
         let tps = decode_tps(best);
         println!(
@@ -206,7 +211,8 @@ pub(super) fn run_session_suite<E: Engine>(
             "cached_tokens": cached,
             "new_prompt_tokens": new_tokens,
             "prompt_ms": round(best.prompt_ms, 1),
-            "prompt_ms_runs": runs.iter().map(|(r, _, _)| round(r.prompt_ms, 1)).collect::<Vec<_>>(),
+            "prompt_ms_runs": runs.iter().map(|(r, _)| round(r.out.prompt_ms, 1)).collect::<Vec<_>>(),
+            "keep_ms": round(keep_ms, 3),
             "decode_tps": round(tps, 2),
             "tokens": best.tokens,
         }));
@@ -386,7 +392,7 @@ mod tests {
             toks(8, 15),
         ];
         let (reply, delta) = (8, 15);
-        let rep = run_session_suite(&mut eng, &first, &deltas, reply, 2).expect("session suite");
+        let rep = run_session_suite(&mut eng, &first, &deltas, reply, 2, 0).expect("session suite");
 
         let field = |key: &str| rep.turns.iter().map(|t| t[key].clone()).collect::<Vec<_>>();
         assert_eq!(
@@ -416,6 +422,38 @@ mod tests {
         assert!(tokens.iter().all(|t| t.as_array().unwrap().len() == reply));
     }
 
+    /// With room for conversations, A and B go on where they were.
+    #[test]
+    fn session_suite_keeps_conversations_if_told_to() {
+        let mut eng = toy_engine(8192);
+        let toks = |start: i32, n: i32| (0..n).map(|i| (i * 3 + start) % 29).collect::<Vec<_>>();
+        let first = toks(1, 2048);
+        let deltas = [
+            toks(2, 15),
+            toks(3, 15),
+            toks(4, 15),
+            toks(5, 1536),
+            toks(6, 1536),
+            toks(7, 15),
+            toks(8, 15),
+        ];
+        for (keep, cached) in [(0, 0), (1 << 20, 2048 + 7)] {
+            let rep = run_session_suite(&mut eng, &first, &deltas, 8, 2, keep).expect("session");
+            for turn in &rep.turns[6..] {
+                assert_eq!(turn["cached_tokens"], cached, "{keep}: {turn}");
+                let (all, part) = (&turn["prompt_ms"], &turn["keep_ms"]);
+                let (all, part) = (all.as_f64().unwrap(), part.as_f64().unwrap());
+                // The prompt's time is rounded to 0.1 ms.
+                assert!(part <= all + 0.05, "{turn}");
+                if keep == 0 {
+                    assert_eq!(part, 0.0, "{turn}");
+                } else {
+                    assert!(part >= 0.0, "{turn}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_summary_says_that_the_decode_speeds_are_too_high() {
         let rep = SessionReport {
@@ -439,15 +477,14 @@ mod tests {
         let mut cache = PrefixCache::new(eng.info().n_snapshot_slots);
         let first: Vec<i32> = (0..64).map(|i| (i * 3 + 1) % 29).collect();
         let new: Vec<i32> = (0..15).map(|i| (i * 5 + 2) % 29).collect();
-        let (one, (out, ..)) = ask(&mut eng, &mut cache, None, &first, 8).expect("turn 1");
+        let (one, (got, _)) = ask(&mut eng, &mut cache, None, &first, 8).expect("turn 1");
         assert_eq!(one.prompt, first);
-        assert_eq!(one.reply, out.tokens);
+        assert_eq!(one.reply, got.out.tokens);
         assert_eq!(one.reply.len(), 8);
         // The state at the end of the reply is saved before the next turn's time begins.
         assert!(cache.slot_lens().contains(&Some(64 + 7)));
-        let (two, (_, n_prompt, _)) =
-            ask(&mut eng, &mut cache, Some(&one), &new, 8).expect("turn 2");
-        assert_eq!(two.prompt, [first, out.tokens, new].concat());
+        let (two, (_, n_prompt)) = ask(&mut eng, &mut cache, Some(&one), &new, 8).expect("turn 2");
+        assert_eq!(two.prompt, [first, got.out.tokens, new].concat());
         assert_eq!(n_prompt, two.prompt.len());
     }
 

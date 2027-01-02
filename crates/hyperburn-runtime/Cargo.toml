@@ -12,8 +12,14 @@ cuda = ["hyperburn-sys/cuda"]
 
 [dependencies]
 hyperburn-sys = { path = "../hyperburn-sys" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
-serde_json = "1"
+tempfile = "3"
 hyperburn-gguf = { path = "../hyperburn-gguf" }
 hyperburn-tokenizer = { path = "../hyperburn-tokenizer" }

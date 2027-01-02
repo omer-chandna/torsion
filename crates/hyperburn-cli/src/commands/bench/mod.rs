@@ -1,5 +1,6 @@
 mod session;
 
+use crate::config::KeepRam;
 use crate::model_source::CliModelSource;
 use crate::{commands, paths};
 use anyhow::{Context, Result, bail};
@@ -72,10 +73,15 @@ pub struct Args {
     #[arg(long)]
     output: Option<PathBuf>,
     /// RAM for the experts' RAM tier, in GB (models with routed experts), pinned and ordinary memory
-    /// together. Default: the RAM available at load minus `memory.ram_safety_gb` and what the engine
-    /// takes for itself. The tier gets less if it would leave less than that margin free.
+    /// together, and for what `--keep-ram` takes of it. Default: the RAM available at load minus
+    /// `memory.ram_safety_gb` and what the engine takes for itself. The tier gets less if it would leave less than that
+    /// margin free.
     #[arg(long, value_name = "GB", value_parser = commands::parse_ram_budget)]
     ram_budget: Option<u64>,
+    /// RAM for conversations that are not in the engine, as `hyperburn serve --keep-ram` takes it. Only `session` uses
+    /// it; in the other suites it shows what the experts lose.
+    #[arg(long, value_name = "SIZE", default_value = "auto")]
+    keep_ram: KeepRam,
     /// Context length in tokens (default: 32768).
     #[arg(long, default_value_t = CTX)]
     ctx: usize,
@@ -601,6 +607,7 @@ pub fn run(args: Args) -> Result<()> {
             tunables: &set.values,
             ram_budget: args.ram_budget,
             ram_safety: ram_margin(&args.set).unwrap_or(ram_safety),
+            keep_ram: args.keep_ram.0,
             expert_uses: set.expert_uses.as_deref(),
             ..PlaceRequest::default()
         },
@@ -815,7 +822,18 @@ pub fn run(args: Args) -> Result<()> {
             generate_with(&mut engine, &warm_req, &mut Costs::default(), &mut |_| {
                 ControlFlow::Continue(())
             })?;
-            let rep = run_session_suite(&mut engine, &first, &deltas, SESSION_N_GEN, args.reps)?;
+            let keep_ram = match &placed {
+                Some(p) => p.plan.keep_ram_bytes,
+                None => args.keep_ram.0.unwrap_or(0),
+            };
+            let rep = run_session_suite(
+                &mut engine,
+                &first,
+                &deltas,
+                SESSION_N_GEN,
+                args.reps,
+                keep_ram,
+            )?;
             println!("{}", rep.summary(text.is_none()));
             let doc = json!({
                 "model": spec.name,
@@ -827,6 +845,7 @@ pub fn run(args: Args) -> Result<()> {
                 "n_gen": SESSION_N_GEN,
                 "reps": args.reps,
                 "turns": rep.turns,
+                "keep_ram_mib": keep_ram >> 20,
                 "followup_ms": rep.followup_ms,
                 "switch_ms": rep.switch_ms,
             });

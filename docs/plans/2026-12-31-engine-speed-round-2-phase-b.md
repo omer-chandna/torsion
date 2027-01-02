@@ -206,17 +206,17 @@ with `hyperburn_kv_part { int32_t from, to; const void *data; uint64_t bytes; }`
   `Kept::load<E: Engine>(&mut self, e: &mut E, id: KeptId)`.
 - `PrefixCache::with_kept(self, kept: Kept) -> Self`.
 
-- [ ] Rules: a conversation is saved when a request is about to rewrite 1,024 or more of its tokens, with its newest snapshot and
+- [x] Rules: a conversation is saved when a request is about to rewrite 1,024 or more of its tokens, with its newest snapshot and
   the one its system prompt ends at; one is loaded if it saves reading 512 or more tokens against what the engine holds.
   Conversations that share a beginning share its parts. Least recently used goes first.
-- [ ] Budget: `serve.keep_ram`, `"auto"` by default: what is left of the RAM budget once every expert has a place, at most
+- [x] Budget: `serve.keep_ram`, `"auto"` by default: what is left of the RAM budget once every expert has a place, at most
   2 GiB; 0 if experts lie on the SSD. The planner names it. Ordinary memory, not pinned.
-- [ ] Failing tests on the toy engine: `two_conversations_in_turn_are_read_once`, `a_shared_start_is_kept_once`,
+- [x] Failing tests on the toy engine: `two_conversations_in_turn_are_read_once`, `a_shared_start_is_kept_once`,
   `the_oldest_goes_first`, `a_failed_load_reads_the_prompt`, `no_budget_keeps_nothing`; on the GPU: replies of two agents in turn
   equal those of a fresh engine.
-- [ ] Measure `session` with `keep_ram` 1 GiB against 0 (`switch_ms`), and that `followup_ms` and the first prompt lose at most
+- [x] Measure `session` with `keep_ram` 1 GiB against 0 (`switch_ms`), and that `followup_ms` and the first prompt lose at most
   1 %.
-- [ ] Commit: `feat(runtime): keep the last conversations in RAM`.
+- [x] Commit: `feat(runtime): keep the last conversations in RAM`.
 
 ### Task 7: Keep conversations on the SSD, if the user turns it on
 
@@ -228,18 +228,18 @@ with `hyperburn_kv_part { int32_t from, to; const void *data; uint64_t bytes; }`
 **Interfaces — produces:** `serve.keep_ssd = "off"` (default) or a size such as `"20GB"`; `hyperburn serve --keep-ssd <SIZE|off>`;
 `hyperburn conversations` lists number, size and age, `hyperburn conversations --clear` deletes all.
 
-- [ ] The rules of the spec's B4 apply word for word. In short: off makes no folder and no file; it writes when the engine changes
+- [x] The rules of the spec's B4 apply word for word. In short: off makes no folder and no file; it writes when the engine changes
   to another conversation or unloads, never while a reply is made, and only what is new; a folder only this user can open;
   the limit drops the conversation used longest ago; 10 GB or 10 % of the drive, whichever is less, stay free; model file (size,
   time and header hash), `state_format`, tokens and checksums must fit, else the file is ignored and deleted.
-- [ ] A conversation is a folder with an index (JSON) and part files. A part is written under another name and renamed when it
+- [x] A conversation is a folder with an index (JSON) and part files. A part is written under another name and renamed when it
   is complete; the index is written last.
-- [ ] Failing tests: `off_writes_nothing`, `a_conversation_goes_on_after_a_restart`, `only_new_tokens_are_written`,
+- [x] Failing tests: `off_writes_nothing`, `a_conversation_goes_on_after_a_restart`, `only_new_tokens_are_written`,
   `a_cut_off_file_is_ignored`, `a_changed_model_file_is_ignored`, `a_full_drive_fails_no_request`, `the_limit_holds`,
   `clear_deletes_all`, `nothing_is_written_while_a_reply_is_made`, `the_folder_is_private` (Unix mode; on Windows the ACL).
-- [ ] The help text and `README.md` say that conversations then lie on the drive unencrypted, and how to delete them.
-- [ ] Measure on the GPU: a switch of 10,000 tokens from the SSD, after a restart too; what a switch costs that finds nothing.
-- [ ] Commits: `feat(runtime): keep conversations on the SSD on request`, `feat(cli): list and delete kept conversations`,
+- [x] The help text and `README.md` say that conversations then lie on the drive unencrypted, and how to delete them.
+- [x] Measure on the GPU: a switch of 10,000 tokens from the SSD, after a restart too; what a switch costs that finds nothing.
+- [x] Commits: `feat(runtime): keep conversations on the SSD on request`, `feat(cli): list and delete kept conversations`,
   `docs: say when conversations are written to disk`.
 
 ### Task 8: KV entries in RAM at 256K with the 8-bit format

@@ -21,6 +21,7 @@ struct Layout {
     tune: PathBuf,
     logs: PathBuf,
     service: PathBuf,
+    conversations: PathBuf,
 }
 
 struct Inputs {
@@ -43,6 +44,7 @@ fn under(base: &Path) -> Layout {
         tune: base.join("tune"),
         logs: base.join("logs"),
         service: base.join("service"),
+        conversations: base.join("conversations"),
     }
 }
 
@@ -154,6 +156,11 @@ pub fn service_log_path() -> PathBuf {
     current().logs.join("serve.log")
 }
 
+/// Where opt-in SSD-persisted conversations live (`serve.keep_ssd`): on the data side, never roaming.
+pub fn conversations_dir() -> PathBuf {
+    current().conversations
+}
+
 /// The explicit `HYPERBURN_HOME` (or legacy `TORSION_HOME`) override when set in the environment.
 pub fn explicit_home_env() -> Option<PathBuf> {
     env_dir("HYPERBURN_HOME").or_else(|| env_dir("TORSION_HOME"))
@@ -188,6 +195,10 @@ mod tests {
         assert_eq!(l.usage, Path::new("/u/AppData/Local/hyperburn/usage.jsonl"));
         assert_eq!(l.logs, Path::new("/u/AppData/Local/hyperburn/logs"));
         assert_eq!(l.service, Path::new("/u/AppData/Local/hyperburn/service"));
+        assert_eq!(
+            l.conversations,
+            Path::new("/u/AppData/Local/hyperburn/conversations")
+        );
     }
 
     #[test]

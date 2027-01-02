@@ -88,7 +88,8 @@ pub struct SpecStats {
 pub struct GenOutput {
     pub tokens: Vec<i32>,
     pub finish: Finish,
-    /// Restore plus prefill, up to the first token.
+    /// Restore plus prefill, up to the first token. Through a [`PrefixCache`](crate::PrefixCache) also what it took to
+    /// change conversations before that.
     pub prompt_ms: f64,
     /// From the first token to the last, `on_tokens` included.
     pub decode_ms: f64,
@@ -104,7 +105,10 @@ fn ms_since(t: Instant) -> f64 {
 }
 
 /// Checks a request against the engine before anything runs.
-fn check(info: &hyperburn_sys::engine::ModelInfo, req: &GenRequest) -> Result<(), RuntimeError> {
+pub(crate) fn check(
+    info: &hyperburn_sys::engine::ModelInfo,
+    req: &GenRequest,
+) -> Result<(), RuntimeError> {
     if req.prompt.is_empty() {
         return Err(RuntimeError::Invalid("the prompt is empty".into()));
     }

@@ -31,6 +31,7 @@ pub struct PlaceRequest<'a> {
     /// See [`PlanRequest`].
     pub ram_budget: Option<u64>,
     pub ram_safety: u64,
+    pub keep_ram: Option<u64>,
     pub expert_uses: Option<&'a [u64]>,
     /// Override for KV bytes per token (see [`PlanRequest::kv_bytes_per_token`]).
     /// When `None`, [`place`] probes it from the engine if a compressed KV tunable is active.
@@ -82,6 +83,12 @@ pub fn plan_placement(
     let mut req = PlanRequest::new(ctx);
     req.ram_budget = want.ram_budget;
     req.ram_safety = want.ram_safety;
+    // Without snapshot slots the engine has no state to hand out, so nothing could be kept.
+    req.keep_ram = if snapshot_slots == 0 {
+        Some(0)
+    } else {
+        want.keep_ram
+    };
     req.snapshot_slots = snapshot_slots;
     req.expert_uses = want.expert_uses.map(<[u64]>::to_vec);
     req.kv_bytes_per_token = want.kv_bytes_per_token;
@@ -179,7 +186,7 @@ pub fn place(
     };
     let io = ShardIo::open(&placement.files)
         .map_err(|e| PlaceError::Failed(format!("cannot open the model files: {e}")))?;
-    let mut t = with_ram_margin(&tunables, want.tunables, want.ram_safety);
+    let mut t = with_ram_margin(&tunables, want.tunables, engine_margin(&want, &plan));
     if plan.kv_vram_mib > 0 {
         t = with_kv_vram_mib(&tunables, &t, plan.kv_vram_mib);
     }
@@ -189,6 +196,13 @@ pub fn place(
         io: Arc::new(io),
         plan,
     }))
+}
+
+/// What the engine leaves free when it looks at the available RAM again. RAM that the user gave to conversations is
+/// still free then and has to stay so. Where they only get what the experts leave, the experts come first.
+fn engine_margin(want: &PlaceRequest<'_>, plan: &Plan) -> u64 {
+    let given = want.keep_ram.map_or(0, |_| plan.keep_ram_bytes);
+    want.ram_safety.saturating_add(given)
 }
 
 /// Whether the effective engine tunables select a compressed KV cache (`kv_mode != 0` or `kv8 != 0`).
@@ -505,6 +519,38 @@ mod tests {
             ram_safety,
             ..PlaceRequest::default()
         }
+    }
+
+    /// The RAM for conversations reaches the plan, unless the engine has no slots and so no state to keep.
+    #[test]
+    fn the_ram_for_conversations_reaches_the_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = moe(dir.path());
+        let vram = 1000 + hyperburn_plan::DEFAULT_VRAM_RESERVE + 8 * 3 * 544;
+        let mut w = want(Some(39_168), 0);
+        w.keep_ram = Some(13_056);
+        for (slots, keep, tier) in [(1, 13_056, 26_112), (0, 0, 39_168)] {
+            let (p, plan) = plan_placement(&m, &|| hw(vram, 1 << 30), &w, slots, &mut |_| Ok(1000))
+                .unwrap()
+                .expect("placement");
+            assert_eq!(plan.keep_ram_bytes, keep);
+            assert_eq!(engine_margin(&w, &plan), keep);
+            assert_eq!(p.ram_expert_bytes + p.ram_pageable_bytes, tier);
+        }
+    }
+
+    /// Without a size they get what is left, and no expert makes room for that if there is less than planned.
+    #[test]
+    fn what_is_left_for_conversations_is_no_margin() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = moe(dir.path());
+        let vram = 1000 + hyperburn_plan::DEFAULT_VRAM_RESERVE + 8 * 3 * 544;
+        let w = want(None, 5000);
+        let (_, plan) = plan_placement(&m, &|| hw(vram, 4 << 30), &w, 1, &mut |_| Ok(1000))
+            .unwrap()
+            .expect("placement");
+        assert_eq!(plan.keep_ram_bytes, hyperburn_plan::KEEP_RAM_MAX);
+        assert_eq!(engine_margin(&w, &plan), 5000);
     }
 
     /// What a tuning run counted decides which experts start in RAM.

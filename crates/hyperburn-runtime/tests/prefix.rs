@@ -588,18 +588,20 @@ fn plan_skips_points_it_cannot_use() {
 // snap_points
 
 const IM_START: i32 = 100;
+const SYSTEM: i32 = 1;
 const USER: i32 = 7;
 const NL: i32 = 8;
 const TOOL_RESPONSE: i32 = 9;
 
 #[test]
 fn snap_points_pick_system_end_last_user_reply_and_generation_prompt() {
+    let system = [SYSTEM];
     let user = [USER];
     let tool_user = [USER, NL, TOOL_RESPONSE];
     // system | user | assistant | tool response (a "user" message) | assistant | generation prompt
     let ids = [
         IM_START,
-        1,
+        SYSTEM,
         NL,
         2,
         2, //  0: system
@@ -625,12 +627,15 @@ fn snap_points_pick_system_end_last_user_reply_and_generation_prompt() {
         4,
         NL, //  23: generation prompt
     ];
-    assert_eq!(snap_points(&ids, IM_START, &user, &tool_user), [5, 10, 23]);
+    assert_eq!(
+        snap_points(&ids, IM_START, &system, &user, &tool_user),
+        [5, 10, 23]
+    );
 
     // No real user message: the first reply point is absent, the others stay.
     let tool_only = [
         IM_START,
-        1,
+        SYSTEM,
         NL,
         IM_START,
         USER,
@@ -641,22 +646,104 @@ fn snap_points_pick_system_end_last_user_reply_and_generation_prompt() {
         4,
         NL,
     ];
-    assert_eq!(snap_points(&tool_only, IM_START, &user, &tool_user), [3, 8]);
+    assert_eq!(
+        snap_points(&tool_only, IM_START, &system, &user, &tool_user),
+        [3, 8]
+    );
     // The last message is never the "last user message": its successor does not exist.
-    let ends_user = [IM_START, 1, NL, IM_START, USER, NL, 3];
-    assert_eq!(snap_points(&ends_user, IM_START, &user, &tool_user), [3]);
+    let ends_user = [IM_START, SYSTEM, NL, IM_START, USER, NL, 3];
+    assert_eq!(
+        snap_points(&ends_user, IM_START, &system, &user, &tool_user),
+        [3]
+    );
     // One message, or none.
     assert_eq!(
-        snap_points(&[IM_START, 1, NL], IM_START, &user, &tool_user),
+        snap_points(
+            &[IM_START, SYSTEM, NL],
+            IM_START,
+            &system,
+            &user,
+            &tool_user
+        ),
         [0]
     );
     assert_eq!(
-        snap_points(&[1, 2, 3], IM_START, &user, &tool_user),
+        snap_points(&[1, 2, 3], IM_START, &system, &user, &tool_user),
         Vec::<usize>::new()
     );
     // The head window is 4 ids: `user` must come first in it.
-    let late = [IM_START, 1, NL, IM_START, 2, USER, 3, IM_START, 4];
-    assert_eq!(snap_points(&late, IM_START, &user, &tool_user), [3, 7]);
+    let late = [IM_START, SYSTEM, NL, IM_START, 2, USER, 3, IM_START, 4];
+    assert_eq!(
+        snap_points(&late, IM_START, &system, &user, &tool_user),
+        [3, 7]
+    );
+}
+
+/// Qwen4 puts its tools into a system message of its own, before the conversation's. The system prompt ends after both:
+/// a point between them would have another conversation read its instructions again.
+#[test]
+fn a_system_prompt_of_two_messages_ends_after_the_second() {
+    let (system, user, tool_user) = ([SYSTEM], [USER], [USER, NL, TOOL_RESPONSE]);
+    let ids = [
+        IM_START, SYSTEM, NL, 5, //  0: system, the tools
+        IM_START, SYSTEM, NL, 6, //  4: system, the instructions
+        IM_START, USER, NL, 3, //  8: user
+        IM_START, 4, NL, 4, // 12: assistant
+        IM_START, USER, NL, 3, // 16: user
+        IM_START, 4, NL, // 20: generation prompt
+    ];
+    let points = |ids: &[i32]| snap_points(ids, IM_START, &system, &user, &tool_user);
+    assert_eq!(points(&ids), [8, 20]);
+    assert_eq!(points(&ids[..15]), [8, 12]);
+    // Without any system message the point stays where the first reply begins, in longer conversations too.
+    assert_eq!(points(&ids[8..]), [4, 12]);
+    // Two system messages followed by a tool response or assistant message (no real user message).
+    let no_user = [
+        IM_START,
+        SYSTEM,
+        NL,
+        5, //  0: system, tools
+        IM_START,
+        SYSTEM,
+        NL,
+        6, //  4: system, instructions
+        IM_START,
+        USER,
+        NL,
+        TOOL_RESPONSE,
+        5, //  8: tool response
+        IM_START,
+        4,
+        NL, // 13: generation prompt
+    ];
+    assert_eq!(points(&no_user), [8, 13]);
+    let sys_then_asst = [
+        IM_START, SYSTEM, NL, 5, //  0: system
+        IM_START, 4, NL, 4, //  4: assistant
+        IM_START, USER, NL, 3, //  8: user
+        IM_START, 4, NL, // 12: generation prompt
+    ];
+    assert_eq!(points(&sys_then_asst), [4, 12]);
+    // Opening with a tool_user (no system prompt) followed by assistant and later user keeps starts[1].
+    let tool_first = [
+        IM_START,
+        USER,
+        NL,
+        TOOL_RESPONSE,
+        5, //  0: tool response
+        IM_START,
+        4,
+        NL,
+        4, //  5: assistant
+        IM_START,
+        USER,
+        NL,
+        3, //  9: user
+        IM_START,
+        4,
+        NL, // 13: generation prompt
+    ];
+    assert_eq!(points(&tool_first), [5, 13]);
 }
 
 /// Qwen4 puts a tool result in its own `<|im_start|>tool` message, not in a `user` one. Such a
@@ -665,18 +752,22 @@ fn snap_points_pick_system_end_last_user_reply_and_generation_prompt() {
 #[test]
 fn snap_points_treat_a_tool_message_as_not_a_user_message() {
     const TOOL: i32 = 11;
+    let system = [SYSTEM];
     let user = [USER];
     let tool_user = [USER, NL, TOOL_RESPONSE];
     // system | user | assistant | tool | assistant | generation prompt
     let ids = [
-        IM_START, 1, NL, 2, //  0: system
+        IM_START, SYSTEM, NL, 2, //  0: system
         IM_START, USER, NL, 3, //  4: user
         IM_START, 4, NL, 4, //  8: assistant (the reply after the last real user message)
         IM_START, TOOL, NL, 5, //  12: tool
         IM_START, 4, NL, 4, //  16: assistant
         IM_START, 4, NL, //  20: generation prompt
     ];
-    assert_eq!(snap_points(&ids, IM_START, &user, &tool_user), [4, 8, 20]);
+    assert_eq!(
+        snap_points(&ids, IM_START, &system, &user, &tool_user),
+        [4, 8, 20]
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

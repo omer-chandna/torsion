@@ -2,8 +2,8 @@ use hyperburn_gguf::testutil::GgufBuilder;
 use hyperburn_gguf::{GgmlType, GgufModel, Value};
 use hyperburn_hw::{CpuInfo, GpuBackend, GpuInfo, HardwareProfile, RamInfo};
 use hyperburn_plan::{
-    HOST_RUNTIME_BYTES, ModelLayout, Plan, PlanError, PlanRequest, SNAPSHOT_SLOT_BYTES, TIER_FILE,
-    TIER_RAM, TIER_VRAM, pinned_ram_cap, plan,
+    HOST_RUNTIME_BYTES, KEEP_RAM_MAX, ModelLayout, Plan, PlanError, PlanRequest,
+    SNAPSHOT_SLOT_BYTES, TIER_FILE, TIER_RAM, TIER_VRAM, pinned_ram_cap, plan,
 };
 
 const GB: u64 = 1_000_000_000;
@@ -82,6 +82,7 @@ fn req(ctx: u32) -> PlanRequest {
         ctx,
         ram_budget: None,
         ram_safety: 2 * GB,
+        keep_ram: None,
         vram_reserve: 256 * MIB,
         snapshot_slots: 0,
         expert_uses: None,
@@ -172,6 +173,78 @@ fn snapshot_slots_are_counted() {
     r.ram_budget = None;
     let p = plan(&author_hw(3 * GB), &l, 4 * GB, &r).unwrap();
     assert_eq!(p.ram_bytes(), 0);
+}
+
+/// Conversations get by themselves what is left once every expert has a place, up to a limit, and nothing while experts
+/// stay in the files.
+#[test]
+fn conversations_get_what_the_experts_leave() {
+    let l = q4_layout();
+    let total = total_experts(&l);
+    let own = l.host_pinned_bytes + HOST_RUNTIME_BYTES + 2 * GB;
+    let keeps = |ram: u64, budget: Option<u64>| {
+        let mut r = req(32768);
+        r.ram_budget = budget;
+        let p = plan(&hw(8_600_000_000, None, ram), &l, 4 * GB, &r).unwrap();
+        let in_files = count(&p.expert_tier, TIER_FILE);
+        assert!(p.keep_ram_bytes == 0 || in_files == 0, "{p:?}");
+        p.keep_ram_bytes
+    };
+    assert_eq!(keeps(own + total - 1, None), 0);
+    assert_eq!(keeps(own + total, None), 0);
+    assert_eq!(keeps(own + total + GB, None), GB);
+    assert_eq!(keeps(own + total + 9 * GB, None), KEEP_RAM_MAX);
+    // A RAM budget is for both, and the margin stays free whatever it is.
+    let much = own + total + 9 * GB;
+    assert_eq!(keeps(much, Some(total - 1)), 0);
+    assert_eq!(keeps(much, Some(total + GB)), GB);
+    assert_eq!(keeps(own + total + GB, Some(total + 9 * GB)), GB);
+
+    // All experts in VRAM need no RAM.
+    let big = |ram| {
+        let hw = hw(40 * GB, Some(38 * GB), ram);
+        plan(&hw, &l, 4 * GB, &req(32768)).unwrap().keep_ram_bytes
+    };
+    assert_eq!(big(own - 1), 0);
+    assert_eq!(big(own + GB), GB);
+    assert_eq!(big(own + 9 * GB), KEEP_RAM_MAX);
+}
+
+/// A size that the user gives comes out of the experts' RAM, and the two together stay within the budget.
+#[test]
+fn a_given_size_for_conversations_is_the_experts_loss() {
+    let l = q4_layout();
+    let hw = author_hw(12 * GB);
+    let own = l.host_pinned_bytes + HOST_RUNTIME_BYTES + 2 * GB;
+    let with = |keep: u64, budget: Option<u64>| {
+        let mut r = req(32768);
+        (r.keep_ram, r.ram_budget) = (Some(keep), budget);
+        plan(&hw, &l, 4 * GB, &r).unwrap()
+    };
+    for (budget, all) in [(None, 12 * GB - own), (Some(6 * GB), 6 * GB)] {
+        let p = with(GB, budget);
+        assert_eq!(p.keep_ram_bytes, GB);
+        assert_split(&p, &l, u64::MAX, all - GB);
+        assert!(p.to_string().contains("953 MiB for conversations"), "{p}");
+        // None, and nothing is said about it.
+        let p = with(0, budget);
+        assert_eq!(p.keep_ram_bytes, 0);
+        assert_split(&p, &l, u64::MAX, all);
+        assert!(!p.to_string().contains("conversations"), "{p}");
+        // More than there is: all of it, with a note.
+        let p = with(50 * GB, budget);
+        assert_eq!((p.keep_ram_bytes, p.ram_bytes()), (all, 0));
+        let noted = p.notes.iter().any(|n| n.contains("conversations"));
+        assert!(noted, "{:?}", p.notes);
+    }
+    // A budget above the free RAM, which the experts are planned with, is none for conversations.
+    let p = with(50 * GB, Some(30 * GB));
+    assert_eq!(p.keep_ram_bytes, 12 * GB - own);
+    // Less than the margin is free: nothing, without a wrap-around.
+    let mut r = req(32768);
+    r.keep_ram = Some(GB);
+    let p = plan(&author_hw(GB), &l, 4 * GB, &r).unwrap();
+    assert_eq!((p.keep_ram_bytes, p.ram_bytes()), (0, 0));
 }
 
 /// With little free RAM the whole tier stays within it, less the margin, and can all be pinned.

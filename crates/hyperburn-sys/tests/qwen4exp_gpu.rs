@@ -6173,6 +6173,73 @@ fn state_that_does_not_fit_is_refused() {
     assert_eq!(e.status, Status::Unsupported, "{e}");
 }
 
+/// Ties `kStateVersion` (`qwen4exp_state.cuh`) to the exact bytes that `kv_save` and `slot_save` emit across all KV
+/// modes. A layout or arithmetic change without bumping `kStateVersion` would silently load stale conversations from
+/// disk; this test fails with a reminder to raise `kStateVersion` and update the pinned hashes here.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn qwen4exp_state_bytes_match_state_version() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let text = all_prompts();
+    const N: usize = 101; // non-multiple of 4: exercises pooled blocks and open-block raw keys
+    const CTX: usize = 512;
+    let tokens = &text[..N];
+    let sha = |bytes: &[u8]| -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+
+    // (kv_mode, mode_name, expected_part_sha256, expected_slot_sha256)
+    let cases: [(i32, &str, &str, &str); 3] = [
+        (
+            0,
+            "fp16",
+            "b964203e33d29de743980b511259c7885ed48560f3defdc7ecc21b11a798fc34",
+            "5aad51e7ddb79d8655ef117a8bd6aa7b1da4f255db60772effd9d7ba35230f73",
+        ),
+        (
+            1,
+            "kv8",
+            "def1cc4eb0b6814c71dab1b95f60494091075cf84f8eaac25e296c0372871021",
+            "6ee0d1c1348db9d48fe087e9002e524a8532fef7c866cdd5153889ab49cd2818",
+        ),
+        (
+            2,
+            "k8v4",
+            "c9208174c36f50c9276584c441cf0e00e521aa2679c53f361648e3c795fc9cb3",
+            "6705efab69ce84d0b2c15bc926bbd9487f566abf9284d5b307ba811903a6481e",
+        ),
+    ];
+    for (mode, name, want_part, want_slot) in cases {
+        let set = [("kv_mode", mode)];
+        let pl = planned_placement(&desc, CTX, &set, Some(4 << 30));
+        let mut eng = create_with_placement(&desc, CTX, &set, &pl);
+        let fmt = eng.info().state_format.clone();
+        assert!(
+            fmt.starts_with(&format!("qwen4exp/1/{name}/")),
+            "unexpected state_format `{fmt}` for mode {name}"
+        );
+        eng.prefill(tokens, 0, &[], false).expect("prefill");
+        eng.snapshot(0).expect("snapshot");
+        let part_sha = sha(&part_of(&mut eng, 0, N));
+        let slot_sha = sha(&slot_of(&mut eng, 0));
+        assert_eq!(
+            part_sha, want_part,
+            "{name} kv_save bytes changed without raising kStateVersion in qwen4exp_state.cuh; \
+             if intentional, bump kStateVersion and update this pinned hash"
+        );
+        assert_eq!(
+            slot_sha, want_slot,
+            "{name} slot_save bytes changed without raising kStateVersion in qwen4exp_state.cuh; \
+             if intentional, bump kStateVersion and update this pinned hash"
+        );
+    }
+}
+
 /// Task 12: measure decode speed at 32K vs 256K with RAM-tiered fp16 KV cache.
 #[cfg(feature = "cuda")]
 #[test]

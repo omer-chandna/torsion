@@ -38,6 +38,7 @@ enum Command {
     Tune(commands::tune::Args),
     /// Connect a coding agent to hyperburn serve, e.g. `hyperburn connect opencode`.
     Connect(commands::connect::Args),
+    Conversations(commands::conversations::Args),
     /// Show tokens generated locally and sent to frontier models, e.g. `hyperburn usage --since 7d`.
     Usage(commands::usage::Args),
 }
@@ -70,6 +71,7 @@ fn main() {
         Command::Bench(a) => commands::bench::run(a),
         Command::Tune(a) => commands::tune::run(a),
         Command::Connect(a) => commands::connect::run(a),
+        Command::Conversations(a) => commands::conversations::run(a),
         Command::Usage(a) => commands::usage::run(a),
     };
     if let Err(e) = result {

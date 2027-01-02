@@ -9,7 +9,8 @@
 //! 2. The RAM tier gets the RAM available at load minus a safety margin (`ram_safety`, 2 GB by
 //!    default, from `memory.ram_safety_gb`) and what the engine takes besides the tier
 //!    ([`ModelLayout::host_pinned_bytes`], its snapshot slots and [`HOST_RUNTIME_BYTES`]), or the `ram_budget`
-//!    override, which is for the tier alone. It is pinned memory, from which the GPU can copy, up
+//!    override, which the engine's own memory does not come out of. What conversations get
+//!    ([`PlanRequest::keep_ram`]) is part of either. The tier is pinned memory, from which the GPU can copy, up
 //!    to [`pinned_ram_cap`] less what the engine pins besides the tier, and ordinary memory for
 //!    the rest. Among the experts that start in RAM (rule 3), those with the lowest ids of every
 //!    layer get the pinned memory, whatever their use. The engine reads the available RAM again
@@ -54,6 +55,8 @@ pub const HOST_RUNTIME_BYTES: u64 = 256 << 20;
 /// Pinned host memory of one snapshot slot: the recurrent state after a prefix. A round figure above qwen4exp's
 /// 63.1 MiB. An engine that finds too little RAM for a slot makes fewer.
 pub const SNAPSHOT_SLOT_BYTES: u64 = 64 << 20;
+/// The most RAM that conversations get unless the user gives a size ([`PlanRequest::keep_ram`]).
+pub const KEEP_RAM_MAX: u64 = 2 << 30;
 /// File-tier staging buffers an engine pins, one expert each (qwen4exp's `kFileStage`).
 pub const FILE_STAGE_SLOTS: u64 = 16;
 
@@ -293,11 +296,15 @@ fn layer_of(name: &str) -> Option<u32> {
 pub struct PlanRequest {
     /// The context the user asked for.
     pub ctx: u32,
-    /// RAM for the RAM tier, pinned and ordinary memory together; `None` = available RAM minus
+    /// RAM for the RAM tier, pinned and ordinary memory together, and for `keep_ram`; `None` = available RAM minus
     /// `ram_safety` and what the engine takes besides the tier.
     pub ram_budget: Option<u64>,
     /// RAM kept free of model data when `ram_budget` is `None` (`memory.ram_safety_gb`).
     pub ram_safety: u64,
+    /// RAM in which the host keeps conversations that are not in the engine. It is part of `ram_budget`, or of what is
+    /// available without one, and the margin stays free beside it. `None` = what is left once every expert has a place,
+    /// up to [`KEEP_RAM_MAX`]; none while experts stay in the files.
+    pub keep_ram: Option<u64>,
     /// VRAM left unused on top of the engine's need.
     pub vram_reserve: u64,
     /// Snapshot slots the engine is created with, [`SNAPSHOT_SLOT_BYTES`] each. They come out of the RAM tier.
@@ -320,6 +327,7 @@ impl PlanRequest {
             ctx,
             ram_budget: None,
             ram_safety: RAM_SAFETY_BYTES,
+            keep_ram: None,
             vram_reserve: DEFAULT_VRAM_RESERVE,
             snapshot_slots: 0,
             expert_uses: None,
@@ -337,6 +345,8 @@ pub struct Plan {
     pub ram_expert_bytes: u64,
     /// Ordinary (pageable) RAM for the rest of them.
     pub ram_pageable_bytes: u64,
+    /// RAM for conversations that are not in the engine: ordinary memory, which the host takes as it needs it.
+    pub keep_ram_bytes: u64,
     /// KV cache bytes kept in VRAM (pooled indexer keys + VRAM KV block cache).
     pub kv_vram_bytes: u64,
     /// KV cache bytes kept in pinned RAM (0 when all KV fits in VRAM).
@@ -404,6 +414,9 @@ impl fmt::Display for Plan {
                 self.kv_vram_bytes >> 20,
                 self.kv_ram_bytes >> 20,
             )?;
+        }
+        if self.keep_ram_bytes > 0 {
+            write!(f, ", {} MiB for conversations", self.keep_ram_bytes >> 20)?;
         }
         write!(
             f,
@@ -618,12 +631,42 @@ pub fn plan(
     let n_layers = layout.n_moe_layers as usize;
     let n_experts = layout.n_experts as usize;
 
+    // What the engine pins besides the expert RAM tier (includes pinned RAM KV cache when tiered). Its own memory comes
+    // out of the available RAM too.
+    let engine_pinned = base_pinned.saturating_add(choice.kv_ram_bytes);
+    let free_ram = available_ram
+        .saturating_sub(req.ram_safety)
+        .saturating_sub(engine_pinned.saturating_add(HOST_RUNTIME_BYTES));
+    let room = req.ram_budget.unwrap_or(u64::MAX).min(free_ram);
+    let keep_ram = match req.keep_ram {
+        Some(asked) => {
+            if asked > room {
+                let why = if req.ram_budget.is_some_and(|b| b < free_ram) {
+                    "the RAM budget has no more"
+                } else {
+                    "there is no more beside the margin"
+                };
+                notes.push(format!(
+                    "conversations get {} MiB of RAM, not {}: {why}",
+                    room >> 20,
+                    asked >> 20
+                ));
+            }
+            asked.min(room)
+        }
+        None => {
+            let experts = if cache >= total { 0 } else { total };
+            room.saturating_sub(experts).min(KEEP_RAM_MAX)
+        }
+    };
+
     if cache >= total {
         notes.push("every expert fits in the VRAM cache".into());
         return Ok(Plan {
             vram_expert_bytes: total,
             ram_expert_bytes: 0,
             ram_pageable_bytes: 0,
+            keep_ram_bytes: keep_ram,
             kv_vram_bytes: choice.kv_vram_bytes,
             kv_ram_bytes: choice.kv_ram_bytes,
             kv_vram_mib: choice.kv_vram_mib,
@@ -633,8 +676,6 @@ pub fn plan(
         });
     }
 
-    // What the engine pins besides the expert RAM tier (includes pinned RAM KV cache when tiered).
-    let engine_pinned = base_pinned.saturating_add(choice.kv_ram_bytes);
     let budget = match req.ram_budget {
         Some(b) => {
             if b > available_ram {
@@ -644,12 +685,9 @@ pub fn plan(
             }
             b
         }
-        // The engine's own memory (including pinned KV cache) comes out of the available RAM too.
-        None => available_ram
-            .saturating_sub(req.ram_safety)
-            .saturating_sub(engine_pinned + HOST_RUNTIME_BYTES),
+        None => free_ram,
     };
-    let budget = budget.min(total);
+    let budget = budget.saturating_sub(keep_ram).min(total);
 
     // Each layer gets the same share of the budget (a token touches every layer): the whole
     // experts of `budget * layer / total`, then leftover bytes go to the first layers that can
@@ -720,6 +758,7 @@ pub fn plan(
         vram_expert_bytes: cache,
         ram_expert_bytes: pinned,
         ram_pageable_bytes: used - pinned,
+        keep_ram_bytes: keep_ram,
         kv_vram_bytes: choice.kv_vram_bytes,
         kv_ram_bytes: choice.kv_ram_bytes,
         kv_vram_mib: choice.kv_vram_mib,

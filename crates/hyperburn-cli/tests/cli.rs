@@ -2308,3 +2308,101 @@ fn usage_reports_t3code_and_orca_rows() {
         "{arr}"
     );
 }
+
+#[test]
+fn conversations_command_lists_clears_and_help_warns_unencrypted() {
+    let e = Env::new();
+    // Help text for serve and conversations must state conversations on disk are unencrypted and how to delete them.
+    let serve_help = stdout(&e.cmd().args(["serve", "--help"]).assert().success());
+    assert!(
+        serve_help.contains("unencrypted")
+            && serve_help.contains("hyperburn conversations --clear"),
+        "{serve_help}"
+    );
+    let conv_help = stdout(&e.cmd().args(["conversations", "--help"]).assert().success());
+    assert!(
+        conv_help.contains("unencrypted") && conv_help.contains("--clear"),
+        "{conv_help}"
+    );
+
+    // Config accepts serve.keep_ssd = 20GB and off, rejects auto.
+    e.cmd()
+        .args(["config", "set", "serve.keep_ssd", "20GB"])
+        .assert()
+        .success();
+    let val = stdout(
+        &e.cmd()
+            .args(["config", "get", "serve.keep_ssd"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(val.trim(), "20GB");
+    e.cmd()
+        .args(["config", "set", "serve.keep_ssd", "auto"])
+        .assert()
+        .failure();
+
+    // Empty listing does not create the conversations directory.
+    let conv_dir = e.home.join("conversations");
+    let empty = stdout(&e.cmd().args(["conversations"]).assert().success());
+    assert!(empty.contains("0 kept conversations"), "{empty}");
+    assert!(!conv_dir.exists());
+
+    // Populate one valid conversation via KeptFiles and verify listing and --clear.
+    use hyperburn_sys::engine::Engine;
+    let model_file = e.tmp.path().join("toy.gguf");
+    fs::write(&model_file, b"GGUF-toy").unwrap();
+    let mut eng = hyperburn_sys::engine::builtin_engines()
+        .into_iter()
+        .find(|d| d.name() == "toy")
+        .unwrap()
+        .create(&model_file, 4096, &[])
+        .unwrap();
+    let stamp =
+        hyperburn_runtime::ModelStamp::from_files(std::slice::from_ref(&model_file)).unwrap();
+    let kf = hyperburn_runtime::KeptFiles::open(
+        conv_dir.clone(),
+        16 << 20,
+        stamp,
+        eng.info().state_format.clone(),
+    )
+    .with_disk_probe(|_| {
+        Some(hyperburn_runtime::DiskSpace {
+            free_bytes: 100_000_000_000,
+            total_bytes: 500_000_000_000,
+        })
+    });
+    let mut cache =
+        hyperburn_runtime::PrefixCache::new(eng.info().n_snapshot_slots).with_kept_files(kf);
+    let prompt: Vec<i32> = (0..1500).map(|i| (i * 7 + 1) % 64).collect();
+    let req = hyperburn_runtime::GenRequest {
+        prompt: &prompt,
+        max_new: 8,
+        stop: &[],
+        reuse: None,
+        sampling: None,
+    };
+    cache
+        .generate(&mut eng, &req, &[], &mut |_| {
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+    cache.save_current(&mut eng).unwrap();
+
+    let listed = stdout(&e.cmd().args(["conversations"]).assert().success());
+    assert!(
+        listed.contains("1 kept conversation,")
+            && listed.contains("1507")
+            && listed.contains("ago"),
+        "{listed}"
+    );
+    let cleared = stdout(
+        &e.cmd()
+            .args(["conversations", "--clear"])
+            .assert()
+            .success(),
+    );
+    assert!(cleared.contains("deleted 1 kept conversation"), "{cleared}");
+    let after = stdout(&e.cmd().args(["conversations"]).assert().success());
+    assert!(after.contains("0 kept conversations"), "{after}");
+}

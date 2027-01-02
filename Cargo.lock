@@ -874,7 +874,11 @@ dependencies = [
  "hyperburn-gguf",
  "hyperburn-sys",
  "hyperburn-tokenizer",
+ "libc",
+ "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]
